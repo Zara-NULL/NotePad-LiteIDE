@@ -45,6 +45,14 @@ public:
     std::vector<DiscoveredLspServer> discovered() const;
     void addManualServer(LanguageId language, const std::filesystem::path& executable);
 
+    // Exposes the exact LuaLS settings object that LspManager would send via
+    // workspace/didChangeConfiguration / answer to workspace/configuration.
+    // Used by the RAC-04 security regression tests; the forced
+    // "runtime.plugin": "" override is applied in both trusted and restricted
+    // workspaces (SB-I05 / VULN-05).
+    static std::string luaWorkspaceConfigurationFor(const DependencyContext& context,
+                                                    bool workspaceTrusted);
+
     bool enabled() const;
     void setEnabled(bool enabled);
 

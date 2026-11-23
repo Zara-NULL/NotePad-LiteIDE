@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "core/LanguageId.hpp"
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 #include "core/ThreadPool.hpp"
 #include "core/Types.hpp"
@@ -236,10 +237,10 @@ struct WorkspaceSymbolIndex::Impl {
         void indexOneFile(const fs::path& path, bool collectReferences) {
             std::string text;
             if (!readTextFile(path, &text) || looksBinary(text)) return;
-            const LanguageId language = LanguageRegistry::fromPath(path.generic_string());
+            const LanguageId language = LanguageRegistry::fromPath(path::PathToUtf8(path));
             if (!TsEngine::grammarAvailable(language)) return;
             Extraction extraction;
-            extractSymbols(path.generic_string(), text, language, &extraction);
+            extractSymbols(path::PathToUtf8(path), text, language, &extraction);
             if (!collectReferences) extraction.references.clear();
             if (extraction.definitions.empty() && extraction.references.empty()) return;
             std::lock_guard<std::mutex> lock(mutex);
@@ -250,7 +251,7 @@ struct WorkspaceSymbolIndex::Impl {
                 referenceCount.fetch_add(1);
             }
             if (!extraction.outline.empty()) {
-                fileOutline[path.generic_string()] = std::move(extraction.outline);
+                fileOutline[path::PathToUtf8(path)] = std::move(extraction.outline);
                 indexedFiles.fetch_add(1);
             }
             symbolCountValue.store(static_cast<int>(definitions.size()));
@@ -302,7 +303,7 @@ void WorkspaceSymbolIndex::start(const std::filesystem::path& root, bool trusted
                 it.disable_recursion_pending();
                 continue;
             }
-            const std::string name = it->path().filename().generic_string();
+            const std::string name = path::PathToUtf8(it->path().filename());
             if (it->is_directory(error)) {
                 if (PathSanitizer::isBlacklistedDirectory(name)) {
                     it.disable_recursion_pending();
@@ -315,7 +316,7 @@ void WorkspaceSymbolIndex::start(const std::filesystem::path& root, bool trusted
                 continue;
             }
             if (!it->is_regular_file(error)) continue;
-            if (!TsEngine::grammarAvailable(LanguageRegistry::fromPath(it->path().generic_string()))) continue;
+            if (!TsEngine::grammarAvailable(LanguageRegistry::fromPath(path::PathToUtf8(it->path())))) continue;
             files.push_back(it->path());
             if (files.size() >= limits::kMaxIndexedFiles) {
                 truncated = true;
@@ -356,9 +357,9 @@ void WorkspaceSymbolIndex::updateFile(const std::filesystem::path& file, std::st
     if (file.empty()) return;
     std::string textCopy(text);
     if (looksBinary(textCopy)) return;
-    if (language == LanguageId::PlainText) language = LanguageRegistry::fromPath(file.generic_string());
+    if (language == LanguageId::PlainText) language = LanguageRegistry::fromPath(path::PathToUtf8(file));
     if (!TsEngine::grammarAvailable(language)) return;
-    const std::string fileKey = file.generic_string();
+    const std::string fileKey = path::PathToUtf8(file);
     Extraction extraction;
     extractSymbols(fileKey, textCopy, language, &extraction);
     impl_->core->removeFile(fileKey);

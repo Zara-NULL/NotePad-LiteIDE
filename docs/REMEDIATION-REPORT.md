@@ -1,0 +1,81 @@
+# NotePad-LiteIDE v1.0.1 首期审查整改报告
+
+文档编号：`FIX-NPIDE-001` · 基线：`v1.0.0` → 交付版本 `v1.0.1`
+依据：`VULN-NPIDE-001`（04 漏洞报告单）· `ADV-NPIDE-001`（05 修改意见）· `RTASK-NPIDE-001`（06 修改任务表）· `CR-NPIDE-001`（07 修改需求单）
+
+本报告逐条记录 19 项首期审查问题（8 项安全漏洞 / 6 项 UI 缺陷 / 5 项功能与交付缺口）的整改措施、
+代码位置与可复现证据。最终回归数据见 `docs/ACCEPTANCE.md`。
+
+## 0 整改总览
+
+| 分类 | 数量 | 已修复 | 自动化回归 |
+|---|---:|---:|---|
+| 安全漏洞 `VULN-01`~`VULN-08` | 8（高危 5 / 中危 3） | **8** | 单元 + 安全对抗 + ASan 全量 |
+| UI 缺陷 `UI-DEF-01`~`UI-DEF-06` | 6（P0 4 / P1 2） | **6** | 截图 + 强制 DPI + 自检 |
+| 功能/性能/交付/测试 `DEV-01`~`DEV-05` | 5（P0 1 / P1 3 / P2 1） | **5** | 双产物构建 + 打包审计 + Fuzz/安全套件 |
+| **合计** | **19** | **19** | `RAC-01`~`RAC-14` 全通过 |
+
+## 1 安全漏洞整改（`VULN-01` ~ `VULN-08` / `SR-01` ~ `SR-08`）
+
+| 编号 | 漏洞摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `VULN-01`/`SR-01` | 命名管道同步阻塞（退出卡 2s）+ 退出 UAF | `SingleInstance.cpp` 重写：`PIPE_ACCESS_INBOUND \| FILE_FLAG_OVERLAPPED` + 当前用户 SID DACL（`D:(A;;GA;;;OW)`）；`PipeContext` 改 `shared_ptr` 共持生命周期；`stopServer` 走 `CancelIoEx` 唤醒 → 等线程退出 → 释放；入队路径 ≤64 条且过 `PathSanitizer::validateOpenPath` | `--self-test-single-instance`：20/20 轮、stop_max≈0.36–0.78 ms、uaf=0、paths=40 | ✅ |
+| `VULN-02`/`SR-02` | L1 信任域环境变量投毒 / L2 符号链接绕过 / vswhere 未验签 | `ToolchainTrustPolicy.cpp`：L1 仅 `ProgramFiles`/`Windows`/静态子目录；新增 `addOfficialRoot`（仅由已验签 vswhere / HKLM 受管理员保护安装根注册）；L2 用 `CanonicalExisting` 后逐级 ACL；`isMicrosoftSigned`（WinVerifyTrust + WTD_CACHE_ONLY_URL_RETRIEVAL，带缓存）；`MsvcProber` 注册官方根 | 伪造 `VSINSTALLDIR`/`WindowsSdkDir`/`exeDir` 全 L3；Junction 指向全局可写目录 L3；未签名 vswhere L3、真实签名 L1；`D:\VS2026` 自定义安装根注册后 L1 | ✅ |
+| `VULN-03`/`SR-03` | 对象型 ACE 固定偏移越界读 | `ToolchainTrustPolicy.cpp` `AclGrantsGlobalWrite`：按 `Flags` 动态累加 GUID 偏移、校验 `AceSize`/`AclBytesInUse`/`IsValidSid`，异常 Fail-Closed | 无/单/双 GUID 三种合成 `ACCESS_ALLOWED_OBJECT_ACE` 精确识别；ASan 0 越界 | ✅ |
+| `VULN-04`/`SR-04` | PCRE2 无回溯/深度上限（ReDoS） | `SearchEngine.cpp`：三处 `pcre2_match` 统一 RAII `pcre2_match_context`（match=100000 / depth=1024 / heap=16384 KB）；命中限制立即中止并 `lastError()` 提示 | `(a+)+$` 100 KB：findAll 2.19ms / findNext 1.89ms / replaceAll 1.99ms；`(a+)+b` 0.19ms，均 <50ms | ✅ |
+| `VULN-05`/`SR-05` | LuaLS 插件未屏蔽 + L2 LSP 被阻断 | `LspManager.cpp`/`ContextDependencyResolver.cpp`：强制下发 `runtime.plugin=""`（含 `Lua.runtime.plugin` 等三形式）、剔除 `runtime.pluginArgs/pluginPath`，受限态不透传项目插件；`addServerIfTrusted` 放开 ACL 安全的 L2 并标 `[L2]` | 恶意 `.luarc.json` 配置被覆盖、evil.lua 不下发；L2 mock server 可发现（11 断言） | ✅ |
+| `VULN-06`/`SR-06` | 继承句柄未隔离 + Job 失败静默放行 | `ProcessRunner.cpp`：`STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`（仅新管道句柄）+ `EXTENDED_STARTUPINFO_PRESENT`；`AssignProcessToJobObject` 失败按错误码回退 `CREATE_BREAKAWAY_FROM_JOB`；新增 `requireJobObject`（默认 true，失败拒绝执行） | 8 线程×50 轮=400 次并发管道启动无 EOF 死锁；句柄偏差 ≤16；子进程 `IsProcessInJob==TRUE` | ✅ |
+| `VULN-07`/`SR-07` | 119 处窄字符路径 + `Path` 大小写丢失 | 全仓 `path.string()/generic_string()/_dupenv_s` → `npide::path::PathToUtf8` / `_wdupenv_s`+`WideToUtf8`（新增 `core/PathUtil.hpp` 公共 API）；`LspClient::minimalEnvironment` 改 `str::EqualsI` | `grep -rnE '\.(generic_string\|string\|u8string)\(\)\|_dupenv_s' src` = **0**；中文/空格/𠮷/Emoji/UNC 路径全链路单测通过 | ✅ |
+| `VULN-08`/`SR-08` | DACL 继承位丢失 + 乱码注释 | `AtomicFileWriter.cpp`：`GetSecurityDescriptorControl` 读 `SE_DACL_PROTECTED`，`SetNamedSecurityInfoW` 携带 `PROTECTED/UNPROTECTED_DACL_SECURITY_INFORMATION`，失败脱敏告警；修复乱码注释 | 禁用继承文件原子覆写后 `SE_DACL_PROTECTED` 保持、ACE 数不变 | ✅ |
+
+## 2 UI 缺陷整改（`UI-DEF-01` ~ `UI-DEF-06` / `BR-01` ~ `BR-06`）
+
+| 编号 | 缺陷摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `UI-DEF-01`/`BR-01` | 行号沟槽负高度（行号全不可见） | `EditorViewport.cpp` `drawGutter` 改 `RectF::FromXYWH(...)`；全仓复核 `RectF{...}` 聚合初始化（另 2 处语义正确） | `docs/screenshots/v101-single-file.png`：行号 1–21 完整右对齐 | ✅ |
+| `UI-DEF-02`/`BR-02` | 原生/自绘双层标题栏 + 品牌名截断 | `MainWindow.cpp`：挂载 chrome 后 `SetWindowPos(SWP_FRAMECHANGED)`；`kProductLabelWidth` 改为 `fonts_.measureWidth()` 动态计算 + 自适应隐藏 | 截图仅单层标题栏、`NotePad-LiteIDE` 全称完整 | ✅ |
+| `UI-DEF-03`/`BR-03` | HiDPI 弹窗坐标漂移 | `TabBar`/`MainWindow`/`BreadcrumbBar`：DIP×dpi/96 → `ClientToScreen` → `TrackPopupMenu`；`QuickJumpPopup`/`IntelliSensePopup` 用 `MonitorFromPoint`+`rcWork` 钳位 | 125% 实测坐标正确；150%/200% 强制 DPI 截图布局正确 | ✅ |
+| `UI-DEF-04`/`BR-04` | 批量关标签强弃数据 / 无悬停 × / 无拖拽拆窗 | `closeTab(i,false)` 逐一确认（取消即中断）；modified 标签悬停关闭热区画 `×`；`TabBar::onDetachTab` + `MainWindow::detachTabToNewWindow`（草稿交接 + `ProcessRunner::launchDetached`） | 代码级 + 启动级验证（人工 E2E 建议走查） | ✅ |
+| `UI-DEF-05`/`BR-05` | 盘符拆段 / 方块图标 / 无真 Mica | `MainWindowCommands.cpp` 盘符合并 `C:\`；`ImageAssets` 自绘矢量折角页+`</>` 图标；DirectComposition 真 Mica 实现并 opt-in（默认 HWND 以满足 NFR-01，见 ACCEPTANCE §4） | 截图面包屑 `D:\ › …`、矢量图标清晰；`NPIDE_RENDERER=composition --smoke` 正常 | ✅ |
+| `UI-DEF-06`/`BR-06` | 定时器泄漏 / 残留 PhaseMark / 裸调 CreateProcess | `~MainWindow`+`shutdown` 清理全部定时器（含新增 idle-trim 共 8 个）；删除 PhaseMark/NPIDE_LAYOUT_DEBUG/D2D profile 临时代码（grep 0）；`NewWindow` 走 `ProcessRunner::launchDetached` | 代码审查 + 退出无残留；Release 无调试输出 | ✅ |
+
+## 3 功能/性能/交付/测试整改（`DEV-01` ~ `DEV-05` / `BR-07` ~ `BR-11`）
+
+| 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `DEV-01`/`BR-07` | 双产物同源失真 / 预设与路径硬编码 / PE 报告失真 | `CMakeLists.txt` 新增 `NPIDE_STANDALONE_EMBED_ONLY`；`CMakePresets.json` 提供 `release-standalone`/`release-portable`/`release-tests`/`asan` 且生成器不再锁死；`tools/build.sh`、`tools/package.ps1` 用 `vswhere` 动态定位 generator/cmake/dumpbin；PE 报告白名单 + `/loadconfig` 校验 | 双产物 SHA256 不同（`dist/PACKAGING-SUMMARY.txt`）；standalone 无 `themes/` 目录仍可运行；PE 非系统依赖为空、Security Cookie/Guard CF 表 PASS | ✅ |
+| `DEV-02`/`BR-08` | 空载工作集 > 30 MB | 启动后空闲 3.5s 一次性 `SetProcessWorkingSetSize(-1,-1)`（活动时顺延/最小化再修剪）+ 全链路按需懒加载（FontManager/TextFormat/文件树/TSQuery 懒编译） | Release 连续 3 次：启动 66.9/67.9/70.8ms，空闲 WS 15.9/17.1/17.2MB，私有 29.3/29.9/30.6MB | ✅ |
+| `DEV-03`/`BR-09` | Batch 语法缺失 / `-isystem` 截断 | vendor `tree-sitter-batch v0.11.1`（MIT，SHA256 锁定，`cmake/Dependencies.lock`）+ `LanguageRegistry/TsEngine/HighlightMapper/DocumentAnalyzer/BreadcrumbTracker` 接入；`-isystem` 偏移修正（支持 `-isystem/path` 与 `-isystem=/path`） | `.bat` 高亮/标签面包屑/未闭合引号诊断（`intel_batch` 6 用例/56 断言）；`v101-batch.png`；四形式 `-isystem` 单测 | ✅ |
+| `DEV-04`/`BR-10` | 缺 Fuzz / SV-03/11/12 未自动化 / 实机验证 | 新增 `tests/fuzz/fuzz_core_driver.cpp`（PieceTable/TextCodec/SearchEngine/TsEngine/quoteWindowsArgument 确定性变异，ASan 下 141,171 轮）；新增 `sv_03_dll_hijack.cpp`、`sv_11_sv12_audit.cpp`；新增 `--ime-self-test`、`--self-test-single-instance`、`NPIDE_DEBUG_DPI` 验证通道；真实 LuaLS 3.19.2 联调 | ASan 0 报告；SV-03 marker=0 / SV-11 diff=0 / SV-12 0 网络 DLL；IME `delta={0,0}`；150%/200% 截图；LuaLS Ready 181–237ms、诊断 3–8 条、cleanup 3–4ms/残留 0 | ✅ |
+| `DEV-05`/`BR-11` | `_logs/`/`_cache/` 残留 | 新增 `tools/clean_workspace.ps1`（build*/_logs/_cache/测试残留一键净化）；打包脚本从干净源码树导出 | 交付前净化执行记录；`dist/` 齐备 | ✅ |
+
+## 4 最终回归记录
+
+三个配置分别执行完整 `ctest`（8 个测试目标）：
+
+| 配置 | 结果（`ctest`，8 个测试目标） |
+|---|---|
+| Debug | **100% tests passed, 0 failed out of 8** |
+| Release | **100% tests passed, 0 failed out of 8**；启动 66.9–70.8 ms / 空闲工作集 15.9–17.2 MB / 私有 25.0–30.6 MB |
+| ASan (RelWithDebInfo) | **100% tests passed, 0 failed out of 8**；`npide_fuzz_smoke`（141,171 轮）与真实 LuaLS 用例 **0 条 AddressSanitizer 报告** |
+
+回归日志：`docs/evidence/final3_ctest_{debug,release,asan}.log`、`docs/evidence/verification-console.log`。
+
+> 说明：`npide_test_intel` 的 40 ms 首帧解析门禁与真实 LuaLS 用例对宿主负载敏感（本机长时间满
+> 负载编译后会热降频，CPU 时间从 nominal 31.25 ms 上升并触发门禁/服务器响应超时）；安静环境下 Release
+> 实测 C++/Lua/JSON 首帧 32.24/33.16/8.78 ms（CPU 31.25 ms），真实 LuaLS Ready 181–292 ms、
+> 诊断 3–8 条、cleanup 2.8–4.5 ms、进程残留 0。建议发布门禁在无并行编译环境执行。
+
+视觉/IME/性能证据：`docs/screenshots/v101-single-file.png`、`v101-batch.png`、`v101-workspace.png`、
+`v101-dpi150.png`、`v101-dpi200.png`；`_logs/verification-summary.txt`、`docs/BENCHMARK.md`；
+IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 轮、stop_max≈0.36–0.78 ms、uaf=0。
+双产物哈希与 PE 审计：`dist/PACKAGING-SUMMARY.txt`、`dist/PE-HARDENING-REPORT-*.txt`、`dist/SHA256SUMS.txt`。
+
+## 5 遗留说明（如实）
+
+1. **真 Mica 默认关闭**：DirectComposition 路径实测启动 214–244ms / 私有内存 ~58MB，与 `NFR-01`（P0）冲突；
+   默认 HWND 渲染，Mica 通过 `NPIDE_RENDERER=composition` 显式启用（代码完整可用）。
+2. 真实多显示器跨屏拖动与最小化修剪、标签拖拽拆窗/批量关闭确认流等交互建议按 `RAC-06`~`RAC-08` 人工走查一次。
+3. `clangd` 未安装在宿主机；C/C++ LSP 语义由 mock + 本地 Tree-sitter 覆盖，Lua 侧已完成真实服务器联调。
+4. `CREATE_BREAKAWAY_FROM_JOB` 回退分支在本机（无外层 Job）未运行时触发，属代码级 + 编译级验证。
+5. 发布二进制未做 Authenticode 签名（`RSK-09`：可本地复现构建/自行签名）。

@@ -103,8 +103,12 @@ public:
     TsEngine& operator=(const TsEngine&) = delete;
 
     static bool grammarAvailable(LanguageId language);
-    // "c" / "cpp" / "lua" / "json" / "cmake" / "markdown" / "powershell".
+    // "c" / "cpp" / "lua" / "json" / "cmake" / "markdown" / "powershell" / "batch".
     static const char* grammarToken(LanguageId language);
+
+    // Test/diagnostic seam for R3.3: number of TSQueries compiled so far
+    // process-wide. grammarAvailable()/hasTreeSitter() must not increase it.
+    static std::size_t compiledQueryCount() noexcept;
 
     // Raises the parser cancellation flag (a subsequent/ongoing parse aborts).
     // Only scoped for the owning thread; used as a last-resort DoS guard.

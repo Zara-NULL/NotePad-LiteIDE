@@ -15,22 +15,26 @@
 #include <system_error>
 #include <vector>
 
+#include "core/Encoding.hpp"
 #include "core/LanguageId.hpp"
+#include "core/PathUtil.hpp"
 #include "security/Limits.hpp"
 #include "security/PathSanitizer.hpp"
 
 namespace npide {
 namespace {
 
-// _dupenv_s keeps the /W4 /sdl build warning free (no C4996 getenv).
+// _wdupenv_s keeps the /W4 /sdl build warning free (no C4996 getenv); the
+// value is converted to UTF-8 immediately (SR-07).
 std::optional<std::string> environmentValue(const char* name) {
-    char* buffer = nullptr;
+    wchar_t* buffer = nullptr;
     std::size_t length = 0;
-    if (_dupenv_s(&buffer, &length, name) != 0 || buffer == nullptr) return std::nullopt;
-    std::string value(buffer);
+    const std::wstring wideName = Utf8ToWide(name);
+    if (_wdupenv_s(&buffer, &length, wideName.c_str()) != 0 || buffer == nullptr) return std::nullopt;
+    const std::wstring value(buffer);
     std::free(buffer);
     if (value.empty()) return std::nullopt;
-    return value;
+    return WideToUtf8(value);
 }
 
 namespace fs = std::filesystem;
@@ -70,8 +74,8 @@ std::string lowerAscii(std::string_view text) {
 }
 
 bool pathEquals(const fs::path& a, const fs::path& b) {
-    return lowerAscii(a.lexically_normal().generic_string()) ==
-           lowerAscii(b.lexically_normal().generic_string());
+    return lowerAscii(path::PathToUtf8(a.lexically_normal())) ==
+           lowerAscii(path::PathToUtf8(b.lexically_normal()));
 }
 
 const std::vector<fs::path>& builtinBoundaries() {
@@ -255,7 +259,7 @@ ProjectInfo ProjectRootSniffer::sniff(const std::filesystem::path& fileOrDirecto
         std::error_code iterateError;
         for (fs::directory_iterator it(current, fs::directory_options::skip_permission_denied, iterateError), end;
              it != end && !iterateError; it.increment(iterateError)) {
-            const std::string name = it->path().filename().generic_string();
+            const std::string name = path::PathToUtf8(it->path().filename());
             for (const MarkerDefinition& marker : kMarkers) {
                 if (marker.wildcard) {
                     if (isWildcardMatch(marker.name, name)) {
@@ -337,7 +341,7 @@ LanguageId ProjectRootSniffer::detectPrimaryLanguage(const std::filesystem::path
          it != end && !error; it.increment(error)) {
         std::error_code statusError;
         if (!it->is_regular_file(statusError)) continue;
-        const LanguageId language = languageFromExtension(it->path().extension().generic_string());
+        const LanguageId language = languageFromExtension(path::PathToUtf8(it->path().extension()));
         if (language == LanguageId::PlainText) continue;
         ++counts[language];
     }

@@ -17,9 +17,12 @@
 #include <system_error>
 #include <utility>
 
+#include "core/Log.hpp"
+#include "core/PathUtil.hpp"
 #include "core/Encoding.hpp"
 #include "core/StringUtil.hpp"
 #include "platform/KnownFolders.hpp"
+#include "security/SanitizedLogger.hpp"
 
 namespace npide {
 
@@ -71,6 +74,17 @@ bool WriteAll(HANDLE file, std::string_view bytes) {
     return true;
 }
 
+// Structured, redacted diagnostics for ACL preservation failures (SR-08):
+// never log raw secrets; the path is passed through SanitizedLogger::sanitize.
+void WarnSecurityIssue(const char* what, const std::filesystem::path& path,
+                       DWORD errorCode) {
+    const std::string sanitizedPath =
+        SanitizedLogger::sanitize(npide::path::PathToUtf8(path));
+    Log::warn("atomic-writer",
+              std::string(what) + " path=" + sanitizedPath + " error=" +
+                  std::to_string(errorCode) + " (" + sys::formatWin32Error(errorCode) + ")");
+}
+
 void PreserveSecurityDescriptor(const std::filesystem::path& from,
                                 const std::filesystem::path& to) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -82,15 +96,34 @@ void PreserveSecurityDescriptor(const std::filesystem::path& from,
         DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
         &owner, &group, &dacl, nullptr, &descriptor);
     if (result != ERROR_SUCCESS || descriptor == nullptr) {
+        if (descriptor != nullptr) {
+            ::LocalFree(descriptor);
+        }
+        WarnSecurityIssue("cannot read security descriptor; DACL not preserved:", from, result);
         return;
     }
-    // Only the DACL is reapplied; the owner needs SeRestorePrivilege on files
-    // we do not own. Everything here is best effort (SB-D02 "淇濈暀鎴栬鍛?).
-    ::SetNamedSecurityInfoW(const_cast<LPWSTR>(to.c_str()), SE_FILE_OBJECT,
-                            DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+    // Only the DACL and its inheritance-protection flag are reapplied; taking
+    // ownership would require SeRestorePrivilege on files we do not own.
+    // Best effort per SB-D02 ("preserve or warn").
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    SECURITY_INFORMATION securityInfo = DACL_SECURITY_INFORMATION;
+    if (::GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE) {
+        securityInfo |= ((control & SE_DACL_PROTECTED) != 0)
+                            ? PROTECTED_DACL_SECURITY_INFORMATION
+                            : UNPROTECTED_DACL_SECURITY_INFORMATION;
+    } else {
+        WarnSecurityIssue("cannot query SE_DACL_PROTECTED; inheritance flag may change:", from,
+                          ::GetLastError());
+    }
+    const DWORD setResult = ::SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(to.c_str()), SE_FILE_OBJECT, securityInfo, nullptr, nullptr, dacl,
+        nullptr);
+    if (setResult != ERROR_SUCCESS) {
+        WarnSecurityIssue("cannot apply preserved DACL:", to, setResult);
+    }
     ::LocalFree(descriptor);
 }
-
 std::optional<FILETIME> QueryLastWriteTime(const std::filesystem::path& path) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
@@ -297,13 +330,13 @@ bool ensureDirectory(const std::filesystem::path& directory, std::string* error)
     std::filesystem::create_directories(directory, code);
     if (code) {
         if (error != nullptr) {
-            *error = "cannot create directory " + directory.string() + ": " + code.message();
+            *error = "cannot create directory " + npide::path::PathToUtf8(directory) + ": " + code.message();
         }
         return false;
     }
     if (!std::filesystem::is_directory(directory, code) || code) {
         if (error != nullptr) {
-            *error = "path exists but is not a directory: " + directory.string();
+            *error = "path exists but is not a directory: " + npide::path::PathToUtf8(directory);
         }
         return false;
     }

@@ -1,0 +1,11 @@
+﻿90d6d882feb41db64f35a79b165ab2e638f1d8d78e8602505a7d14b9cfc3fb98  NotePad-LiteIDE-1.0.1-standalone\NotePadLiteIDE.exe
+93bb6b2d628d3e399a74a76ff4538933b9cfb71afca7c33364a3cccb6909cd88  NotePad-LiteIDE-1.0.1-standalone\README.md
+fd0dc63a94b57d2d6d3b0ad5f31664e04f0a96e8b9838f469efd294673d2ff2b  NotePad-LiteIDE-1.0.1-standalone\SBOM.md
+f564b63488234373c325ea2e40e1d51fc1588365d2caf4f92f02c0099cfb446b  NotePad-LiteIDE-1.0.1-standalone.zip
+f6b0f55bd75a66cd09cb6dd859a48e8b5592a8b00573ad448acdd4924fa7bc13  NotePad-LiteIDE-1.0.1-portable\NotePadLiteIDE.exe
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  NotePad-LiteIDE-1.0.1-portable\portable.flag
+93bb6b2d628d3e399a74a76ff4538933b9cfb71afca7c33364a3cccb6909cd88  NotePad-LiteIDE-1.0.1-portable\README.md
+fd0dc63a94b57d2d6d3b0ad5f31664e04f0a96e8b9838f469efd294673d2ff2b  NotePad-LiteIDE-1.0.1-portable\SBOM.md
+6fe99fe2200f2f3d5eb817bac52980f871cc1284fa286372f6689ccad99f1928  NotePad-LiteIDE-1.0.1-portable\themes\ide-dark.json
+cb0c7425b750e4fc30b34ddb2e14d362b27354db3145bb96660d4e1233355990  NotePad-LiteIDE-1.0.1-portable\themes\notepad-light.json
+8902b890c06bc2d9c063034294de0126792cd9a2e0998e8ca064936e8b971d33  NotePad-LiteIDE-1.0.1-portable.zip

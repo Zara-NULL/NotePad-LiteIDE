@@ -106,6 +106,14 @@ std::string JoinComponents(const std::vector<std::string>& parts, std::size_t fi
 
 }  // namespace
 
+std::string PathToUtf8(const fs::path& path) {
+    return WideToUtf8(path.native());
+}
+
+fs::path PathFromUtf8(std::string_view utf8) {
+    return fs::path(Utf8ToWide(utf8));
+}
+
 std::string Normalize(std::string_view path) {
     if (path.empty()) {
         return {};

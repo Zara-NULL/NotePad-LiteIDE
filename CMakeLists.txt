@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(NotePadLiteIDE
-    VERSION 1.0.0
+    VERSION 1.0.1
     DESCRIPTION "NotePad-LiteIDE - lightweight native IDE for Windows"
     LANGUAGES C CXX RC)
 
@@ -22,6 +22,9 @@ option(NPIDE_BUILD_TESTS "Build unit / security / bench test targets" ON)
 option(NPIDE_ENABLE_ASAN "Enable AddressSanitizer (test configurations)" OFF)
 option(NPIDE_ENABLE_LTO "Enable /GL + /LTCG for Release targets" ON)
 option(NPIDE_GRAMMAR_P1 "Build the optional P1 grammar set" OFF)
+option(NPIDE_STANDALONE_EMBED_ONLY
+    "Strict single-exe product: themes/grammars must be embedded, external themes/ ignored"
+    OFF)
 
 set(NPIDE_SRC "${PROJECT_SOURCE_DIR}/src")
 set(NPIDE_RES "${PROJECT_SOURCE_DIR}/resources")
@@ -106,6 +109,14 @@ target_link_libraries(npide_ui
     PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform
     PRIVATE d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)
 
+if(NPIDE_STANDALONE_EMBED_ONLY)
+    target_compile_definitions(npide_ui_obj PRIVATE NPIDE_STANDALONE_EMBED_ONLY=1)
+    target_compile_definitions(npide_ui INTERFACE NPIDE_STANDALONE_EMBED_ONLY=1)
+    message(STATUS "dual-product: STANDALONE (embedded-only themes)")
+else()
+    message(STATUS "dual-product: PORTABLE (external themes/ overrides enabled)")
+endif()
+
 # ------------------------------------------------------------ application exe
 set(NPIDE_GENERATED_RES "${CMAKE_BINARY_DIR}/generated_res")
 configure_file("${NPIDE_RES}/app.rc.in" "${NPIDE_GENERATED_RES}/app.rc" @ONLY)
@@ -121,6 +132,9 @@ npide_apply_defaults(NotePadLiteIDE)
 npide_apply_security_flags(NotePadLiteIDE)
 target_include_directories(NotePadLiteIDE PRIVATE "${CMAKE_BINARY_DIR}/generated_res")
 target_link_libraries(NotePadLiteIDE PRIVATE npide_ui)
+if(NPIDE_STANDALONE_EMBED_ONLY)
+    target_compile_definitions(NotePadLiteIDE PRIVATE NPIDE_STANDALONE_EMBED_ONLY=1)
+endif()
 set_target_properties(NotePadLiteIDE PROPERTIES
     VS_DEBUGGER_WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 add_dependencies(NotePadLiteIDE npide_icon)

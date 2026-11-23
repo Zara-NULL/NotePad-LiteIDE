@@ -1,6 +1,6 @@
 # NotePad-LiteIDE — 第三方依赖 SBOM 清单
 
-文档编号：`SBOM-NPIDE-001` · 版本：`v1.0` · 生成时间：2026-11-23T05:27:12Z
+文档编号：`SBOM-NPIDE-001` · 版本：`v1.0` · 生成时间：2026-11-23T09:34:19Z
 
 > 全部依赖均以源码形式 vendor 于 `third_party/`，离线可复现构建（NFR-10）。
 > 版本以 Git tag/Release 锁定，SHA256 为源码压缩包哈希（SB-L05）。
@@ -20,6 +20,7 @@
 | `nlohmann_json` | `v3.12.0` | MIT | 允许（宽松协议） | `4b92eb0c06d10683` |
 | `catch2` | `v3.8.1` | BSL-1.0 | 允许（宽松协议） | `18b3f70ac80fccc3` |
 | `pcre2` | `pcre2-10.45` | BSD-3-Clause WITH PCRE2-exception | 允许（宽松协议） | `35ce7d21f511c4a8` |
+| `tree-sitter-batch` | `v0.11.1` | MIT | 允许（宽松协议） | `01a3b1b7a1dd210f` |
 
 ## 2 完整源码哈希
 
@@ -35,6 +36,7 @@ tree-sitter-markdown sha256=481ce2c1cce7b1130bc8455c186052bd0fa461f1ff488666994c
 nlohmann_json sha256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187 url=https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.12.0
 catch2 sha256=18b3f70ac80fccc340d8c6ff0f339b2ae64944782f8d2fca2bd705cf47cadb79 url=https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.8.1
 pcre2 sha256=35ce7d21f511c4a81d7079164077d25fbc41af00f19e1b547801df905c5f0fab url=https://codeload.github.com/PCRE2Project/pcre2/tar.gz/refs/tags/pcre2-10.45
+tree-sitter-batch sha256=01a3b1b7a1dd210ff05c42324ab95a29294a4a7a38ac848498ad5727fa702054 url=https://codeload.github.com/wharflab/tree-sitter-batch/tar.gz/refs/tags/v0.11.1
 ```
 
 ## 3 拒绝清单说明

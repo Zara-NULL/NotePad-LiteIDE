@@ -62,11 +62,11 @@ bool WriteFileAtomic(const std::filesystem::path& target, std::string_view bytes
         std::filesystem::create_directories(target.parent_path(), ec);
     }
     const std::filesystem::path temp =
-        target.string() + ".tmp-" + std::to_string(::GetCurrentProcessId());
+        path::PathToUtf8(target) + ".tmp-" + std::to_string(::GetCurrentProcessId());
     {
         std::ofstream out(temp, std::ios::out | std::ios::trunc | std::ios::binary);
         if (!out.is_open()) {
-            if (error != nullptr) *error = "cannot open temporary trust file: " + temp.string();
+            if (error != nullptr) *error = "cannot open temporary trust file: " + path::PathToUtf8(temp);
             return false;
         }
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -120,7 +120,7 @@ bool WorkspaceTrust::load(std::string* error) {
     }
     if (corrupt || !document.is_object()) {
         if (error != nullptr) {
-            *error = "trust file is corrupt: " + paths_.trustFile.string();
+            *error = "trust file is corrupt: " + path::PathToUtf8(paths_.trustFile);
         }
         return false;
     }
@@ -131,7 +131,7 @@ bool WorkspaceTrust::load(std::string* error) {
         for (const nlohmann::json& entry : *it) {
             if (!entry.is_string()) continue;
             const std::string normalized =
-                normalizeRoot(std::filesystem::path(entry.get<std::string>()));
+                normalizeRoot(npide::path::PathFromUtf8(entry.get<std::string>()));
             if (normalized.empty()) continue;
             if (loaded.size() >= kMaxTrustedRoots) break;
             if (std::find(loaded.begin(), loaded.end(), normalized) == loaded.end()) {

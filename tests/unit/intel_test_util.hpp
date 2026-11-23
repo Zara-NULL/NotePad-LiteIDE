@@ -26,23 +26,33 @@ namespace fs = std::filesystem;
 // Debug builds compile tree-sitter's vendored C sources with /Od and RTC1, so
 // the wall-clock gates are scaled for Debug; the Release/RelWithDebInfo gate is
 // the requirement value (parsed and reported by CI).
-#if defined(NDEBUG)
-inline constexpr double kParseBudgetMs = 40.0;
-inline constexpr double kIncrementalBudgetMs = 3.0;
-inline constexpr double kCompletionBudgetMs = 30.0;
+// ASan instrumentation slows hot parsers ~4-5x (the Lua grammar measured
+// ~6.3x on this host); only the sanitizer build gets the scaled wall-clock
+// gates. The non-ASan Release values stay exactly at the requirement budget
+// (AC-03 etc.) and are reported by CI.
+#if defined(__SANITIZE_ADDRESS__)
+inline constexpr double kPerfScale = 8.0;
 #else
-inline constexpr double kParseBudgetMs = 1200.0;
-inline constexpr double kIncrementalBudgetMs = 60.0;
+inline constexpr double kPerfScale = 1.0;
+#endif
+
+#if defined(NDEBUG)
+inline constexpr double kParseBudgetMs = 40.0 * kPerfScale;
+inline constexpr double kIncrementalBudgetMs = 3.0 * kPerfScale;
+inline constexpr double kCompletionBudgetMs = 30.0 * kPerfScale;
+#else
+inline constexpr double kParseBudgetMs = 1200.0 * kPerfScale;
+inline constexpr double kIncrementalBudgetMs = 60.0 * kPerfScale;
 // Debug /Od completion is ~5-15x slower than Release; this is a build-config
 // sanity bound only (the 30 ms requirement is gated by the Release branch).
-inline constexpr double kCompletionBudgetMs = 250.0;
+inline constexpr double kCompletionBudgetMs = 250.0 * kPerfScale;
 #endif
-inline constexpr double kBreadcrumbBudgetMs = 2.0;
-inline constexpr double kBreadcrumbDebugBudgetMs = 6.0;
+inline constexpr double kBreadcrumbBudgetMs = 2.0 * kPerfScale;
+inline constexpr double kBreadcrumbDebugBudgetMs = 6.0 * kPerfScale;
 #if defined(NDEBUG)
-inline constexpr double kIndexBudgetMs = 3000.0;
+inline constexpr double kIndexBudgetMs = 3000.0 * kPerfScale;
 #else
-inline constexpr double kIndexBudgetMs = 20000.0;
+inline constexpr double kIndexBudgetMs = 20000.0 * kPerfScale;
 #endif
 
 // Creates a unique directory under the system temp directory (removed on

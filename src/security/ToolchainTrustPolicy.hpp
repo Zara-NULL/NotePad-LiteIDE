@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,28 @@ public:
     // ACL heuristic for L2: rejects directories writable by Everyone / Users.
     static bool aclLooksSafe(const std::filesystem::path& directory, std::string* reason);
 
+    // Authenticode verification for L1 critical entry points (vswhere.exe).
+    // Returns true only when WinVerifyTrust succeeds with a Microsoft signer
+    // subject. Results are cached per canonical path (SB-C01 L1 requirement).
+    // Added in v1.0.1 (VULN-02 / SR-02).
+    static bool isMicrosoftSigned(const std::filesystem::path& path, std::string* reason);
+
+    // Controlled registration of an *official* VS/BuildTools/Windows Kits root
+    // that was discovered through a verified Microsoft-signed source (vswhere)
+    // or an HKLM administrator-protected install location (SB-C01 L1 row ①/③).
+    // The root is canonicalized (junctions/symlinks followed) and lower-cased
+    // into a thread-safe official-root list; classify() then grants L1 to
+    // binaries below it. A root whose ACL grants Everyone/Users write access is
+    // NOT promoted: classification logs a sanitized warning and falls back to
+    // the normal L2/L3 path. Registration never re-opens environment variables
+    // (VSINSTALLDIR / WindowsSdkDir / exeDir stay untrusted).
+    // Added in v1.0.1 regression fix (SB-C01 official-root API).
+    void addOfficialRoot(const std::filesystem::path& root, std::string* reason = nullptr);
+
+    // Canonical storage key for an official root: junction/symlink-resolved,
+    // long-path prefix removed, separators normalized and ASCII lower-cased.
+    static std::string canonicalRootKey(const std::filesystem::path& root);
+
     // Explicit user escape hatch (L3 manual add, requires UI confirmation).
     TrustVerdict classifyManuallyApproved(const std::filesystem::path& candidate) const;
 
@@ -57,6 +80,8 @@ public:
 
 private:
     ToolchainTrustContext context_;
+    mutable std::mutex officialRootsMutex_;
+    std::vector<std::string> officialRoots_;  // canonical lower-case UTF-8 keys
 };
 
 }  // namespace npide

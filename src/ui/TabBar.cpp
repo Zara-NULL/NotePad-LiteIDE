@@ -146,7 +146,7 @@ void TabBar::paint(D2DContext& context) {
         if (hovered && closeHoverIndex_ == static_cast<int>(i)) {
             context.fillRoundedRect(close, 4.0f, theme.tabCloseHoverBackground);
         }
-        if (tab.modified) {
+        if (tab.modified && closeHoverIndex_ != static_cast<int>(i)) {
             const float dot = 7.0f;
             context.fillCircle({close.center().x, close.center().y}, dot * 0.5f, theme.tabDirtyDot);
         } else {
@@ -180,7 +180,12 @@ bool TabBar::onMouseMove(PointF point) {
     hoverIndex_ = hit;
     closeHoverIndex_ = closeHover;
     newTabHover_ = newTabHover;
-    if (dragIndex_ >= 0 && (std::fabs(point.x - dragStart_.x) > 6.0f)) {
+    if (dragIndex_ >= 0) {
+        dragPoint_ = point;
+        if (std::fabs(point.x - dragStart_.x) > 6.0f ||
+            std::fabs(point.y - dragStart_.y) > 6.0f) {
+            dragMoved_ = true;
+        }
         const int target = hit;
         dragTarget_ = target >= 0 ? target : dragIndex_;
     }
@@ -210,6 +215,8 @@ bool TabBar::onMouseDown(PointF point, MouseButton button) {
         dragIndex_ = hit;
         dragTarget_ = hit;
         dragStart_ = point;
+        dragPoint_ = point;
+        dragMoved_ = false;
         ensureIndexVisible(hit);
         return true;
     }
@@ -221,14 +228,26 @@ bool TabBar::onMouseDown(PointF point, MouseButton button) {
 }
 
 bool TabBar::onMouseUp(PointF point, MouseButton button) {
-    (void)point;
     if (button != MouseButton::Left) return false;
     pressedIndex_ = -1;
-    if (dragIndex_ >= 0 && dragTarget_ >= 0 && dragTarget_ != dragIndex_ && delegate_.onReorder) {
-        delegate_.onReorder(dragIndex_, dragTarget_);
+    if (dragIndex_ >= 0) {
+        const bool outsideStrip = point.y > bounds_.bottom + 18.0f ||
+                                  point.y < bounds_.top - 18.0f ||
+                                  point.x < bounds_.left - 24.0f ||
+                                  point.x > bounds_.right + 80.0f;
+        if (dragMoved_ && outsideStrip && delegate_.onDetachTab) {
+            POINT screenPoint{};
+            ::GetCursorPos(&screenPoint);
+            delegate_.onDetachTab(dragIndex_, PointF{static_cast<float>(screenPoint.x),
+                                                      static_cast<float>(screenPoint.y)});
+        } else if (dragIndex_ >= 0 && dragTarget_ >= 0 && dragTarget_ != dragIndex_ &&
+                   delegate_.onReorder) {
+            delegate_.onReorder(dragIndex_, dragTarget_);
+        }
     }
     dragIndex_ = -1;
     dragTarget_ = -1;
+    dragMoved_ = false;
     return false;
 }
 

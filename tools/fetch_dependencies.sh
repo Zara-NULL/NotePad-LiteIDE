@@ -55,6 +55,7 @@ tree-sitter-lua https://codeload.github.com/tree-sitter-grammars/tree-sitter-lua
 tree-sitter-json https://codeload.github.com/tree-sitter/tree-sitter-json/tar.gz/refs/tags/v0.24.8
 tree-sitter-cmake https://codeload.github.com/uyha/tree-sitter-cmake/tar.gz/refs/tags/v0.7.6
 tree-sitter-powershell https://codeload.github.com/airbus-cert/tree-sitter-powershell/tar.gz/refs/tags/v0.26.6
+tree-sitter-batch https://codeload.github.com/wharflab/tree-sitter-batch/tar.gz/refs/tags/v0.11.1
 EOF
 
 echo "-- grammar markdown (block+inline)"

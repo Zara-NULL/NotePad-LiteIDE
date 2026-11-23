@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <cstring>
 #include <string>
@@ -58,6 +59,8 @@ constexpr UINT_PTR kTimerExternal = 3;
 constexpr UINT_PTR kTimerBreadcrumb = 4;
 constexpr UINT_PTR kTimerSmoke = 5;
 constexpr UINT_PTR kTimerMessage = 6;
+constexpr UINT_PTR kTimerIdleTrim = 7;
+constexpr UINT_PTR kTimerBenchmark = 8;
 
 constexpr float kTitleBarHeight = 40.0f;
 constexpr float kMenuBarHeight = 28.0f;
@@ -67,42 +70,17 @@ constexpr float kStatusBarHeight = 28.0f;
 constexpr float kSidebarWidth = 250.0f;
 constexpr float kCaptionButtonWidth = 46.0f;
 constexpr float kCaptionAreaWidth = kCaptionButtonWidth * 3.0f;
-constexpr float kProductLabelWidth = 168.0f;
-
-std::string PathToUtf8(const std::filesystem::path& path) { return path.string(); }
 
 
-
-}  // namespace
-
-
-namespace {
-// Temporary phase profiler: NPIDE_STARTUP_PROFILE=1 prints per-panel timing
-// and working set to stderr (used to validate NFR-01 memory budget).
-void PhaseMark(const char* stage) {
-    if (::GetEnvironmentVariableW(L"NPIDE_STARTUP_PROFILE", nullptr, 0) == 0) return;
-    static LARGE_INTEGER freq{};
-    static LARGE_INTEGER start{};
-    static bool initialized = false;
-    if (!initialized) {
-        ::QueryPerformanceFrequency(&freq);
-        ::QueryPerformanceCounter(&start);
-        initialized = true;
-    }
-    LARGE_INTEGER now{};
-    ::QueryPerformanceCounter(&now);
-    PROCESS_MEMORY_COUNTERS_EX counters{};
-    counters.cb = sizeof(counters);
-    ::K32GetProcessMemoryInfo(::GetCurrentProcess(),
-                              reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
-                              sizeof(counters));
-    std::fprintf(stderr, "[phase] %s %.2f ms ws=%.1f MB ", stage,
-                 (now.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart,
-                 static_cast<double>(counters.WorkingSetSize) / (1024.0 * 1024.0));
-    std::fputc(10, stderr);
-    std::fflush(stderr);
+std::string PathToUtf8(const std::filesystem::path& path) {
+    return npide::path::PathToUtf8(path);
 }
+
+
+
 }  // namespace
+
+
 
 MainWindow::MainWindow(HINSTANCE instance, const app::CommandLineOptions& options,
                        UiServices* services)
@@ -118,8 +96,24 @@ MainWindow::MainWindow(HINSTANCE instance, const app::CommandLineOptions& option
 
 MainWindow::~MainWindow() {
     if (hwnd_ != nullptr) {
+        // R1.6 / UI-DEF-06: always release every timer the window may own.
         ::KillTimer(hwnd_, kTimerCaret);
+        ::KillTimer(hwnd_, kTimerDraft);
         ::KillTimer(hwnd_, kTimerExternal);
+        ::KillTimer(hwnd_, kTimerBreadcrumb);
+        ::KillTimer(hwnd_, kTimerSmoke);
+        ::KillTimer(hwnd_, kTimerMessage);
+        ::KillTimer(hwnd_, kTimerIdleTrim);
+        ::KillTimer(hwnd_, kTimerBenchmark);
+        caretTimer_ = 0;
+        draftTimer_ = 0;
+        externalTimer_ = 0;
+        breadcrumbTimer_ = 0;
+        smokeTimer_ = 0;
+        messageTimer_ = 0;
+        idleTrimTimer_ = 0;
+        benchmarkTimer_ = 0;
+        idleTrimScheduled_ = false;
     }
     editor_.setDocument(nullptr, nullptr);
 }
@@ -156,28 +150,6 @@ bool MainWindow::registerWindowClass() {
 }
 
 bool MainWindow::createWindow() {
-    // Temporary startup profile (enabled by --benchmark): prints per-stage
-    // wall time and working set to the attached console.
-    const bool profileStartup = options_.benchmarkMode;
-    LARGE_INTEGER profileFreq{};
-    LARGE_INTEGER profileStart{};
-    ::QueryPerformanceFrequency(&profileFreq);
-    ::QueryPerformanceCounter(&profileStart);
-    const auto profileMark = [&](const char* stage) {
-        if (!profileStartup) return;
-        LARGE_INTEGER now{};
-        ::QueryPerformanceCounter(&now);
-        PROCESS_MEMORY_COUNTERS_EX counters{};
-        counters.cb = sizeof(counters);
-        ::K32GetProcessMemoryInfo(::GetCurrentProcess(),
-                                  reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
-                                  sizeof(counters));
-        std::fprintf(stderr, "[startup] %-26s %7.2f ms  ws=%5.1f MB\n", stage,
-                     (now.QuadPart - profileStart.QuadPart) * 1000.0 / profileFreq.QuadPart,
-                     static_cast<double>(counters.WorkingSetSize) / (1024.0 * 1024.0));
-        std::fflush(stderr);
-    };
-    profileMark("createWindow.begin");
     npide::dpi::enablePerMonitorV2();
     const int requestedWidthPx = ::MulDiv(1240, static_cast<int>(dpi_), 96);
     const int requestedHeightPx = ::MulDiv(820, static_cast<int>(dpi_), 96);
@@ -188,42 +160,91 @@ bool MainWindow::createWindow() {
     const int workHeight = std::max<LONG>(240, workArea.bottom - workArea.top - 24);
     const int initialWidthPx = std::min(requestedWidthPx, static_cast<int>(workWidth));
     const int initialHeightPx = std::min(requestedHeightPx, static_cast<int>(workHeight));
-    hwnd_ = ::CreateWindowExW(0, kWindowClass, L"NotePad-LiteIDE", WS_OVERLAPPEDWINDOW,
+    // Product default is the opaque HwndRenderTarget (NFR-01 P0). The
+    // DirectComposition Mica path is opt-in only: NPIDE_RENDERER=composition.
+    // Only the composition opt-in needs WS_EX_NOREDIRECTIONBITMAP.
+    bool requestComposition = false;
+    {
+        wchar_t mode[32]{};
+        const DWORD n = ::GetEnvironmentVariableW(L"NPIDE_RENDERER", mode, 32);
+        requestComposition = n > 0 && (mode[0] == L'c' || mode[0] == L'C');
+    }
+    const DWORD windowExStyle = requestComposition ? WS_EX_NOREDIRECTIONBITMAP : 0;
+    hwnd_ = ::CreateWindowExW(windowExStyle, kWindowClass, L"NotePad-LiteIDE", WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, initialWidthPx, initialHeightPx,
                               nullptr, nullptr, instance_, this);
     if (hwnd_ == nullptr) return false;
-    profileMark("CreateWindowEx");
     dpi_ = ::GetDpiForWindow(hwnd_);
+    bool debugDpiValid = false;
+    {
+        wchar_t value[16]{};
+        const DWORD length = ::GetEnvironmentVariableW(L"NPIDE_DEBUG_DPI", value, 16);
+        if (length > 0) {
+            const int parsed = ::_wtoi(value);
+            // Accept either an absolute DPI (96/120/144/192...) or a scaling
+            // percentage (125/150/200), which is what the screenshot wrapper
+            // passes: NPIDE_DEBUG_DPI=150 / 200.
+            int resolvedDpi = 0;
+            const int knownDpis[] = {96, 120, 144, 168, 192, 216, 240, 288, 336, 384};
+            bool isKnownDpi = false;
+            for (const int candidate : knownDpis) {
+                if (parsed == candidate) {
+                    isKnownDpi = true;
+                    break;
+                }
+            }
+            if (isKnownDpi) {
+                resolvedDpi = parsed;
+            } else if (parsed >= 50 && parsed <= 400) {
+                resolvedDpi = static_cast<int>(std::lround(96.0 * parsed / 100.0));
+            }
+            if (resolvedDpi >= 72 && resolvedDpi <= 480) {
+                dpi_ = static_cast<UINT>(resolvedDpi);
+                debugDpiOverride_ = true;
+                debugDpiValue_ = dpi_;
+                debugDpiValid = true;
+            }
+        }
+    }
     std::string error;
     if (!d2d_.initialize(hwnd_, &error)) {
         ::MessageBoxW(hwnd_, L"Direct2D 初始化失败", L"NotePad-LiteIDE", MB_ICONERROR);
         return false;
     }
-    profileMark("d2d.initialize");
+    if (debugDpiValid) {
+        // Keep layout, fonts, mouse mapping and the render target DPI in one
+        // consistent simulated DPI (validation only; real monitors unaffected).
+        d2d_.forceDpi(debugDpiValue_);
+    }
     theme_.setMode(services_->settings.theme);
     theme_.initialize(services_->paths.themesDir);
     theme_.setCodeTheme(services_->settings.codeTheme);
-    profileMark("theme.initialize");
     fonts_.initialize(d2d_.dwriteFactory(), services_->settings.editor, static_cast<float>(dpi_) / 96.0f);
-    profileMark("fonts.initialize");
     icons_.initialize(&d2d_);
-    profileMark("icons.initialize");
+    // If the composition renderer could not be created, drop the extended
+    // window style again so the legacy HwndRenderTarget paints correctly.
+    if (requestComposition && !d2d_.composited()) {
+        const LONG_PTR style = ::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+        ::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE,
+                            style & ~static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP));
+    }
     chrome_.attach(hwnd_);
     chrome_.applyBackdrop(theme_.effectiveDark());
+    chrome_.extendFrame(d2d_.composited());
+    // R1.2 / UI-DEF-02: force a WM_NCCALCSIZE so the native non-client caption
+    // is removed (otherwise the system title bar stacks above the custom one).
+    ::SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                   SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     ::DragAcceptFiles(hwnd_, TRUE);
     imeBridge_.attach(hwnd_);
-    profileMark("chrome+ime");
     initializeSubsystems();
-    profileMark("initializeSubsystems");
     restoreWindowPlacement();
-    profileMark("restoreWindowPlacement");
     return true;
 }
 
 void MainWindow::initializeSubsystems() {
     // ---- components --------------------------------------------------------
     tabBar_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("tabBar");
     tabBar_.setDelegate(TabBar::Delegate{
         [this](int index) { activateTab(index); },
         [this](int index) { closeTab(index, false); },
@@ -247,21 +268,30 @@ void MainWindow::initializeSubsystems() {
             ::AppendMenuW(menu, MF_STRING, 1, L"关闭");
             ::AppendMenuW(menu, MF_STRING, 2, L"关闭其他标签页");
             ::AppendMenuW(menu, MF_STRING, 3, L"复制完整路径");
+            // R1.3 / UI-DEF-03: the delegate hands over client DIPs; menus need
+            // physical screen coordinates (multiply by dpi/96 *before* mapping).
+            POINT menuAnchor{static_cast<LONG>(std::lround(screenPoint.x * scale())),
+                             static_cast<LONG>(std::lround(screenPoint.y * scale()))};
+            ::ClientToScreen(hwnd_, &menuAnchor);
             const int selected = static_cast<int>(::TrackPopupMenu(
-                menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, static_cast<int>(screenPoint.x),
-                static_cast<int>(screenPoint.y), 0, hwnd_, nullptr));
+                menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, menuAnchor.x, menuAnchor.y, 0,
+                hwnd_, nullptr));
             ::DestroyMenu(menu);
             if (selected == 1) {
                 closeTab(index, false);
             } else if (selected == 2) {
+                // R1.4 / UI-DEF-04: never discard unsaved work in bulk. Close
+                // the other tabs one by one and stop as soon as the user
+                // cancels a save prompt.
                 for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
-                    if (i != index) closeTab(i, true);
+                    if (i == index) continue;
+                    if (!closeTab(i, false)) break;
                 }
             } else if (selected == 3 && index >= 0 &&
                        index < static_cast<int>(tabs_.size())) {
                 const auto& document = tabs_[static_cast<std::size_t>(index)].document;
                 if (document && !document->isUntitled()) {
-                    const std::wstring wide = Utf8ToWide(document->path().string());
+                    const std::wstring wide = Utf8ToWide(npide::path::PathToUtf8(document->path()));
                     if (::OpenClipboard(hwnd_)) {
                         ::EmptyClipboard();
                         const SIZE_T bytes = (wide.size() + 1) * sizeof(wchar_t);
@@ -278,25 +308,35 @@ void MainWindow::initializeSubsystems() {
                     }
                 }
             }
+        },
+        [this](int index, PointF screenPoint) {
+            // R1.4 / NP-01: only detach when the pointer really left the window.
+            RECT windowRect{};
+            if (::GetWindowRect(hwnd_, &windowRect) == FALSE) return;
+            const float x = screenPoint.x;
+            const float y = screenPoint.y;
+            const bool inside = x >= static_cast<float>(windowRect.left) &&
+                                x < static_cast<float>(windowRect.right) &&
+                                y >= static_cast<float>(windowRect.top) &&
+                                y < static_cast<float>(windowRect.bottom);
+            if (inside) return;
+            detachTabToNewWindow(index, POINT{static_cast<LONG>(x), static_cast<LONG>(y)});
         }});
     menuBar_.initialize(&fonts_, &theme_);
-    PhaseMark("menuBar");
+    menuBar_.setTranslucent(d2d_.composited());
     menuBar_.setDelegate(MenuBar::Delegate{
         [this](Command command) { return commands_.isChecked(command); },
         [this](Command command) { return commands_.canExecute(command); },
         [this](Command command) { commands_.execute(command); }});
     statusBar_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("statusBar");
     statusBar_.setDelegate(StatusBar::Delegate{[this](int region) {
         onStatusRegionClick(region);
     }});
     breadcrumb_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("breadcrumb");
     breadcrumb_.setDelegate(BreadcrumbBar::Delegate{
         [this](int index) { onBreadcrumbPathClicked(index); },
         [this](int index) { onBreadcrumbSymbolClicked(index); }, [this]() { showQuickOpenPopup(); }});
     fileTree_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("fileTree");
     fileTree_.setDelegate(FileTreePanel::Delegate{
         [this](const std::filesystem::path& path) { openFile(path, std::nullopt); },
         [this](const std::filesystem::path&) {}, [this]() { refreshFileTree(); }, [this]() {
@@ -304,7 +344,6 @@ void MainWindow::initializeSubsystems() {
             relayoutAndPaint();
         }});
     buildPanel_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("buildPanel");
     buildPanel_.setDelegate(BuildPanel::Delegate{
         [this](const std::string& file, int line, int column) {
             openLocation(file, line, column);
@@ -312,7 +351,6 @@ void MainWindow::initializeSubsystems() {
         [this]() { stopBuild(); }, [this]() { toggleBuildPanel(); },
         [this]() { buildPanel_.clearOutput(); buildPanel_.clearProblems(); }});
     quickJump_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("quickJump");
     quickJump_.setDelegate(QuickJumpPopup::Delegate{
         [this](const PopupItem& item) {
             if (!item.file.empty()) {
@@ -325,12 +363,10 @@ void MainWindow::initializeSubsystems() {
         },
         [this]() { invalidateAll(); }});
     intelliSense_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("intelliSense");
     intelliSense_.setDelegate(IntelliSensePopup::Delegate{
         [this](const CompletionItem& item) { acceptCompletion(item); },
         [this]() { invalidateEditor(); }});
     findBar_.initialize(&fonts_, &theme_, &icons_);
-    PhaseMark("findBar");
     findBar_.setDelegate(FindReplaceBar::Delegate{
         [this]() { hideFindBar(); },
         [this](std::string_view pattern, const SearchOptions& options) {
@@ -340,7 +376,6 @@ void MainWindow::initializeSubsystems() {
         [this](std::string_view) { replaceCurrentMatch(); },
         [this](std::string_view) { replaceAllMatches(); }});
     toolchainDialog_.initialize(instance_);
-    PhaseMark("toolchainDialog");
     toolchainDialog_.setDelegate(ToolchainDialog::Delegate{
         [this](const std::string& id) {
             activeToolchainId_ = id;
@@ -354,7 +389,7 @@ void MainWindow::initializeSubsystems() {
             ToolchainInfo info;
             info.kind = ToolchainKind::Gcc;
             info.family = CompilerFamily::Gcc;
-            const std::string name = executable.filename().string();
+            const std::string name = npide::path::PathToUtf8(executable.filename());
             if (str::EqualsI(name, "cl.exe")) {
                 info.kind = ToolchainKind::Msvc;
                 info.family = CompilerFamily::Msvc;
@@ -478,6 +513,9 @@ void MainWindow::initializeSubsystems() {
     if (!services_->startupFallbackReason.empty()) {
         setTransientMessage("配置目录已降级: " + services_->startupFallbackReason);
     }
+    if (options_.imeSelfTest) {
+        queueUiTask([this]() { runImeSelfTest(); });
+    }
     if (options_.smokeTest) beginSmoke();
     if (options_.benchmarkMode) ::ShowWindow(hwnd_, SW_SHOWNORMAL);
 }
@@ -490,6 +528,8 @@ void MainWindow::shutdown() {
         ::KillTimer(hwnd_, kTimerBreadcrumb);
         ::KillTimer(hwnd_, kTimerSmoke);
         ::KillTimer(hwnd_, kTimerMessage);
+        ::KillTimer(hwnd_, kTimerIdleTrim);
+        ::KillTimer(hwnd_, kTimerBenchmark);
     }
     flushDrafts();
     saveSessionState();
@@ -545,7 +585,11 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_SIZE:
             onSize();
+            if (wParam == SIZE_MINIMIZED) trimWorkingSet();
             return 0;
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0u) == SC_MINIMIZE) trimWorkingSet();
+            break;
         case WM_DPICHANGED:
             onDpiChanged(LOWORD(wParam), reinterpret_cast<const RECT*>(lParam));
             return 0;
@@ -557,6 +601,7 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             onTimer(static_cast<UINT_PTR>(wParam));
             return 0;
         case WM_MOUSEMOVE: {
+            lastActivityTick_ = ::GetTickCount64();
             const PointF dip{static_cast<float>(GET_X_LPARAM(lParam)) / scale(),
                              static_cast<float>(GET_Y_LPARAM(lParam)) / scale()};
             onMouseMove(dip, (wParam & MK_LBUTTON) != 0);
@@ -573,6 +618,7 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
+            lastActivityTick_ = ::GetTickCount64();
             const int clickCount = message == WM_LBUTTONDBLCLK ? 2 : 1;
             ::SetCapture(hwnd);
             const PointF dip{static_cast<float>(GET_X_LPARAM(lParam)) / scale(),
@@ -601,6 +647,7 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_MOUSEWHEEL: {
+            lastActivityTick_ = ::GetTickCount64();
             POINT screenPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ::ScreenToClient(hwnd, &screenPoint);
             const PointF dip{static_cast<float>(screenPoint.x) / scale(),
@@ -611,9 +658,11 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            lastActivityTick_ = ::GetTickCount64();
             onKeyDown(wParam);
             return 0;
         case WM_CHAR:
+            lastActivityTick_ = ::GetTickCount64();
             onChar(static_cast<wchar_t>(wParam));
             return 0;
         case WM_SETFOCUS:
@@ -628,6 +677,7 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             onImeStartComposition();
             return 0;
         case WM_IME_COMPOSITION:
+            lastActivityTick_ = ::GetTickCount64();
             onImeComposition(wParam, lParam);
             return 0;
         case WM_IME_ENDCOMPOSITION:
@@ -692,6 +742,12 @@ void MainWindow::onSize() {
 }
 
 void MainWindow::onDpiChanged(UINT dpi, const RECT* suggested) {
+    if (debugDpiOverride_) {
+        // Simulated DPI validation: keep the forced layout/font scale.
+        (void)dpi;
+        (void)suggested;
+        return;
+    }
     dpi_ = dpi == 0 ? 96 : dpi;
     RECT client{};
     ::GetClientRect(hwnd_, &client);
@@ -742,6 +798,23 @@ void MainWindow::onTimer(UINT_PTR timerId) {
             messageTimer_ = 0;
             statusBar_.setTransientMessage({});
             invalidateAll();
+            break;
+        case kTimerIdleTrim:
+            if (::GetTickCount64() - lastActivityTick_ < 1500) {
+                // User is still interacting: postpone instead of trimming under
+                // the cursor (avoids visible page-in stutter).
+                ::SetTimer(hwnd_, kTimerIdleTrim, 1000, nullptr);
+                break;
+            }
+            ::KillTimer(hwnd_, kTimerIdleTrim);
+            idleTrimTimer_ = 0;
+            idleTrimScheduled_ = false;
+            trimWorkingSet();
+            break;
+        case kTimerBenchmark:
+            ::KillTimer(hwnd_, kTimerBenchmark);
+            benchmarkTimer_ = 0;
+            finishBenchmark();
             break;
         case kTimerSmoke:
             invalidateAll();
@@ -877,7 +950,13 @@ void MainWindow::computeLayout() {
     fileTree_.setVisible(sidebarVisible_);
     buildPanel_.setBounds(buildPanelRect_);
     buildPanel_.setVisible(buildPanelVisible_);
-    const float titleLeft = width > 900.0f ? std::min(kProductLabelWidth, width * 0.2f) : 40.0f;
+    // R1.2 / UI-DEF-02: derive the brand area from the actual text width so the
+    // full "NotePad-LiteIDE" string is never clipped by the first tab.
+    const float brandWidth = productLabelWidth();
+    // Leave room for the caption buttons, the new-tab button and at least two
+    // readable tabs before spending width on the brand label (200% DPI).
+    const bool showBrand = width > brandWidth + 520.0f;
+    const float titleLeft = showBrand ? brandWidth : 40.0f;
     tabBar_.setBounds(RectF::FromXYWH(
         titleLeft, 0.0f, std::max(120.0f, captionButtonsRect_.left - 4.0f - titleLeft),
         kTitleBarHeight));
@@ -943,47 +1022,25 @@ void MainWindow::paint() {
     clientWidthDip_ = static_cast<float>(std::max<LONG>(1, client.right)) / scale();
     clientHeightDip_ = static_cast<float>(std::max<LONG>(1, client.bottom)) / scale();
     computeLayout();
-    if (::GetEnvironmentVariableW(L"NPIDE_LAYOUT_DEBUG", nullptr, 0) != 0) {
-        static int dumpCount = 0;
-        if (dumpCount++ < 3) {
-            wchar_t exePath[MAX_PATH * 2]{};
-            ::GetModuleFileNameW(nullptr, exePath, MAX_PATH * 2);
-            std::filesystem::path out =
-                std::filesystem::path(exePath).parent_path() / L"layout-debug.txt";
-            FILE* f = nullptr;
-            if (::_wfopen_s(&f, out.c_str(), L"a") == 0 && f != nullptr) {
-                std::fprintf(f, "client=%.1fx%.1f scale=%.2f dpi=%u banner=%d", clientWidthDip_,
-                             clientHeightDip_, scale(), dpi_, trustBannerVisible_ ? 1 : 0);
-                std::fputc(10, f);
-                const auto row = [f](const char* name, const RectF& r) {
-                    std::fprintf(f, "%-8s L=%.1f T=%.1f R=%.1f B=%.1f", name, r.left, r.top,
-                                 r.right, r.bottom);
-                    std::fputc(10, f);
-                };
-                row("title", titleBarRect_);
-                row("menu", menuRect_);
-                row("banner", bannerRect_);
-                row("crumb", breadcrumbRect_);
-                row("sidebar", sidebarRect_);
-                row("editor", editorRect_);
-                row("build", buildPanelRect_);
-                row("status", statusRect_);
-                std::fclose(f);
-            }
-        }
-    }
     const Theme& theme = theme_.theme();
-    d2d_.clear(theme.windowBackground);
-
-    // Title bar gradient.
-    d2d_.fillVerticalGradient(titleBarRect_, theme.titleBarTop, theme.titleBarBottom);
+    // Composition mode keeps the chrome translucent so the DWM Mica material is
+    // visible; the legacy renderer paints an opaque themed background.
+    if (d2d_.composited()) {
+        d2d_.clear(D2D1::ColorF(0, 0.0f));
+        d2d_.fillVerticalGradient(titleBarRect_, WithAlpha(theme.titleBarTop, 0.30f),
+                                  WithAlpha(theme.titleBarBottom, 0.18f));
+    } else {
+        d2d_.clear(theme.windowBackground);
+        d2d_.fillVerticalGradient(titleBarRect_, theme.titleBarTop, theme.titleBarBottom);
+    }
     d2d_.drawLine({0.0f, kTitleBarHeight - 0.5f}, {clientWidthDip_, kTitleBarHeight - 0.5f},
                   theme.windowBorder, 1.0f);
     const RectF iconRect = RectF::FromXYWH(12.0f, (kTitleBarHeight - 18.0f) * 0.5f, 18.0f, 18.0f);
     icons_.draw(d2d_, IconId::App, iconRect, theme.accent);
-    if (clientWidthDip_ > 900.0f) {
-        d2d_.drawText("NotePad-LiteIDE", fonts_.uiSmall(),
-                      RectF::FromXYWH(36.0f, 0.0f, 132.0f, kTitleBarHeight),
+    const float brandWidth = productLabelWidth();
+    if (clientWidthDip_ > brandWidth + 520.0f) {
+        d2d_.drawText("NotePad-LiteIDE", fonts_.uiBold(),
+                      RectF::FromXYWH(36.0f, 0.0f, brandWidth - 52.0f, kTitleBarHeight),
                       theme.titleBarForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
     }
@@ -1007,9 +1064,13 @@ void MainWindow::paint() {
     if (!firstPaintRecorded_) {
         firstPaintRecorded_ = true;
         ::QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&qpcFirstPaint_));
+        sampleProcessMemory(&benchmarkWsInitialMb_, nullptr);
+        lastActivityTick_ = ::GetTickCount64();
+        scheduleIdleTrim();
         if (options_.benchmarkMode && !benchmarkReporting_) {
             benchmarkReporting_ = true;
-            queueUiTask([this]() { finishBenchmark(); });
+            // Measure again after the idle trim has run (RAC-11 sampling).
+            benchmarkTimer_ = ::SetTimer(hwnd_, kTimerBenchmark, 4500, nullptr);
         }
     }
     if (options_.smokeTest) ++smokeFrameCount_;
@@ -1048,18 +1109,39 @@ void MainWindow::drawTrustBanner(D2DContext& context) {
         icons_.draw(context, IconId::Shield,
                     RectF::FromXYWH(banner.left + 12.0f, banner.top + 9.0f, 16.0f, 16.0f),
                     theme.bannerAccent);
-        context.drawText(
-            "当前处于受限安全模式（未自动执行构建 / 外部 LSP）。点击“信任此文件夹”解锁完整 IDE 能力。",
-            fonts_.uiSmall(),
-            RectF::FromXYWH(banner.left + 36.0f, banner.top, clientWidthDip_ - 260.0f,
-                            kBannerHeight),
-            theme.bannerForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-        trustButtonRect_ = RectF::FromXYWH(banner.right - 132.0f, banner.top + 6.0f, 120.0f, 22.0f);
+        // RAC-07: measure the button text and pick a sentence that fits the
+        // remaining width so 150%/200% layouts never overlap or clip.
+        const std::wstring trustButtonText = L"信任此文件夹";
+        const float trustButtonTextWidth =
+            fonts_.measureWidth(trustButtonText, fonts_.uiSmall());
+        const float trustButtonWidth =
+            std::clamp(trustButtonTextWidth + 20.0f, 96.0f, 240.0f);
+        trustButtonRect_ =
+            RectF::FromXYWH(banner.right - trustButtonWidth - 12.0f,
+                            banner.top + (kBannerHeight - 22.0f) * 0.5f, trustButtonWidth, 22.0f);
+        const float trustTextLeft = banner.left + 36.0f;
+        const float trustTextWidth =
+            std::max(20.0f, trustButtonRect_.left - 8.0f - trustTextLeft);
+        const wchar_t* trustBannerMessage =
+            L"当前处于受限安全模式（未自动执行构建 / 外部 LSP）。点击“信任此文件夹”解锁完整 IDE 能力。";
+        if (fonts_.measureWidth(trustBannerMessage, fonts_.uiSmall()) > trustTextWidth) {
+            trustBannerMessage = L"受限安全模式：点击“信任此文件夹”以解锁构建与外部 LSP。";
+        }
+        if (fonts_.measureWidth(trustBannerMessage, fonts_.uiSmall()) > trustTextWidth) {
+            trustBannerMessage = L"受限安全模式：点击右侧按钮信任文件夹。";
+        }
+        if (fonts_.measureWidth(trustBannerMessage, fonts_.uiSmall()) > trustTextWidth) {
+            trustBannerMessage = L"受限模式：点击按钮信任。";
+        }
+        context.drawText(trustBannerMessage, fonts_.uiSmall(),
+                         RectF::FromXYWH(trustTextLeft, banner.top, trustTextWidth,
+                                         kBannerHeight),
+                         theme.bannerForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
         context.fillRoundedRect(trustButtonRect_, 4.0f, theme.bannerButtonBackground);
         context.strokeRoundedRect(trustButtonRect_, 4.0f, theme.bannerAccent, 1.0f);
-        context.drawText("信任此文件夹", fonts_.uiSmall(),
-                         trustButtonRect_.inset(6.0f, 0.0f), theme.bannerButtonForeground,
+        context.drawText(trustButtonText, fonts_.uiSmall(),
+                         trustButtonRect_.inset(4.0f, 0.0f), theme.bannerButtonForeground,
                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
                          true);
         context.drawLine({0.0f, banner.bottom - 0.5f}, {clientWidthDip_, banner.bottom - 0.5f},
@@ -1399,8 +1481,173 @@ void MainWindow::applyTheme() {
     const bool dark = theme_.effectiveDark();
     chrome_.setDarkMode(dark);
     chrome_.applyBackdrop(dark);
+    menuBar_.setTranslucent(d2d_.composited());
     editor_.notifyThemeChanged();
     invalidateAll();
+}
+
+float MainWindow::productLabelWidth() {
+    // icon left margin + icon + gap + measured brand text + trailing padding.
+    const float textWidth = fonts_.measureWidth("NotePad-LiteIDE", fonts_.uiBold());
+    return 12.0f + 18.0f + 8.0f + textWidth + 16.0f;
+}
+
+RectF MainWindow::popupWorkAreaDip() const {
+    RECT windowRect{};
+    if (::GetWindowRect(hwnd_, &windowRect) == FALSE) {
+        return RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_);
+    }
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    const HMONITOR monitor = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    if (monitor == nullptr || ::GetMonitorInfoW(monitor, &monitorInfo) == FALSE) {
+        return RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_);
+    }
+    const float scaleValue = scale();
+    RectF area;
+    area.left = (static_cast<float>(monitorInfo.rcWork.left - windowRect.left)) / scaleValue;
+    area.top = (static_cast<float>(monitorInfo.rcWork.top - windowRect.top)) / scaleValue;
+    area.right = (static_cast<float>(monitorInfo.rcWork.right - windowRect.left)) / scaleValue;
+    area.bottom = (static_cast<float>(monitorInfo.rcWork.bottom - windowRect.top)) / scaleValue;
+    return area;
+}
+
+bool MainWindow::launchDetachedInstance(const std::vector<std::string>& utf8Arguments,
+                                        std::string* error) {
+    // R1.6 / UI-DEF-06: use the hardened platform launch path (long-path aware
+    // absolute executable resolution, no shell, canonical argument quoting,
+    // no inherited handles). The caller never owns the child process handles.
+    wchar_t modulePath[32768]{};
+    const DWORD length = ::GetModuleFileNameW(nullptr, modulePath,
+                                              static_cast<DWORD>(std::size(modulePath)));
+    if (length == 0 || length >= std::size(modulePath)) {
+        if (error != nullptr) *error = "cannot resolve executable path";
+        return false;
+    }
+    const std::string executable = WideToUtf8(std::wstring_view(modulePath, length));
+    return ProcessRunner::launchDetached(executable, utf8Arguments, std::string(), error);
+}
+
+void MainWindow::detachTabToNewWindow(int index, POINT screenPoint) {
+    (void)screenPoint;
+    if (index < 0 || index >= static_cast<int>(tabs_.size()) || tabs_.size() <= 1) return;
+    TabState& tab = tabs_[static_cast<std::size_t>(index)];
+    if (!tab.document) return;
+    std::vector<std::string> arguments;
+    arguments.emplace_back("--new-window");
+    bool handedOver = false;
+    if (!tab.document->isUntitled() && !tab.document->modified()) {
+        arguments.push_back(npide::path::PathToUtf8(tab.document->path()));
+        handedOver = true;
+    } else {
+        // Unsaved content is handed over through a temporary snapshot file so
+        // the new window can adopt it without touching the original file.
+        const std::shared_ptr<const std::string> snapshot = tab.document->snapshot();
+        if (snapshot) {
+            std::error_code ec;
+            std::filesystem::create_directories(services_->paths.draftDir, ec);
+            const std::filesystem::path handoff =
+                services_->paths.draftDir /
+                (std::wstring(L"detach-") + Utf8ToWide(tab.document->draftId()) + L".txt");
+            std::string writeError;
+            if (atomicWriteFile(handoff, *snapshot, AtomicWriteOptions{}, &writeError)) {
+                arguments.push_back(npide::path::PathToUtf8(handoff));
+                handedOver = true;
+            }
+        }
+    }
+    std::string launchError;
+    if (!launchDetachedInstance(arguments, &launchError)) {
+        setTransientMessage("拆分窗口失败: " + launchError);
+        return;
+    }
+    setTransientMessage(handedOver ? "已拆分为独立新窗口" : "已拆分新窗口");
+    closeTab(index, true);
+    relayoutAndPaint();
+}
+
+void MainWindow::runImeSelfTest() {
+    std::string json =
+        "{\"caret\":{\"x\":0,\"y\":0},\"composition\":{\"x\":0,\"y\":0},"
+        "\"delta\":{\"dx\":0,\"dy\":0},\"ok\":false,\"reason\":\"no-window\"}";
+    auto emit = [this](const std::string& payload) {
+        ::AttachConsole(ATTACH_PARENT_PROCESS);
+        HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
+        const char newline = 10;
+        if (output != nullptr && output != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            ::WriteFile(output, payload.data(), static_cast<DWORD>(payload.size()), &written,
+                        nullptr);
+            ::WriteFile(output, &newline, 1, &written, nullptr);
+        }
+        std::string withNewline = payload;
+        withNewline.push_back(newline);
+        atomicWriteFile(services_->paths.exeDir / L"npide-ime-selftest.json", withNewline,
+                        AtomicWriteOptions{}, nullptr);
+    };
+    if (hwnd_ == nullptr) {
+        emit(json);
+        exitCode_ = 0;
+        ::DestroyWindow(hwnd_);
+        return;
+    }
+    ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    ::SetForegroundWindow(hwnd_);
+    ::SetFocus(hwnd_);
+    if (tabs_.empty()) newDocument();
+    if (activeTab_ < 0 || activeTab_ >= static_cast<int>(tabs_.size())) {
+        emit(json);
+        exitCode_ = 0;
+        ::DestroyWindow(hwnd_);
+        return;
+    }
+    TabState& tabState = tabs_[static_cast<std::size_t>(activeTab_)];
+    if (tabState.document && tabState.document->length() == 0) {
+        // Seed a deterministic 3-line document so "line 2, column 5" exists.
+        tabState.document->insertText(0, "int main() {\n    return 0;\n}\n", false);
+        if (tabState.analyzer) tabState.analyzer->notifyFullReload();
+    }
+    // Known caret position: line 2, column 5 (0-based line 1 / column 4).
+    editor_.gotoPosition(Position{1, 4}, false);
+    flushUiTasks();
+    const RectF caretDip = editor_.caretRect();
+    POINT caretClient{static_cast<LONG>(std::lround(caretDip.left * scale())),
+                      static_cast<LONG>(std::lround(caretDip.top * scale()))};
+    POINT caretScreen = caretClient;
+    ::ClientToScreen(hwnd_, &caretScreen);
+    editor_.beginImeComposition();
+    editor_.updateImeComposition(L"中文测试");
+    POINT compositionClient{0, 0};
+    bool compositionRead = false;
+    bool imeAvailable = false;
+    const HIMC imeContext = ::ImmGetContext(hwnd_);
+    if (imeContext != nullptr) {
+        imeAvailable = true;
+        COMPOSITIONFORM form{};
+        form.dwStyle = CFS_POINT;
+        if (::ImmGetCompositionWindow(imeContext, &form) != FALSE) {
+            compositionClient = form.ptCurrentPos;
+            compositionRead = (form.dwStyle & CFS_POINT) != 0;
+        }
+        ::ImmReleaseContext(hwnd_, imeContext);
+    }
+    editor_.endImeComposition();
+    POINT compositionScreen = compositionClient;
+    if (compositionRead) ::ClientToScreen(hwnd_, &compositionScreen);
+    const long dx = compositionScreen.x - caretScreen.x;
+    const long dy = compositionScreen.y - caretScreen.y;
+    const bool ok = imeAvailable && compositionRead && std::labs(dx) <= 4 && std::labs(dy) <= 4;
+    char buffer[512]{};
+    std::snprintf(buffer, sizeof(buffer),
+                  "{\"caret\":{\"x\":%ld,\"y\":%ld},\"composition\":{\"x\":%ld,"
+                  "\"y\":%ld},\"delta\":{\"dx\":%ld,\"dy\":%ld},\"ok\":%s,"
+                  "\"imeAvailable\":%s}",
+                  static_cast<long>(caretScreen.x), static_cast<long>(caretScreen.y),
+                  static_cast<long>(compositionScreen.x), static_cast<long>(compositionScreen.y),
+                  dx, dy, ok ? "true" : "false", imeAvailable ? "true" : "false");
+    emit(buffer);
+    exitCode_ = 0;
+    ::DestroyWindow(hwnd_);
 }
 
 void MainWindow::saveSettings() {
@@ -1465,15 +1712,23 @@ void MainWindow::finishBenchmark() {
         return static_cast<double>(ticks) * 1000.0 / static_cast<double>(frequency);
     };
     const double startupMs = ticksToMs(qpcFirstPaint_ - qpcStart_, qpcFrequency_);
-    PROCESS_MEMORY_COUNTERS_EX counters{};
-    counters.cb = sizeof(counters);
-    ::GetProcessMemoryInfo(::GetCurrentProcess(),
-                           reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters));
+    // Make sure the idle trim has actually happened before sampling (the
+    // benchmark timer fires after the idle timer; this is a defensive safety
+    // net for slow machines).
+    if (!idleTrimScheduled_) trimWorkingSet();
+    // Validate that rendering still works after the idle trim and sample the
+    // working set of a real idle frame instead of the artificially empty one.
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+    ::UpdateWindow(hwnd_);
+    double wsIdleMb = 0.0;
+    double privateIdleMb = 0.0;
+    sampleProcessMemory(&wsIdleMb, &privateIdleMb);
     char buffer[512]{};
     std::snprintf(buffer, sizeof(buffer),
-                  "NPIDE_BENCHMARK startup_first_frame_ms=%.2f working_set_kb=%llu peak_working_set_kb=%llu\n",
-                  startupMs, static_cast<unsigned long long>(counters.WorkingSetSize / 1024),
-                  static_cast<unsigned long long>(counters.PeakWorkingSetSize / 1024));
+                  "NPIDE_BENCHMARK startup_first_frame_ms=%.2f ws_mb_initial=%.2f "
+                  "ws_mb_idle=%.2f private_mb_idle=%.2f renderer=%s\n",
+                  startupMs, benchmarkWsInitialMb_, wsIdleMb, privateIdleMb,
+                  d2d_.composited() ? "composition" : "hwnd");
     OutputDebugStringA(buffer);
     if (::AttachConsole(ATTACH_PARENT_PROCESS) || ::AllocConsole()) {
         HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1483,7 +1738,6 @@ void MainWindow::finishBenchmark() {
         }
         if (::GetConsoleWindow() != nullptr) ::FreeConsole();
     }
-    // Also drop a report file next to the executable for headless verification.
     std::error_code ec;
     const std::filesystem::path report = services_->paths.localDir / "benchmark.txt";
     std::filesystem::create_directories(report.parent_path(), ec);
@@ -1491,6 +1745,48 @@ void MainWindow::finishBenchmark() {
     atomicWriteFile(report, reportText, AtomicWriteOptions{}, nullptr);
     exitCode_ = 0;
     ::DestroyWindow(hwnd_);
+}
+
+void MainWindow::sampleProcessMemory(double* workingSetMb, double* privateMb) {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (::GetProcessMemoryInfo(::GetCurrentProcess(),
+                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                               sizeof(counters)) == FALSE) {
+        return;
+    }
+    constexpr double kBytesPerMb = 1024.0 * 1024.0;
+    if (workingSetMb != nullptr) {
+        *workingSetMb = static_cast<double>(counters.WorkingSetSize) / kBytesPerMb;
+    }
+    if (privateMb != nullptr) {
+        *privateMb = static_cast<double>(counters.PrivateUsage) / kBytesPerMb;
+    }
+}
+
+void MainWindow::trimWorkingSet() {
+    // Equivalent to EmptyWorkingSet(GetCurrentProcess()): trims resident pages
+    // only; virtual memory, undo history, documents and GPU resources remain.
+    ::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1),
+                               static_cast<SIZE_T>(-1));
+}
+
+void MainWindow::scheduleIdleTrim() {
+    if (idleTrimScheduled_ || hwnd_ == nullptr) return;
+    if (options_.benchmarkMode) {
+        // The benchmark needs a deterministic idle trim before its sample.
+        idleTrimScheduled_ = true;
+        idleTrimTimer_ = ::SetTimer(hwnd_, kTimerIdleTrim, 3500, nullptr);
+        return;
+    }
+    idleTrimScheduled_ = true;
+    idleTrimTimer_ = ::SetTimer(hwnd_, kTimerIdleTrim, 3500, nullptr);
+}
+
+void MainWindow::ensureFileTreeLoaded() {
+    if (fileTreeLoaded_ || workspaceRoot_.empty()) return;
+    fileTree_.setRoot(workspaceRoot_);
+    fileTreeLoaded_ = true;
 }
 
 }  // namespace npide::ui

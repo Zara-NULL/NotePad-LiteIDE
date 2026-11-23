@@ -18,7 +18,9 @@
 #include <utility>
 #include <vector>
 
+#include "core/Encoding.hpp"
 #include "core/LanguageId.hpp"
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 #include "intelligence/LanguageRegistry.hpp"
 #include "intelligence/ProjectRootSniffer.hpp"
@@ -36,15 +38,27 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kMaxStaticReadBytes = 8ull * 1024 * 1024;
 
-// _dupenv_s keeps the /W4 /sdl build warning free (no C4996 getenv).
+// _wdupenv_s keeps the /W4 /sdl build warning free (no C4996 getenv); the
+// value is converted to UTF-8 immediately (SR-07).
 std::optional<std::string> environmentValue(const char* name) {
-    char* buffer = nullptr;
+    wchar_t* buffer = nullptr;
     std::size_t length = 0;
-    if (_dupenv_s(&buffer, &length, name) != 0 || buffer == nullptr) return std::nullopt;
-    std::string value(buffer);
+    const std::wstring wideName = Utf8ToWide(name);
+    if (_wdupenv_s(&buffer, &length, wideName.c_str()) != 0 || buffer == nullptr) return std::nullopt;
+    const std::wstring value(buffer);
     std::free(buffer);
     if (value.empty()) return std::nullopt;
-    return value;
+    return WideToUtf8(value);
+}
+
+// UTF-8 path rendered with forward slashes for JSON / LSP payloads. Keeps
+// the pre-SR-07 generic_string() shape while guaranteeing UTF-8 output.
+std::string utf8GenericPath(const fs::path& value) {
+    std::string text = path::PathToUtf8(value);
+    for (char& c : text) {
+        if (c == '\\') c = '/';
+    }
+    return text;
 }
 
 bool readTextFile(const fs::path& path, std::string* out) {
@@ -80,9 +94,9 @@ std::string lowerAscii(std::string_view text) {
 void addUniquePath(std::vector<fs::path>& paths, const fs::path& path) {
     if (path.empty()) return;
     const fs::path normalized = path.lexically_normal();
-    const std::string candidate = lowerAscii(normalized.generic_string());
+    const std::string candidate = lowerAscii(path::PathToUtf8(normalized));
     for (const fs::path& existing : paths) {
-        if (lowerAscii(existing.generic_string()) == candidate) return;
+        if (lowerAscii(path::PathToUtf8(existing)) == candidate) return;
     }
     paths.push_back(normalized);
 }
@@ -330,7 +344,7 @@ std::optional<std::filesystem::path> ContextDependencyResolver::resolveLuaModule
     std::vector<fs::path> searchRoots;
     if (project_.found) addUniquePath(searchRoots, project_.root);
     for (const fs::path& entry : luaSearchPaths_) {
-        const std::string pattern = entry.generic_string();
+        const std::string pattern = path::PathToUtf8(entry);
         if (pattern.find('?') == std::string::npos) {
             addUniquePath(searchRoots, entry);
         }
@@ -342,7 +356,7 @@ std::optional<std::filesystem::path> ContextDependencyResolver::resolveLuaModule
         if (isRegularFile(init)) return init.lexically_normal();
     }
     for (const fs::path& entry : luaSearchPaths_) {
-        std::string pattern = entry.generic_string();
+        std::string pattern = path::PathToUtf8(entry);
         if (pattern.find('?') == std::string::npos) continue;
         std::string expanded = replaceAll(pattern, "?", relative);
         std::replace(expanded.begin(), expanded.end(), '\\', '/');
@@ -383,10 +397,10 @@ void ContextDependencyResolver::scanProjectIncludeDirectories(const std::filesys
         for (const char* command : kIncludeDirectoriesKeywords) {
             for (const std::string& argumentsText : extractCMakeCommands(content, command)) {
                 for (std::string argument : splitCMakeArguments(argumentsText)) {
-                    argument = replaceAll(argument, "${CMAKE_CURRENT_SOURCE_DIR}", projectRoot.generic_string());
-                    argument = replaceAll(argument, "${PROJECT_SOURCE_DIR}", projectRoot.generic_string());
-                    argument = replaceAll(argument, "${CMAKE_SOURCE_DIR}", projectRoot.generic_string());
-                    argument = replaceAll(argument, "${CMAKE_CURRENT_LIST_DIR}", projectRoot.generic_string());
+                    argument = replaceAll(argument, "${CMAKE_CURRENT_SOURCE_DIR}", utf8GenericPath(projectRoot));
+                    argument = replaceAll(argument, "${PROJECT_SOURCE_DIR}", utf8GenericPath(projectRoot));
+                    argument = replaceAll(argument, "${CMAKE_SOURCE_DIR}", utf8GenericPath(projectRoot));
+                    argument = replaceAll(argument, "${CMAKE_CURRENT_LIST_DIR}", utf8GenericPath(projectRoot));
                     if (argument.empty()) continue;
                     const std::string lowered = lowerAscii(argument);
                     if (lowered == "before" || lowered == "after" || lowered == "system" || lowered == "public" ||
@@ -434,8 +448,12 @@ void ContextDependencyResolver::scanCompileCommands(const std::filesystem::path&
                 include = argument.substr(2);
             } else if (argument.size() > 2 && (argument.rfind("/I", 0) == 0)) {
                 include = argument.substr(2);
-            } else if (argument.rfind("-isystem", 0) == 0 && argument.size() > 9) {
-                include = argument.substr(9);
+            } else if (argument.rfind("-isystem", 0) == 0 && argument.size() > 8) {
+                // "-isystem" is 8 characters: support both "-isystem/dir" and
+                // "-isystem=/dir" without truncating the first path character
+                // (R2.4 / BR-09 / DEV-03).
+                include = argument.substr(8);
+                if (!include.empty() && include.front() == '=') include.erase(0, 1);
             }
             if (include.empty()) continue;
             fs::path directoryPath(include);
@@ -464,18 +482,18 @@ DependencyContext ContextDependencyResolver::buildDependencyContext(
 
     // Virtual compile_commands.json (FR-19): clangd consumes fallbackFlags and
     // the generated JSON is also shown/tested as a virtual document.
-    const LanguageId language = LanguageRegistry::fromPath(currentFile.generic_string());
+    const LanguageId language = LanguageRegistry::fromPath(path::PathToUtf8(currentFile));
     const std::string compiler = compilerExecutableFor(compilerId_, language);
     nlohmann::json arguments = nlohmann::json::array();
     arguments.push_back(compiler);
     arguments.push_back(language == LanguageId::C ? ("-std=" + cStandard_) : ("-std=" + cppStandard_));
     for (const std::string& define : context.preprocessorDefines) arguments.push_back("-D" + define);
-    for (const fs::path& directory : context.includeDirectories) arguments.push_back("-I" + directory.generic_string());
+    for (const fs::path& directory : context.includeDirectories) arguments.push_back("-I" + utf8GenericPath(directory));
     arguments.push_back("-c");
-    arguments.push_back(currentFile.generic_string());
+    arguments.push_back(utf8GenericPath(currentFile));
     nlohmann::json entry = nlohmann::json::object();
-    entry["directory"] = context.projectRoot.generic_string();
-    entry["file"] = currentFile.generic_string();
+    entry["directory"] = utf8GenericPath(context.projectRoot);
+    entry["file"] = utf8GenericPath(currentFile);
     entry["arguments"] = std::move(arguments);
     nlohmann::json database = nlohmann::json::array();
     database.push_back(std::move(entry));
@@ -484,24 +502,30 @@ DependencyContext ContextDependencyResolver::buildDependencyContext(
     // Virtual .luarc.json: module search paths for lua-language-server.
     nlohmann::json luaSearchPaths = nlohmann::json::array();
     for (const fs::path& entryPath : luaSearchPaths_) {
-        std::string pattern = entryPath.generic_string();
+        std::string pattern = path::PathToUtf8(entryPath);
         const std::size_t question = pattern.find('?');
         if (question != std::string::npos) pattern = pattern.substr(0, question);
         while (pattern.size() > 1 && (pattern.back() == '/' || pattern.back() == '\\')) pattern.pop_back();
         if (pattern.empty()) continue;
         fs::path directory(pattern);
         if (directory.is_relative() && project_.found) directory = project_.root / directory;
-        luaSearchPaths.push_back(directory.generic_string());
+        luaSearchPaths.push_back(utf8GenericPath(directory));
     }
     if (project_.found) {
         bool hasProject = false;
         for (const auto& existing : luaSearchPaths) {
-            if (existing.is_string() && existing.get<std::string>() == project_.root.generic_string()) hasProject = true;
+            if (existing.is_string() && existing.get<std::string>() == utf8GenericPath(project_.root)) hasProject = true;
         }
-        if (!hasProject) luaSearchPaths.push_back(project_.root.generic_string());
+        if (!hasProject) luaSearchPaths.push_back(utf8GenericPath(project_.root));
     }
     nlohmann::json luarc = nlohmann::json::object();
     luarc["runtime.version"] = luaVersion_.empty() ? std::string("Lua 5.4") : luaVersion_;
+    // SB-I05 / VULN-05: never allow a workspace-controlled Lua plugin to be
+    // loaded by lua-language-server. The untrusted project's own on-disk
+    // .luarc.json is never merged here; these overrides are authoritative and
+    // are re-applied by LspManager::workspaceConfigurationFor as well.
+    luarc["runtime.plugin"] = "";
+    luarc["runtime.pluginArgs"] = nlohmann::json::array();
     luarc["workspace.library"] = luaSearchPaths;
     luarc["workspace.checkThirdParty"] = false;
     luarc["diagnostics.globals"] = nlohmann::json::array();

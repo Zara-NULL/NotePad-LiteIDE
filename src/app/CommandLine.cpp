@@ -120,6 +120,14 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.benchmarkMode = true;
             continue;
         }
+        if (argument == "--ime-self-test") {
+            options.imeSelfTest = true;
+            continue;
+        }
+        if (argument == "--self-test-single-instance") {
+            options.selfTestSingleInstance = true;
+            continue;
+        }
         if (argument == "--new-window" || argument == "-n") {
             options.newWindow = true;
             continue;

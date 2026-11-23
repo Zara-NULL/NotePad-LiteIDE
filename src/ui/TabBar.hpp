@@ -35,6 +35,10 @@ public:
         std::function<void()> onNewTab;
         std::function<void(int from, int to)> onReorder;
         std::function<void(int index, PointF screenPoint)> onContextMenu;
+        // R1.4 / NP-01: dragged a tab out of the strip. The point is in physical
+        // screen pixels; the owner decides whether it left the window bounds and
+        // whether the tab was handed over to a new window.
+        std::function<void(int index, PointF screenPoint)> onDetachTab;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -79,6 +83,8 @@ private:
     int dragIndex_ = -1;
     int dragTarget_ = -1;
     bool newTabHover_ = false;
+    PointF dragPoint_{};
+    bool dragMoved_ = false;
     PointF dragStart_{};
     float scrollOffset_ = 0.0f;
 };

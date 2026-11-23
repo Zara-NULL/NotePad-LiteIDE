@@ -28,6 +28,8 @@ struct CommandLineOptions {
     bool showHelp = false;              // --help
     bool showVersion = false;           // --version
     bool portable = false;
+    bool imeSelfTest = false;                // --ime-self-test (headless IME probe)
+    bool selfTestSingleInstance = false;     // --self-test-single-instance
     int smokeMilliseconds = 1500;
     std::vector<std::string> rawArguments;
     std::string error;                  // non-empty when parsing failed

@@ -1,14 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Direct2D / DirectWrite device context for the main window: factory lifetime,
-// HWND render target, brush cache, text format/layout helpers and clipping.
+// chrome render target, brush cache, text format/layout helpers and clipping.
 // Coordinates are DIPs; the render target carries the per-monitor DPI so
 // everything scales crisply on 100%-300% displays (UI-04).
+//
+// Two rendering back-ends are supported:
+//  * Default (product): classic opaque ID2D1HwndRenderTarget. It wins the
+//    NFR-01 P0 startup budget (~70 ms vs ~230 ms) and the RAC-11 memory gate,
+//    so it is used whenever NPIDE_RENDERER is unset / hwnd / default.
+//  * Opt-in: DirectComposition swap chain (D3D11 + DXGI flip model +
+//    IDCompositionDevice) with premultiplied alpha for real DWM Mica
+//    (R1.5 / UI-DEF-05), enabled explicitly with NPIDE_RENDERER=composition.
+//    If the composition device cannot be created it falls back automatically.
+//    Note: DPI-aware PrintWindow cannot capture a composition window, so the
+//    screenshot tooling should run with the default (hwnd) renderer.
 #pragma once
 
 #include <windows.h>
 
 #include <d2d1.h>
+#include <d2d1_1.h>
+#include <dcomp.h>
+#include <d3d11.h>
 #include <dwrite.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 
 #include <cstdint>
@@ -35,22 +50,30 @@ public:
     D2DContext(const D2DContext&) = delete;
     D2DContext& operator=(const D2DContext&) = delete;
 
-    // Creates the factories (once) and the HWND render target.
+    // Creates the factories (once) and the render target. Tries the composition
+    // back-end unless NPIDE_RENDERER=hwnd is set; falls back to HwndRenderTarget
+    // on any failure.
     bool initialize(HWND window, std::string* error = nullptr);
     bool createTarget(HWND window);
     void shutdown();
     void releaseTarget();
     bool valid() const { return target_ != nullptr; }
+    // True when the DirectComposition back-end is active (Mica transparency).
+    bool composited() const { return composited_; }
 
     void onSize(UINT widthPx, UINT heightPx);
     // Re-applies the monitor DPI to the render target and resizes.
     bool onDpiChanged(float dpi, UINT widthPx, UINT heightPx);
     UINT dpi() const { return dpi_; }
+    // Validation hook (NPIDE_DEBUG_DPI): force the render target/layout DPI
+    // without moving the window, so DPI screenshots can be produced on any
+    // monitor. Only used by the screenshot tooling.
+    void forceDpi(UINT dpi);
     float scale() const { return static_cast<float>(dpi_) / 96.0f; }
 
     ID2D1Factory* factory() const { return factory_.Get(); }
     IDWriteFactory* dwriteFactory() const { return dwrite_.Get(); }
-    ID2D1HwndRenderTarget* target() const { return target_.Get(); }
+    ID2D1RenderTarget* target() const { return target_.Get(); }
 
     bool beginDraw();
     // Returns false when the target was lost and had to be recreated.
@@ -101,10 +124,27 @@ public:
 
 private:
     void setTransformIdentity();
+    void releaseCompositionResources();
 
-    ::Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
+    // Composition back-end (D3D11 + DXGI swap chain + DirectComposition).
+    bool initializeComposition(HWND window);
+    bool createSwapChainTargets(UINT widthPx, UINT heightPx);
+    void presentCompositionFrame();
+
+    ::Microsoft::WRL::ComPtr<ID2D1Factory1> factory_;
     ::Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-    ::Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
+    ::Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;          // active target
+    ::Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> hwndTarget_;  // legacy path
+    // Composition path.
+    ::Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice_;
+    ::Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain_;
+    ::Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;
+    ::Microsoft::WRL::ComPtr<ID2D1DeviceContext> deviceContext_;
+    ::Microsoft::WRL::ComPtr<ID2D1Bitmap1> swapChainBitmap_;
+    ::Microsoft::WRL::ComPtr<IDCompositionDevice> compositionDevice_;
+    ::Microsoft::WRL::ComPtr<IDCompositionTarget> compositionTarget_;
+    ::Microsoft::WRL::ComPtr<IDCompositionVisual> compositionVisual_;
+    bool composited_ = false;
     HWND window_ = nullptr;
     UINT dpi_ = 96;
     UINT widthPx_ = 0;

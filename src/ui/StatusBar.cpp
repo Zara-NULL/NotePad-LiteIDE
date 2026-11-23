@@ -42,73 +42,8 @@ void StatusBar::paint(D2DContext& context) {
     const float textHeight = fonts_->uiLineHeight();
     const float top = centerY - textHeight * 0.5f;
 
-    const auto drawSegment = [&](float x, std::string_view text, float extraPadding,
-                                 int region) -> float {
-        const std::wstring wide = ToWide(text);
-        const float width = fonts_->measureWidth(wide, format) + kSegmentPadding * 2.0f +
-                            extraPadding;
-        const RectF rect = RectF::FromXYWH(x, bounds_.top + 2.0f, width, bounds_.height() - 4.0f);
-        if (hoverRegion_ == region) {
-            context.fillRoundedRect(rect, 4.0f, theme.statusBarHoverBackground);
-        }
-        context.drawText(wide, format,
-                         RectF::FromXYWH(rect.left + kSegmentPadding, top,
-                                         std::max(1.0f, rect.width() - kSegmentPadding * 2.0f),
-                                         textHeight),
-                         theme.statusBarForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-        addRegion(region, rect);
-        return width;
-    };
-
-    // ---- left: caret / selection / diagnostics --------------------------
-    float x = bounds_.left + 4.0f;
-    char buffer[128]{};
-    std::snprintf(buffer, sizeof(buffer), "Ln %zu, Col %zu", state_.line, state_.column);
-    x += drawSegment(x, buffer, 0.0f, RegionPosition);
-    x += kSeparatorGap;
-    if (state_.selectionChars > 0) {
-        std::snprintf(buffer, sizeof(buffer), "已选 %zu 字符", state_.selectionChars);
-        x += drawSegment(x, buffer, 0.0f, RegionSelection);
-        x += kSeparatorGap;
-    }
-    if (state_.errorCount > 0 || state_.warningCount > 0) {
-        const RectF badge = RectF::FromXYWH(x + kSegmentPadding, centerY - 5.0f, 10.0f, 10.0f);
-        float extra = 14.0f;
-        if (state_.errorCount > 0) {
-            icons_->drawStatusDot(context, badge, theme.error);
-        } else {
-            icons_->drawStatusDot(context, badge, theme.warning);
-        }
-        std::snprintf(buffer, sizeof(buffer), "%d 个错误, %d 个警告", state_.errorCount,
-                      state_.warningCount);
-        const float width = drawSegment(x, buffer, extra, RegionDiagnostics);
-        if (state_.errorCount > 0) {
-            icons_->drawStatusDot(context, badge, theme.error);
-        } else {
-            icons_->drawStatusDot(context, badge, theme.warning);
-        }
-        x += width + kSeparatorGap;
-    }
-    if (state_.readOnly) {
-        x += drawSegment(x, "只读", 0.0f, RegionMessage);
-        x += kSeparatorGap;
-    }
-    if (state_.degraded) {
-        x += drawSegment(x, "大文件保护模式", 0.0f, RegionMessage);
-        x += kSeparatorGap;
-    }
-    if (!state_.trusted) {
-        const RectF shield = RectF::FromXYWH(x + 4.0f, centerY - 6.0f, 12.0f, 12.0f);
-        icons_->draw(context, IconId::Shield, shield, theme.warning);
-        x += drawSegment(x, "受限模式", 16.0f, RegionTrust);
-        x += kSeparatorGap;
-    }
-    if (!message_.empty()) {
-        x += drawSegment(x, message_, 0.0f, RegionMessage);
-    }
-
-    // ---- right: build / run / toolchain / lsp / language / eol / enc ----
+    // ---- right side first: build / run buttons always keep their place, the
+    // ---- left-side information is clipped into what remains (RAC-07 DPI).
     struct RightSegment {
         std::string text;
         int region;
@@ -116,8 +51,6 @@ void StatusBar::paint(D2DContext& context) {
         IconId icon;
     };
     std::vector<RightSegment> right;
-    // Order is left-to-right logically; rendering walks it in reverse so that
-    // the build / run buttons end up at the far right edge.
     right.push_back({state_.indent, RegionIndent, 0.0f, IconId::Menu});
     right.push_back({state_.encoding, RegionEncoding, 0.0f, IconId::File});
     right.push_back({state_.lineEnding, RegionLineEnding, 0.0f, IconId::File});
@@ -131,6 +64,8 @@ void StatusBar::paint(D2DContext& context) {
                      state_.building ? IconId::Stop : IconId::Build});
 
     const bool narrow = bounds_.width() < 820.0f;
+    // Reserve at least ~120 DIP for the caret position on narrow bars.
+    const float leftReserve = std::min(150.0f, bounds_.width() * 0.25f);
     float rightX = bounds_.right - 4.0f;
     for (auto it = right.rbegin(); it != right.rend(); ++it) {
         if (narrow && (it->region == RegionLsp || it->region == RegionIndent)) continue;
@@ -138,7 +73,10 @@ void StatusBar::paint(D2DContext& context) {
         float width = fonts_->measureWidth(wide, format) + kSegmentPadding * 2.0f + it->iconWidth;
         if (it->region == RegionToolchain) width = std::min(width, 260.0f);
         rightX -= width;
-        if (rightX < x + 8.0f) break;
+        if (rightX < bounds_.left + leftReserve) {
+            rightX += width;
+            break;
+        }
         const RectF rect = RectF::FromXYWH(rightX, bounds_.top + 2.0f, width, bounds_.height() - 4.0f);
         const bool hot = hoverRegion_ == it->region;
         const bool accentButton = it->region == RegionBuild || it->region == RegionRun;
@@ -149,21 +87,81 @@ void StatusBar::paint(D2DContext& context) {
         }
         float textLeft = rect.left + kSegmentPadding;
         if (it->iconWidth > 0.0f) {
-            const RectF iconBox =
-                RectF::FromXYWH(rect.left + 4.0f, centerY - 6.0f, 12.0f, 12.0f);
+            const RectF iconBox = RectF::FromXYWH(rect.left + 4.0f, centerY - 6.0f, 12.0f, 12.0f);
             icons_->draw(context, it->icon, iconBox,
                          accentButton ? theme.accent : theme.statusBarForeground);
             textLeft += it->iconWidth - 4.0f;
         }
         const float textWidth = std::max(1.0f, rect.right - textLeft - kSegmentPadding * 0.5f);
-        context.drawText(wide, format,
-                         RectF::FromXYWH(textLeft, top, textWidth, textHeight),
-                         it->region == RegionDiagnostics ? theme.error : theme.statusBarForeground,
-                         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
-                         true);
+        context.drawText(wide, format, RectF::FromXYWH(textLeft, top, textWidth, textHeight),
+                         theme.statusBarForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
         addRegion(it->region, rect);
         rightX -= kSeparatorGap;
     }
+    const float leftLimit = std::max(bounds_.left + 8.0f, rightX - kSeparatorGap);
+
+    // ---- left side: caret / selection / diagnostics / trust / transient ----
+    context.pushClip(RectF{bounds_.left, bounds_.top, leftLimit, bounds_.bottom});
+    const auto drawLeft = [&](float x, const std::string& text, float extraWidth,
+                              int region) -> float {
+        const std::wstring wide = ToWide(text);
+        const float width =
+            fonts_->measureWidth(wide, format) + kSegmentPadding * 2.0f + extraWidth;
+        if (x + width > leftLimit) return 0.0f;
+        const RectF rect = RectF::FromXYWH(x, bounds_.top + 2.0f, width, bounds_.height() - 4.0f);
+        if (hoverRegion_ == region) context.fillRoundedRect(rect, 4.0f, theme.statusBarHoverBackground);
+        context.drawText(wide, format,
+                         RectF::FromXYWH(rect.left + kSegmentPadding, top,
+                                         std::max(1.0f, rect.width() - kSegmentPadding * 2.0f),
+                                         textHeight),
+                         theme.statusBarForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        addRegion(region, rect);
+        return width;
+    };
+    float x = bounds_.left + 4.0f;
+    char buffer[160]{};
+    std::snprintf(buffer, sizeof(buffer), "Ln %zu, Col %zu", state_.line, state_.column);
+    float drawn = drawLeft(x, buffer, 0.0f, RegionPosition);
+    if (drawn > 0.0f) x += drawn + kSeparatorGap;
+    if (state_.selectionChars > 0) {
+        std::snprintf(buffer, sizeof(buffer), "已选 %zu 字符", state_.selectionChars);
+        drawn = drawLeft(x, buffer, 0.0f, RegionSelection);
+        if (drawn > 0.0f) x += drawn + kSeparatorGap;
+    }
+    if ((state_.errorCount > 0 || state_.warningCount > 0) && x + 24.0f < leftLimit) {
+        const RectF badge = RectF::FromXYWH(x + kSegmentPadding, centerY - 5.0f, 10.0f, 10.0f);
+        std::snprintf(buffer, sizeof(buffer), "%d 个错误, %d 个警告", state_.errorCount,
+                      state_.warningCount);
+        drawn = drawLeft(x, buffer, 14.0f, RegionDiagnostics);
+        if (drawn > 0.0f) {
+            icons_->drawStatusDot(context, badge,
+                                  state_.errorCount > 0 ? theme.error : theme.warning);
+            x += drawn + kSeparatorGap;
+        }
+    }
+    if (state_.readOnly) {
+        drawn = drawLeft(x, "只读", 0.0f, RegionMessage);
+        if (drawn > 0.0f) x += drawn + kSeparatorGap;
+    }
+    if (state_.degraded) {
+        drawn = drawLeft(x, "大文件保护模式", 0.0f, RegionMessage);
+        if (drawn > 0.0f) x += drawn + kSeparatorGap;
+    }
+    if (!state_.trusted) {
+        drawn = drawLeft(x, "受限模式", 12.0f, RegionTrust);
+        if (drawn > 0.0f) {
+            icons_->draw(context, IconId::Shield,
+                         RectF::FromXYWH(x + 4.0f, centerY - 6.0f, 12.0f, 12.0f),
+                         theme.warning);
+            x += drawn + kSeparatorGap;
+        }
+    }
+    if (!message_.empty() && x + 90.0f < leftLimit) {
+        drawLeft(x, message_, 0.0f, RegionMessage);
+    }
+    context.popClip();
 }
 
 int StatusBar::regionAt(PointF point) const {

@@ -88,7 +88,7 @@ std::string KnownFolder(REFKNOWNFOLDERID id) {
 // Normalized absolute path for comparisons: long-path prefix removed and
 // lower-cased (Windows path comparison is case-insensitive).
 std::string CompareKey(const std::filesystem::path& path) {
-    std::string text = path::FromLongPath(path.string());
+    std::string text = path::FromLongPath(path::PathToUtf8(path));
     text = path::Absolute(text);
     text = path::FromLongPath(text);
     return str::ToLowerAscii(text);
@@ -378,7 +378,7 @@ std::string PathSanitizer::normalizeForTrust(const std::filesystem::path& path) 
     if (path.empty()) return {};
     // Canonical existing form (resolves junctions/symlinks, GetFinalPathNameByHandleW
     // semantics), falling back to the absolute form for not-yet-existing paths.
-    std::string canonical = path::FromLongPath(path::CanonicalExisting(path.string()));
+    std::string canonical = path::FromLongPath(path::CanonicalExisting(path::PathToUtf8(path)));
     if (canonical.empty()) return {};
     canonical = TrimTrailingSeparators(canonical);
     canonical = str::ToLowerAscii(canonical);

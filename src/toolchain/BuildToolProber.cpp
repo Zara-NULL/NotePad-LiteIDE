@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/ConfigStore.hpp"
+#include "core/PathUtil.hpp"
 #include "platform/KnownFolders.hpp"
 #include "security/Limits.hpp"
 #include "toolchain/MsvcProber.hpp"
@@ -130,7 +131,7 @@ void collectWellKnownLocations(std::vector<ToolCandidate>* candidates) {
         }
         // Python installations under Program Files.
         for (const fs::path& directory : probe::listSubdirectories(programFiles)) {
-            if (probe::containsAsciiI(directory.filename().string(), "python")) {
+            if (probe::containsAsciiI(path::PathToUtf8(directory.filename()), "python")) {
                 addIfExists(candidates, directory, "python.exe", ToolchainKind::Python,
                             "programfiles");
             }

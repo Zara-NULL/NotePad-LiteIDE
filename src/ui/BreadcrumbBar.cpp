@@ -3,6 +3,7 @@
 #include "ui/BreadcrumbBar.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
@@ -16,7 +17,6 @@ constexpr float kPadding = 8.0f;
 constexpr float kSeparatorWidth = 16.0f;
 constexpr float kSegmentPadding = 4.0f;
 constexpr float kIconWidth = 16.0f;
-constexpr wchar_t kSeparator[] = L"\u203A";  // single right angle quote
 constexpr char kEllipsis[] = "\xE2\x80\xA6";
 
 }  // namespace
@@ -138,11 +138,10 @@ void BreadcrumbBar::paint(D2DContext& context) {
     for (std::size_t i = 0; i < laidOut_.size(); ++i) {
         const LaidOutSegment& item = laidOut_[i];
         if (i > 0) {
-            context.drawText(std::wstring_view(kSeparator), fonts_->uiSmall(),
-                             RectF::FromXYWH(item.rect.left - kSeparatorWidth, bounds_.top,
-                                             kSeparatorWidth - 2.0f, bounds_.height()),
-                             theme.breadcrumbSeparator, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            // R1.5 / UI-DEF-05: vector chevron, no font glyph dependency.
+            const RectF chevron = RectF::FromXYWH(item.rect.left - kSeparatorWidth + 2.0f,
+                                                  bounds_.center().y - 5.0f, 10.0f, 10.0f);
+            icons_->draw(context, IconId::ChevronRight, chevron, theme.breadcrumbSeparator);
         }
         const bool hovered = static_cast<int>(i) == hoverIndex_ && item.isSymbol == hoverSymbol_ &&
                              item.segment.index >= 0;
@@ -155,7 +154,7 @@ void BreadcrumbBar::paint(D2DContext& context) {
             icons_->draw(context, IconId::FileCode,
                          RectF::FromXYWH(textLeft, bounds_.center().y - 7.0f, 14.0f, 14.0f),
                          theme.breadcrumbForeground);
-            textLeft += kIconWidth;
+            textLeft += kIconWidth + 2.0f;
         }
         const D2D1_COLOR_F color =
             item.isSymbol ? theme.breadcrumbSymbolForeground : theme.breadcrumbForeground;
@@ -210,36 +209,38 @@ bool BreadcrumbBar::onMouseDown(PointF point) {
     return true;
 }
 
-POINT BreadcrumbBar::pathAnchor(HWND owner, int pathIndex) const {
+// R1.3 / UI-DEF-03: bar coordinates are client DIPs; screen/menu APIs need
+// physical pixels, so scale by dpi/96 before ClientToScreen.
+POINT DipRectToScreen(HWND owner, const RectF& rect) {
     POINT point{};
-    for (const auto& item : laidOut_) {
-        if (!item.isSymbol && item.segment.index == pathIndex) {
-            point.x = static_cast<LONG>(item.rect.left);
-            point.y = static_cast<LONG>(item.rect.bottom);
-            if (owner != nullptr) ::ClientToScreen(owner, &point);
-            return point;
-        }
+    UINT dpi = 96;
+    if (owner != nullptr) {
+        dpi = ::GetDpiForWindow(owner);
+        if (dpi == 0) dpi = 96;
     }
-    point.x = static_cast<LONG>(bounds_.left);
-    point.y = static_cast<LONG>(bounds_.bottom);
+    const float scaleValue = static_cast<float>(dpi) / 96.0f;
+    point.x = static_cast<LONG>(std::lround(rect.left * scaleValue));
+    point.y = static_cast<LONG>(std::lround(rect.bottom * scaleValue));
     if (owner != nullptr) ::ClientToScreen(owner, &point);
     return point;
 }
 
-POINT BreadcrumbBar::symbolAnchor(HWND owner, int symbolIndex) const {
-    POINT point{};
+POINT BreadcrumbBar::pathAnchor(HWND owner, int pathIndex) const {
     for (const auto& item : laidOut_) {
-        if (item.isSymbol && item.segment.index == symbolIndex) {
-            point.x = static_cast<LONG>(item.rect.left);
-            point.y = static_cast<LONG>(item.rect.bottom);
-            if (owner != nullptr) ::ClientToScreen(owner, &point);
-            return point;
+        if (!item.isSymbol && item.segment.index == pathIndex) {
+            return DipRectToScreen(owner, item.rect);
         }
     }
-    point.x = static_cast<LONG>(bounds_.left);
-    point.y = static_cast<LONG>(bounds_.bottom);
-    if (owner != nullptr) ::ClientToScreen(owner, &point);
-    return point;
+    return DipRectToScreen(owner, bounds_);
+}
+
+POINT BreadcrumbBar::symbolAnchor(HWND owner, int symbolIndex) const {
+    for (const auto& item : laidOut_) {
+        if (item.isSymbol && item.segment.index == symbolIndex) {
+            return DipRectToScreen(owner, item.rect);
+        }
+    }
+    return DipRectToScreen(owner, bounds_);
 }
 
 }  // namespace npide::ui

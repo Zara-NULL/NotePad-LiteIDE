@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/LanguageId.hpp"
+#include "core/PathUtil.hpp"
 #include "core/Types.hpp"
 #include "editor/TextDocument.hpp"
 #include "intelligence/BreadcrumbTracker.hpp"
@@ -499,7 +500,7 @@ struct DocumentAnalyzer::Impl {
             language = documentLanguage;
             return;
         }
-        language = LanguageRegistry::fromPath(document->path().generic_string());
+        language = LanguageRegistry::fromPath(path::PathToUtf8(document->path()));
     }
 
     // Prepares the tree-sitter parser/subtree pool with the document's first
@@ -672,6 +673,75 @@ struct DocumentAnalyzer::Impl {
         return merged;
     }
 
+    // Batch/cmd scripts: the grammar (and CMD itself) treats quote/paren
+    // balance specially; report the two error classes that users hit in
+    // practice even when the parser recovers (R2.4 / BR-09).
+    void appendBatchLexicalDiagnostics(std::string_view text) {
+        Size line = 0;
+        Size column = 0;
+        std::size_t quoteColumn = 0;
+        bool inQuote = false;
+        bool quoteEscaped = false;
+        std::size_t quoteLine = 0;
+        std::vector<std::pair<Size, Size>> parenStack;  // (line, column)
+        for (std::size_t i = 0; i <= text.size(); ++i) {
+            const char c = i < text.size() ? text[i] : '\n';
+            if (c == '\r') continue;
+            if (c == '\n') {
+                if (inQuote && !quoteEscaped) {
+                    Diagnostic diagnostic;
+                    diagnostic.range = Range{Position{quoteLine, quoteColumn}, Position{quoteLine, quoteColumn + 1}};
+                    diagnostic.severity = Severity::Error;
+                    diagnostic.message = "未闭合的双引号";
+                    diagnostic.source = "tree-sitter";
+                    diagnostic.code = "unclosed-quote";
+                    result.syntaxDiagnostics.push_back(std::move(diagnostic));
+                    inQuote = false;
+                }
+                ++line;
+                column = 0;
+                continue;
+            }
+            if (inQuote) {
+                if (quoteEscaped) {
+                    quoteEscaped = false;
+                } else if (c == '^') {
+                    quoteEscaped = true;
+                } else if (c == '"') {
+                    inQuote = false;
+                }
+            } else if (c == '"') {
+                inQuote = true;
+                quoteEscaped = false;
+                quoteLine = line;
+                quoteColumn = column;
+            } else if (c == '(') {
+                parenStack.emplace_back(line, column);
+            } else if (c == ')' && !parenStack.empty()) {
+                parenStack.pop_back();
+            } else if (c == ')') {
+                Diagnostic diagnostic;
+                diagnostic.range = Range{Position{line, column}, Position{line, column + 1}};
+                diagnostic.severity = Severity::Error;
+                diagnostic.message = "括号不匹配：多余的 ')'";
+                diagnostic.source = "tree-sitter";
+                diagnostic.code = "unbalanced-parenthesis";
+                result.syntaxDiagnostics.push_back(std::move(diagnostic));
+            }
+            ++column;
+        }
+        for (const auto& open : parenStack) {
+            if (result.syntaxDiagnostics.size() >= kMaxSyntaxDiagnostics) break;
+            Diagnostic diagnostic;
+            diagnostic.range = Range{Position{open.first, open.second}, Position{open.first, open.second + 1}};
+            diagnostic.severity = Severity::Error;
+            diagnostic.message = "未闭合的 '('";
+            diagnostic.source = "tree-sitter";
+            diagnostic.code = "unclosed-parenthesis";
+            result.syntaxDiagnostics.push_back(std::move(diagnostic));
+        }
+    }
+
     void collectSyntaxDiagnostics(std::string_view text) {
         result.syntaxDiagnostics.clear();
         if (!options.enableSyntaxDiagnostics) return;
@@ -772,6 +842,7 @@ struct DocumentAnalyzer::Impl {
                 }
             }
         }
+        if (language == LanguageId::Batch) appendBatchLexicalDiagnostics(text);
         result.syntaxDiagnostics = DiagnosticBus::deduplicate(result.syntaxDiagnostics);
     }
 

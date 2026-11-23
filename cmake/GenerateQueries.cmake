@@ -11,7 +11,8 @@ set(NPIDE_QUERY_GRAMMARS
     "cmake|tree-sitter-cmake"
     "markdown|tree-sitter-markdown"
     "markdown-inline|tree-sitter-markdown-inline"
-    "powershell|tree-sitter-powershell")
+    "powershell|tree-sitter-powershell"
+    "batch|tree-sitter-batch")
 
 set(NPIDE_QUERY_KINDS highlights tags folds)
 

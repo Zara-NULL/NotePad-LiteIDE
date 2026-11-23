@@ -21,6 +21,7 @@
 #include "core/AtomicWriteInternal.hpp"
 #include "core/Encoding.hpp"
 #include "core/MappedFileLoader.hpp"
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 
 namespace npide {
@@ -339,7 +340,7 @@ bool ConfigStore::load(std::string* error) {
         dirty_ = true;
         if (error != nullptr) {
             *error = "config file is corrupt; defaults restored and a backup was written to " +
-                     backup.string();
+                     path::PathToUtf8(backup);
         }
         return true;
     }

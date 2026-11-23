@@ -174,3 +174,32 @@ TEST_CASE("PathSanitizer normalizeForTrust is canonical and lower-cased", "[secu
     const std::string empty = PathSanitizer::normalizeForTrust(std::filesystem::path());
     CHECK(empty.empty());
 }
+
+// v1.0.1 R2.2 / SR-07: Chinese / spaces / Unicode-extended names must survive
+// validation, identity probing and trust normalization as UTF-8.
+TEST_CASE("PathSanitizer handles Chinese and Unicode paths", "[security][path][utf8]") {
+    TempDirectory temp;
+    const std::filesystem::path chineseDirectory = temp.path() / L"中文目录 测试";
+    std::error_code ec;
+    std::filesystem::create_directories(chineseDirectory, ec);
+    REQUIRE(std::filesystem::is_directory(chineseDirectory));
+    const std::filesystem::path chineseFile = chineseDirectory / L"代码文件.cpp";
+    REQUIRE(npide::test::WriteTextFile(chineseFile, "int main() {}"));
+
+    const std::string utf8Path = npide::test::PathToUtf8(chineseFile);
+    const PathValidation validation = PathSanitizer::validateOpenPath(utf8Path);
+    REQUIRE(validation.valid);
+    INFO("normalized: " << validation.normalized);
+    CHECK(validation.normalized.find("中文目录") != std::string::npos);
+    CHECK(validation.normalized.find("代码文件.cpp") != std::string::npos);
+    CHECK(validation.normalized.find('?') == std::string::npos);
+
+    CHECK(PathSanitizer::fileIdentity(chineseFile).has_value());
+    const std::string normalizedTrust = PathSanitizer::normalizeForTrust(chineseDirectory);
+    CHECK(normalizedTrust.find("中文目录") != std::string::npos);
+    CHECK(normalizedTrust.find('?') == std::string::npos);
+
+    // Pure lexical validation of a not-yet-existing Chinese path.
+    CHECK(PathSanitizer::validateOpenPath("C:\\中文\\文件名.txt").valid);
+    CHECK(PathSanitizer::validateOpenPath("C:\\中文目录\\子目录\\说明 文档.md").valid);
+}

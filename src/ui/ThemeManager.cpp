@@ -11,6 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/PathUtil.hpp"
 #include "platform/RegistryQuery.hpp"
 
 namespace npide::ui {
@@ -162,7 +163,7 @@ std::string LowerCopy(std::string_view text) {
 bool ReadThemeFileBytes(const std::filesystem::path& file, std::string* out, std::string* error) {
     std::ifstream stream(file, std::ios::binary);
     if (!stream) {
-        if (error) *error = "cannot open theme file: " + file.string();
+        if (error) *error = "cannot open theme file: " + npide::path::PathToUtf8(file);
         return false;
     }
     std::ostringstream buffer;
@@ -352,7 +353,15 @@ bool ThemeManager::initialize(const std::filesystem::path& themesDirectory, std:
     systemDark_ = systemUsesDarkTheme();
     (void)osDarkError;
     if (error) error->clear();
+#if defined(NPIDE_STANDALONE_EMBED_ONLY)
+    // Strict single-exe product (Q-05): themes are compiled in; no external
+    // themes/ directory is consulted even if one is present next to the exe.
+    (void)themesDirectory;
+    embedOnly_ = true;
+#else
+    embedOnly_ = false;
     loadThemeDirectory(themesDirectory, error);
+#endif
     rebuildActive();
     return true;
 }
@@ -379,10 +388,19 @@ bool ThemeManager::loadThemeDirectory(const std::filesystem::path& directory, st
 
 const Theme* ThemeManager::findTheme(std::string_view name) const {
     const std::string lower = LowerCopy(name);
+    // Portable product: an external themes/*.json with the same name overrides
+    // the embedded preset (BR-07 external theme hot-override requirement).
+    if (!embedOnly_) {
+        for (const auto& theme : external_) {
+            if (LowerCopy(theme.name) == lower) return &theme;
+        }
+    }
     if (LowerCopy(light_.name) == lower) return &light_;
     if (LowerCopy(dark_.name) == lower) return &dark_;
-    for (const auto& theme : external_) {
-        if (LowerCopy(theme.name) == lower) return &theme;
+    if (embedOnly_) {
+        for (const auto& theme : external_) {
+            if (LowerCopy(theme.name) == lower) return &theme;
+        }
     }
     return nullptr;
 }
@@ -406,7 +424,7 @@ bool ThemeManager::loadThemeFile(const std::filesystem::path& file, std::string*
         return false;
     }
     std::string name = doc.value("name", std::string());
-    if (name.empty()) name = file.stem().string();
+    if (name.empty()) name = npide::path::PathToUtf8(file.stem());
     const bool dark = doc.value("dark", false);
     Theme base = dark ? dark_ : light_;
     base.name = name;

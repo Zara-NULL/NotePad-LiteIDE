@@ -154,3 +154,31 @@ TEST_CASE("WorkspaceTrust normalizeRoot uses canonical lower-case form", "[secur
     CHECK(WorkspaceTrust::normalizeRoot(mixed) == WorkspaceTrust::normalizeRoot(mixed / L"."));
     CHECK(WorkspaceTrust::normalizeRoot(std::filesystem::path()).empty());
 }
+
+// v1.0.1 R2.2 / SR-07: trust-list persistence must keep Chinese root names.
+TEST_CASE("WorkspaceTrust persists Chinese workspace roots", "[security][trust][utf8]") {
+    TempDirectory temp;
+    const AppPaths paths = MakePaths(temp.path());
+    const std::filesystem::path workspace = temp.path() / L"中文项目 根目录";
+    REQUIRE(CreateDirectoryChecked(workspace));
+
+    {
+        WorkspaceTrust trust(paths);
+        std::string error;
+        REQUIRE(trust.load(&error));
+        trust.trust(workspace);
+        CHECK(trust.isTrusted(workspace));
+        CHECK(trust.capabilities(workspace).trusted);
+        REQUIRE(trust.save(&error));
+        CHECK(error.empty());
+    }
+    const std::string json = ReadTextFile(paths.trustFile);
+    CHECK(json.find("中文项目") != std::string::npos);
+    CHECK(json.find('?') == std::string::npos);
+
+    WorkspaceTrust reloaded(paths);
+    std::string error;
+    REQUIRE(reloaded.load(&error));
+    CHECK(reloaded.isTrusted(workspace));
+    CHECK(reloaded.isTrusted(workspace / L"子目录"));
+}

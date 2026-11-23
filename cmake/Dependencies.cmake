@@ -32,7 +32,8 @@ set(NPIDE_GRAMMAR_LIST
     tree-sitter-cmake
     tree-sitter-markdown
     tree-sitter-markdown-inline
-    tree-sitter-powershell)
+    tree-sitter-powershell
+    tree-sitter-batch)
 
 if(NPIDE_GRAMMAR_P1)
     list(APPEND NPIDE_GRAMMAR_LIST
@@ -75,6 +76,13 @@ if(NPIDE_BUILD_TESTS)
     add_library(npide_catch2 STATIC "${NPIDE_TP}/catch2/amalgamated/catch_amalgamated.cpp")
     npide_mark_third_party(npide_catch2)
     target_include_directories(npide_catch2 PUBLIC "${NPIDE_TP}/catch2/amalgamated")
+    if(NPIDE_ENABLE_ASAN)
+        # MSVC STL emits detect_mismatch("annotate_*") when a translation unit is
+        # built with /fsanitize=address; Catch2 is the only third-party C++
+        # archive linked into the ASan test binaries, so it must be instrumented
+        # too or the linker fails with LNK2038.
+        target_compile_options(npide_catch2 PRIVATE /fsanitize=address)
+    endif()
 endif()
 
 # ------------------------------------------------------------------------ PCRE2

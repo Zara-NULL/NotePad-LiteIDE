@@ -22,7 +22,7 @@ void MenuBar::initialize(FontManager* fonts, ThemeManager* theme) {
 
 float MenuBar::labelWidth(std::size_t index) const {
     if (fonts_ == nullptr || index >= menus_.size()) return 0.0f;
-    return fonts_->measureWidth(menus_[index].title, fonts_->uiSmall()) + kMenuPadding * 2.0f;
+    return fonts_->measureWidth(menus_[index].title, fonts_->uiSmall()) + padding_ * 2.0f;
 }
 
 RectF MenuBar::labelRect(std::size_t index) const {
@@ -40,8 +40,24 @@ int MenuBar::hitTest(PointF point) const {
 
 void MenuBar::paint(D2DContext& context) {
     if (bounds_.empty()) return;
+    // RAC-07: on very narrow effective widths (200% DPI simulation) shrink the
+    // label padding so all menus stay reachable instead of being clipped.
+    if (fonts_ != nullptr) {
+        constexpr float kCandidatePaddings[] = {11.0f, 8.0f, 6.0f, 4.0f, 2.0f};
+        float chosen = kCandidatePaddings[0];
+        for (const float candidate : kCandidatePaddings) {
+            float total = 8.0f;
+            for (const auto& menu : menus_) {
+                total += fonts_->measureWidth(menu.title, fonts_->uiSmall()) + candidate * 2.0f;
+            }
+            chosen = candidate;
+            if (total <= bounds_.width() - 4.0f) break;
+        }
+        padding_ = chosen;
+    }
     const Theme& theme = theme_->theme();
-    context.fillRect(bounds_, theme.menuBarBackground);
+    context.fillRect(bounds_, translucent_ ? WithAlpha(theme.menuBarBackground, 0.45f)
+                                           : theme.menuBarBackground);
     context.drawLine({bounds_.left, bounds_.bottom - 0.5f},
                      {bounds_.right, bounds_.bottom - 0.5f}, theme.menuSeparator, 1.0f);
     for (std::size_t i = 0; i < menus_.size(); ++i) {

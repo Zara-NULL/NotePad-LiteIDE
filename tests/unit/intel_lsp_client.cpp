@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 // End-to-end LspClient / LspManager verification against the self-contained
 // mock LSP server (tests/mock/mock_lsp_server.cpp). Covers the JSON-RPC
 // framing, initialize handshake, document sync diagnostics, completion /
@@ -8,8 +8,10 @@
 #include "catch_amalgamated.hpp"
 
 #include <windows.h>
+#include <aclapi.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -27,6 +29,7 @@
 #include <vector>
 
 #include "core/ConfigStore.hpp"
+#include "core/PathUtil.hpp"
 #include "core/TextCodec.hpp"
 #include "core/ThreadPool.hpp"
 #include "editor/TextDocument.hpp"
@@ -34,6 +37,7 @@
 #include "intelligence/LspClient.hpp"
 #include "intelligence/LspManager.hpp"
 #include "intelligence/ContextDependencyResolver.hpp"
+#include "security/ToolchainTrustPolicy.hpp"
 
 using namespace npide;
 
@@ -51,8 +55,40 @@ fs::path ModuleDirectory() {
 
 fs::path MockServerPath() { return ModuleDirectory() / L"npide_mock_lsp_server.exe"; }
 
-bool MockServerAvailable() {
-    std::error_code error;
+bool MakeDirectoryAclSafe(const fs::path& directory) {
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) return false;
+    DWORD size = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<unsigned char> buffer(size);
+    if (size == 0 ||
+        ::GetTokenInformation(token, TokenUser, buffer.data(), size, &size) == FALSE) {
+        ::CloseHandle(token);
+        return false;
+    }
+    PSID userSid = reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid;
+    EXPLICIT_ACCESS_W access{};
+    access.grfAccessPermissions = GENERIC_ALL;
+    access.grfAccessMode = SET_ACCESS;
+    access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(userSid);
+    PACL acl = nullptr;
+    if (::SetEntriesInAclW(1, &access, nullptr, &acl) != ERROR_SUCCESS) {
+        ::CloseHandle(token);
+        return false;
+    }
+    std::wstring wide = directory.native();
+    const DWORD result = ::SetNamedSecurityInfoW(
+        wide.data(), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
+    ::LocalFree(acl);
+    ::CloseHandle(token);
+    return result == ERROR_SUCCESS;
+}
+
+bool MockServerAvailable() {    std::error_code error;
     return fs::is_regular_file(MockServerPath(), error) && !error;
 }
 
@@ -405,7 +441,7 @@ TEST_CASE("LspClient stop kills the server process and cancels pending requests"
     fs::remove(pidFile, errorCode);
 
     std::string error;
-    REQUIRE(client.start(MakeConfig({"--slow-ms=1500", "--pid-file=" + pidFile.string()}), &error));
+    REQUIRE(client.start(MakeConfig({"--slow-ms=1500", "--pid-file=" + path::PathToUtf8(pidFile)}), &error));
     REQUIRE(WaitReady(client, 15000));
     REQUIRE(WaitUntil([&pidFile]() { return fs::is_regular_file(pidFile); }, 5000));
     const DWORD serverPid = ReadPidFile(pidFile);
@@ -440,7 +476,7 @@ TEST_CASE("LspClient can cancel a stuck initialize handshake", "[intel][lsp][moc
     fs::remove(pidFile, errorCode);
 
     std::string error;
-    REQUIRE(client.start(MakeConfig({"--slow-ms=3000", "--pid-file=" + pidFile.string()}), &error));
+    REQUIRE(client.start(MakeConfig({"--slow-ms=3000", "--pid-file=" + path::PathToUtf8(pidFile)}), &error));
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(client.state() == LspServerState::Starting);
     CHECK_FALSE(client.ready());
@@ -525,4 +561,83 @@ TEST_CASE("LspManager bridges diagnostics and UTF-16 positions to a mock server"
     manager.shutdown();  // idempotent shutdown
     std::error_code removeError;
     fs::remove(file, removeError);
+}
+
+TEST_CASE("discoverAsync finds an ACL-safe L2 lua-language-server and tags it [L2]",
+          "[intel][lsp][mock][l2][security]") {
+    if (!MockServerAvailable()) SKIP("npide_mock_lsp_server.exe not built");
+    // The test sandbox denies writes outside the workspace; use a user-owned
+    // directory under the build tree (safe ACL: no Everyone/Users write) as the
+    // simulated Scoop/PATH L2 install location.
+    const fs::path l2Directory = fs::current_path() /
+                                 (L"npide_l2_lsp_" + std::to_wstring(::GetCurrentProcessId()));
+    std::error_code directoryError;
+    fs::remove_all(l2Directory, directoryError);
+    fs::create_directories(l2Directory, directoryError);
+    REQUIRE_FALSE(directoryError);
+    // Simulate a curated Scoop/Cargo L2 install: owner-only protected DACL.
+    REQUIRE(MakeDirectoryAclSafe(l2Directory));
+    const fs::path fakeServer = l2Directory / L"lua-language-server.exe";
+    fs::copy_file(MockServerPath(), fakeServer, fs::copy_options::overwrite_existing, directoryError);
+    REQUIRE_FALSE(directoryError);
+
+    wchar_t* oldPath = nullptr;
+    std::size_t oldPathLength = 0;
+    REQUIRE(_wdupenv_s(&oldPath, &oldPathLength, L"PATH") == 0);
+    const std::wstring oldPathValue = oldPath != nullptr ? std::wstring(oldPath) : std::wstring();
+    std::wstring combined = l2Directory.native();
+    if (!oldPathValue.empty()) {
+        combined.push_back(L';');
+        combined.append(oldPathValue);
+    }
+    std::free(oldPath);
+    REQUIRE(_wputenv_s(L"PATH", combined.c_str()) == 0);
+
+    ThreadPool pool(2, "lsp-l2-discovery-test");
+    auto diagnosticsBus = std::make_shared<DiagnosticBus>();
+    AppPaths paths = AppPaths::resolve(fs::current_path());
+    LspManager manager(pool, paths, diagnosticsBus);
+    std::string verdictLog = "unavailable";
+    {
+        ToolchainTrustPolicy policy(ToolchainTrustPolicy::buildContext(paths, {}));
+        const TrustVerdict verdict = policy.classify(fakeServer);
+        verdictLog = std::string("level=") + ToString(verdict.level) +
+                     " autoProbe=" + (verdict.autoProbeAllowed ? "true" : "false") +
+                     " reason=" + verdict.reason;
+    }
+    INFO("L2 verdict " << verdictLog);
+    EventFlag discoveryDone;
+    std::vector<DiscoveredLspServer> discovered;
+    manager.discoverAsync([&](std::vector<DiscoveredLspServer> servers) {
+        discovered = std::move(servers);
+        discoveryDone.set();
+    });
+    REQUIRE(discoveryDone.wait(30000));
+    CHECK(_wputenv_s(L"PATH", oldPathValue.c_str()) == 0);
+
+    INFO("discovered servers=" << discovered.size());
+    for (const DiscoveredLspServer& server : discovered) {
+        INFO("server lang=" << static_cast<int>(server.language) << " source=" << server.source
+                            << " exe=" << path::PathToUtf8(server.executable) << " available=" << server.available);
+    }
+    INFO("discovered servers=" << discovered.size() << ", searched=" << path::PathToUtf8(l2Directory)); 
+    for (const DiscoveredLspServer& server : discovered) {
+        INFO("server lang=" << static_cast<int>(server.language) << " source=" << server.source
+                            << " exe=" << path::PathToUtf8(server.executable) << " available=" << server.available);
+    }
+    bool found = false;
+    for (const DiscoveredLspServer& server : discovered) {
+        if (server.language != LanguageId::Lua) continue;
+        if (!path::EqualI(path::PathToUtf8(server.executable), path::PathToUtf8(fakeServer))) continue;
+        found = true;
+        CHECK(server.available);
+        CHECK(server.source.find("[L2]") != std::string::npos);
+        CHECK(server.source.find("PATH") != std::string::npos);
+    }
+    CHECK(found);
+
+    manager.shutdown();
+    std::error_code removeError;
+    fs::remove(fakeServer, removeError);
+    fs::remove_all(l2Directory, removeError);
 }

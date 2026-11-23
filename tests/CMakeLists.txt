@@ -3,6 +3,26 @@
 # module's transitive link state. Unit tests never link npide_ui (NFR-09).
 
 set(NPIDE_TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# ASan test executables are linked against the MSVC dynamic ASan runtime
+# (clang_rt.asan_dynamic-x86_64.dll). Copy that DLL next to every test binary so
+# the suite never depends on an IDE developer prompt PATH and never triggers the
+# Windows "missing DLL" modal error dialog.
+function(npide_copy_asan_runtime target)
+    if(NOT NPIDE_ENABLE_ASAN)
+        return()
+    endif()
+    get_filename_component(_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(_asan_dll "${_compiler_dir}/clang_rt.asan_dynamic-x86_64.dll")
+    if(EXISTS "${_asan_dll}")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${_asan_dll}" "$<TARGET_FILE_DIR:${target}>"
+            COMMENT "Copying AddressSanitizer runtime next to ${target}"
+            VERBATIM)
+    endif()
+endfunction()
+
 set(NPIDE_TEST_MAIN "${NPIDE_TEST_DIR}/unit/test_main.cpp")
 
 function(npide_test_exe target)
@@ -21,6 +41,7 @@ function(npide_test_exe target)
     npide_apply_security_flags(${target})
     target_link_libraries(${target} PRIVATE ${ARG_LIBS} npide_catch2)
     target_include_directories(${target} PRIVATE "${NPIDE_SRC}")
+    npide_copy_asan_runtime(${target})
     add_test(NAME ${target} COMMAND ${target})
     set_tests_properties(${target} PROPERTIES TIMEOUT 900)
 endfunction()
@@ -60,5 +81,6 @@ if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_lsp_server.cpp")
     npide_apply_defaults(npide_mock_lsp_server)
     npide_apply_security_flags(npide_mock_lsp_server)
     target_include_directories(npide_mock_lsp_server PRIVATE "${NPIDE_SRC}")
+    npide_copy_asan_runtime(npide_mock_lsp_server)
     add_test(NAME npide_mock_lsp_server COMMAND npide_mock_lsp_server --self-test)
 endif()

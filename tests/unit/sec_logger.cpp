@@ -250,3 +250,30 @@ TEST_CASE("SanitizedLogger exportReport reports failures", "[security][logger]")
     CHECK_FALSE(logger->exportReport(std::filesystem::path(), &error));
     CHECK_FALSE(error.empty());
 }
+
+// v1.0.1 R2.2 / SR-07: log/report paths with Chinese names stay intact.
+TEST_CASE("SanitizedLogger writes Chinese log and report paths", "[security][logger][utf8]") {
+    TempDirectory temp;
+    const std::filesystem::path chineseDir = temp.path() / L"日志 目录";
+    std::error_code ec;
+    std::filesystem::create_directories(chineseDir, ec);
+    REQUIRE(std::filesystem::is_directory(chineseDir));
+
+    auto logger = SanitizedLogger::create(chineseDir, 64);
+    REQUIRE(logger != nullptr);
+    logger->write(npide::LogLevel::Info, "模块", "中文消息 token=tok_abc123");
+    logger->flush();
+    CHECK(npide::test::PathToUtf8(logger->logFilePath()).find("日志 目录") !=
+          std::string::npos);
+    const std::string logText = npide::test::ReadTextFile(logger->logFilePath());
+    CHECK(logText.find("中文消息") != std::string::npos);
+    CHECK(logText.find("tok_abc123") == std::string::npos);
+
+    std::string error;
+    const std::filesystem::path report = chineseDir / L"诊断 报告.txt";
+    REQUIRE(logger->exportReport(report, &error));
+    CHECK(error.empty());
+    const std::string reportText = npide::test::ReadTextFile(report);
+    CHECK(reportText.find("中文消息") != std::string::npos);
+    CHECK(reportText.find("日志 目录") != std::string::npos);
+}

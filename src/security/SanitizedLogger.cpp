@@ -20,6 +20,7 @@
 #include <sstream>
 #include <system_error>
 
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 
 namespace npide {
@@ -156,7 +157,7 @@ std::unique_ptr<SanitizedLogger> SanitizedLogger::create(
     if (!logDirectory.empty()) {
         // Accept either the application base directory ("<base>/logs/...") or
         // the logs directory itself.
-        const std::string leaf = str::ToLowerAscii(logDirectory.filename().string());
+        const std::string leaf = str::ToLowerAscii(path::PathToUtf8(logDirectory.filename()));
         std::filesystem::path logsDir = logDirectory;
         if (leaf != "logs") {
             logsDir = logDirectory / "logs";
@@ -227,7 +228,7 @@ void SanitizedLogger::write(LogLevel level, std::string_view module, std::string
         if (impl_->fileBytes >= kMaxLogFileBytes) {
             impl_->file.close();
             std::error_code ec;
-            const std::filesystem::path backup = impl_->logPath.string() + ".1";
+            const std::filesystem::path backup = path::PathToUtf8(impl_->logPath) + ".1";
             std::filesystem::remove(backup, ec);
             std::filesystem::rename(impl_->logPath, backup, ec);
             impl_->fileBytes = 0;
@@ -323,7 +324,7 @@ bool SanitizedLogger::exportReport(const std::filesystem::path& target,
     report << "NotePad-LiteIDE diagnostics report\n";
     report << "generated: " << FormatTimeNow() << "\n";
     report << "records: " << records.size() << "\n";
-    report << "log file: " << impl_->logPath.string() << "\n";
+    report << "log file: " << path::PathToUtf8(impl_->logPath) << "\n";
     report << "----------------------------------------\n";
     for (const LogRecord& record : records) {
         report << record.time << " [" << ToString(record.level) << "] " << record.module << ": "
@@ -333,13 +334,13 @@ bool SanitizedLogger::exportReport(const std::filesystem::path& target,
 
     std::ofstream out(target, std::ios::out | std::ios::trunc | std::ios::binary);
     if (!out.is_open()) {
-        if (error != nullptr) *error = "cannot open report file: " + target.string();
+        if (error != nullptr) *error = "cannot open report file: " + path::PathToUtf8(target);
         return false;
     }
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
     out.flush();
     if (!out.good()) {
-        if (error != nullptr) *error = "failed to write report file: " + target.string();
+        if (error != nullptr) *error = "failed to write report file: " + path::PathToUtf8(target);
         return false;
     }
     return true;

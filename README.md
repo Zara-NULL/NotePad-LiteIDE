@@ -3,9 +3,9 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.0.0`
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.0.1`（首期审查整改版）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
@@ -15,7 +15,8 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | 验收矩阵 `AC-01`~`AC-16`、安全对抗 `SV-01`~`SV-14`、测试规模与已知偏差 |
+| [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) | 首期审查 19 项问题（`VULN`/`UI-DEF`/`DEV`）逐条整改记录与回归证据 |
+| [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | 验收矩阵 `AC-01`~`AC-16` / `RAC-01`~`RAC-14`、安全对抗 `SV-01`~`SV-14`、测试规模与已知偏差 |
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | 冷启动/内存/编辑内核/构建引擎实测数据与复现命令 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层架构、模块依赖、数据流、线程模型与安全边界（mermaid） |
 | [docs/SEC-CODE-AUDIT.md](docs/SEC-CODE-AUDIT.md) | 红线 `RED-01`~`RED-12` 全仓库静态审计（含 file:line 证据）与安全门禁对照 |
@@ -58,37 +59,52 @@
 ### 2.2 一键构建与测试
 
 ```bash
-# 在仓库根目录（Windows Git Bash 示例；CMake 使用 VS 自带的即可）
-tools/build.sh debug       # Debug 配置 + 全量单测
-tools/build.sh release     # Release（/MT /O2 /GL /LTCG）
-tools/build.sh asan        # ASan 模糊测试配置
+# 在仓库根目录（Windows Git Bash）。脚本通过官方 vswhere.exe 自动探测本机
+# Visual Studio 版本（VS 2019/2022/2026）与 CMake，不硬编码任何路径。
+tools/build.sh debug        # Debug 配置 + 构建 + 全量单测
+tools/build.sh release      # Release（/MT /O2 /GL /LTCG，便携布局）
+tools/build.sh standalone   # 严格单 exe 产品（主题/语法全内嵌）
+tools/build.sh portable     # 便携绿包产品（外置 themes/ 可覆盖）
+tools/build.sh asan         # AddressSanitizer（Fuzz/单测）
 ```
 
-等价的显式命令：
+等价的显式命令（`CMakePresets.json` 不含生成器，由脚本/CI 传入检测到的 `-G`）：
 
 ```bash
-cmake --preset windows-x64-debug
+VS_GEN="Visual Studio 18 2026"     # 由 vswhere 探测：VS2026 / VS2022 / VS2019
+cmake --preset windows-x64-debug -G "$VS_GEN"
 cmake --build build/debug --config Debug --parallel
 ctest --test-dir build/debug -C Debug --output-on-failure
 ```
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
 
-最终一轮测试结果（2026-11-23）：Debug / Release 双配置 **7 个测试目标 100% 通过**，合计
-`85 + 31 + 36 + 59 + 46 + 9 + 1 = 267` 个测试用例、**≈970,000 条断言**（其中 PieceTable 随机一致性对照占
-96.6 万条），另有 7 组端到端/性能基准。Release 构建 `/W4` 零警告。
+最终一轮测试结果（2026-11-23，v1.0.1）：Debug / Release / ASan 三配置 **8 个测试目标全部通过**，
+合计 **313 个测试用例、约 170 万条断言**（PieceTable 随机一致性对照占 96.7 万条），含 14.1 万轮
+ASan 模糊压测、真实 `lua-language-server` 联调与 7 组端到端/性能基准。Release 构建 `/W4` 零警告。
 
-### 2.3 双形态打包（Q-05）
+### 2.3 双形态打包（Q-05 / `NPIDE_STANDALONE_EMBED_ONLY`）
+
+两种产物由**不同编译开关**生成，二进制哈希不同：
+
+| 产物 | 构建预设 | 特性 |
+|---|---|---|
+| 严格单 `.exe` 独立版 | `release-standalone` | `NPIDE_STANDALONE_EMBED_ONLY=ON`：主题/语法资源静态内嵌，忽略外部 `themes/`；目录内只有 exe + 文档 |
+| 便携绿包版 | `release-portable` | 关闭内嵌模式：优先加载同级 `themes/*.json` 并热覆盖内置主题；含 `portable.flag`，数据写入 `./userdata/` |
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/package.ps1
 ```
 
-输出 `dist/`：
+`tools/package.ps1` 通过 `vswhere.exe` 动态定位 Visual Studio 生成器、`cmake.exe` 与 `dumpbin.exe`，
+输出 `dist/`：两个独立目录与 zip、`SHA256SUMS.txt`、`PACKAGING-SUMMARY.txt`、
+`PE-HARDENING-REPORT-{standalone,portable}.txt`（系统 DLL 白名单过滤 + `/loadconfig` 校验 `/GS` 与 CFG）。
 
-- `NotePad-LiteIDE-1.0.0-standalone/` — 严格单 `.exe`，静态 CRT，随拷随用；
-- `NotePad-LiteIDE-1.0.0-portable/` — 精简便携绿包（含 `portable.flag`、`themes/`），数据写入同级 `userdata/`；
-- `SHA256SUMS.txt`、`PE-HARDENING-REPORT.txt`。
+清理开发中间产物（构建树/日志/下载缓存/测试残留）可用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/clean_workspace.ps1 -KeepBuild
+```
 
 ### 2.4 目录结构
 
@@ -201,12 +217,21 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 
 ---
 
-## 6 已知限制（v1.0）
+## 6 已知限制（v1.0.1）
 
 - P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
-- LSP 采用“自动发现主机已装服务器”策略（`Q-03`），不捆绑任何重型 LSP 二进制；未安装 `clangd` / `lua-language-server` 时自动降级为纯本地 Tree-sitter 能力。AC-10 已用自研 mock LSP 完成协议/熔断/进程清理端到端验证，真实服务器语义待复用装有 clangd 的机器复核。
-- 空载工作集实测 37.5 MB（私有内存 26–29 MB），略高于 `<30 MB` 工作集目标；构成以 WARP 表面与 DWrite 字体共享页为主（见 `docs/BENCHMARK.md`）。
-- 标题栏为 DWM 属性 + 不透明同色系自绘，尚未接入 DirectComposition 实现逐像素 Mica 半透明。
-- 首次打开 `>64 KB` 文档时全文语法诊断在第二帧完成（首帧仅视口窗口，属渐进式策略）。
-- 首帧 40 ms 解析门禁对宿主机负载敏感，发布/CI 门禁建议在无并行编译的安静环境执行（详见 `docs/ACCEPTANCE.md` §5）。
+- **渲染与内存**：产品默认使用 **HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、
+  私有内存 29–31 MB），并实现「首帧后空闲工作集修剪 + 按需懒加载」以满足 `NFR-01`（启动 < 150 ms、
+  空载工作集 < 30 MB）。**真 Mica**（DirectComposition 透明合成）已实现但作为显式 opt-in：设置环境变量
+  `NPIDE_RENDERER=composition` 启用（实测启动约 214–244 ms、私有内存约 58 MB，故不作为默认，取舍原因：
+  `NFR-01` P0 优先于 `UI-DEF-05` P1 视觉项）。详见 `docs/ACCEPTANCE.md`。
+- **LSP**：采用“自动发现主机已装服务器”策略（`Q-03`），不捆绑任何 LSP 二进制；未安装 `clangd` /
+  `lua-language-server` 时自动降级为纯本地 Tree-sitter 能力。v1.0.1 已用官方 `lua-language-server 3.19.2`
+  完成真实端到端联调（Ready/诊断/补全/进程清理），该二进制仅用于测试，不随产品分发。
+- **多屏 HiDPI**：本机为单屏 125% 缩放；100%/125%/150%/200% 布局与弹窗坐标已通过强制 DPI 验证工具与截图逐项核查，
+  真实多显示器跨屏拖动 `WM_DPICHANGED` 与最小化修剪的物理行为建议在宿主多屏环境做一次人工走查。
+- **交互走查**：标签拖拽拆窗、“关闭其他标签页”确认流、右键菜单/面包屑弹窗坐标等已完成代码级与启动级验证，
+  建议按其对应的 `RAC-06`~`RAC-08` 做一次人工 GUI 走查。
+- 发布二进制未做 Authenticode 数字签名（见 `RSK-09`：可本地复现构建或自行签名；不提供伪造签名）。
+- 首帧 40 ms 解析门禁对宿主机负载敏感，发布/CI 门禁建议在无并行编译的安静环境执行（详见 `docs/ACCEPTANCE.md`）。
 - 代码调试器、插件市场、云端同步按需求单“明确不做”范围不提供。

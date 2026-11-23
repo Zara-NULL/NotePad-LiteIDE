@@ -2,6 +2,8 @@
 // Unit tests for platform/AtomicFileWriter (SB-D02) and MappedFileLoader helpers.
 #include <windows.h>
 
+#include <aclapi.h>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -277,6 +279,92 @@ TEST_CASE("WriteAllBytesAtomic works from the core layer", "[platform][atomic][c
     std::string readBack;
     REQUIRE(ReadAllBytes(target, 0, &readBack, &error));
     CHECK(readBack == "replaced");
+
+    std::error_code removeError;
+    std::filesystem::remove_all(base, removeError);
+}
+
+namespace {
+
+struct DaclInfo {
+    bool ok = false;
+    bool protectedFlag = false;
+    DWORD aceCount = 0;
+};
+
+DaclInfo QueryDaclInfo(const std::filesystem::path& path) {
+    DaclInfo info;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    PSID owner = nullptr;
+    PSID group = nullptr;
+    if (::GetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION, &owner, &group, &dacl, nullptr,
+                                &descriptor) != ERROR_SUCCESS ||
+        descriptor == nullptr) {
+        if (descriptor != nullptr) {
+            ::LocalFree(descriptor);
+        }
+        return info;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (::GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE) {
+        info.ok = true;
+        info.protectedFlag = (control & SE_DACL_PROTECTED) != 0;
+    }
+    if (dacl != nullptr) {
+        ACL_SIZE_INFORMATION aclInfo{};
+        if (::GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation) != FALSE) {
+            info.aceCount = aclInfo.AceCount;
+        }
+    }
+    ::LocalFree(descriptor);
+    return info;
+}
+
+}  // namespace
+
+TEST_CASE("atomicWriteFile preserves SE_DACL_PROTECTED", "[platform][atomic][dacl][sr-08]") {
+    const std::filesystem::path base = MakeTempDirectory("daclprotect");
+    REQUIRE_FALSE(base.empty());
+    const std::filesystem::path target = base / L"protected.txt";
+    WriteAll(target, "original protected content");
+
+    const DaclInfo inherited = QueryDaclInfo(target);
+    REQUIRE(inherited.ok);
+    CHECK_FALSE(inherited.protectedFlag);  // fresh file inherits from its parent
+
+    // Disable inheritance (SE_DACL_PROTECTED) while keeping the current DACL.
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    PSID owner = nullptr;
+    PSID group = nullptr;
+    REQUIRE(::GetNamedSecurityInfoW(const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION, &owner, &group, &dacl, nullptr,
+                                    &descriptor) == ERROR_SUCCESS);
+    const DWORD setResult = ::SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl,
+        nullptr);
+    ::LocalFree(descriptor);
+    REQUIRE(setResult == ERROR_SUCCESS);
+    const DaclInfo protectedBefore = QueryDaclInfo(target);
+    REQUIRE(protectedBefore.ok);
+    REQUIRE(protectedBefore.protectedFlag);
+
+    AtomicWriteOptions options;
+    std::string error;
+    REQUIRE(atomicWriteFile(target, "rewritten protected content", options, &error));
+    CHECK(error.empty());
+    CHECK(ReadAll(target) == "rewritten protected content");
+
+    const DaclInfo after = QueryDaclInfo(target);
+    REQUIRE(after.ok);
+    // SR-08: the inheritance-protection bit and the explicit DACL survive the
+    // temp-file + MoveFileExW replacement.
+    CHECK(after.protectedFlag);
+    CHECK(after.aceCount == protectedBefore.aceCount);
 
     std::error_code removeError;
     std::filesystem::remove_all(base, removeError);

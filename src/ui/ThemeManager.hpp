@@ -183,6 +183,7 @@ private:
     Theme light_ = MakeNotepadLightTheme();
     Theme dark_ = MakeIdeDarkTheme();
     std::vector<Theme> external_;
+    bool embedOnly_ = false;  // NPIDE_STANDALONE_EMBED_ONLY product
     Theme active_;
     std::filesystem::path themeDirectory_;
     ThemeMode mode_ = ThemeMode::System;

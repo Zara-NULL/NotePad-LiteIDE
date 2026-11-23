@@ -44,7 +44,8 @@ public:
 
     void reset();
 
-    // AST based scopes (C / C++ / Lua / CMake / PowerShell / Markdown). The
+    // AST based scopes (C / C++ / Lua / CMake / PowerShell / Markdown) plus the
+    // line-oriented Batch/cmd label structure. The
     // engine must outlive the call only; results are copied. `includeFolds`
     // false builds only the scope index (fast path for breadcrumbs/outline);
     // folds can be built lazily later via buildFolds().

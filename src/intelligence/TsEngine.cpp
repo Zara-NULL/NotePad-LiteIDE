@@ -25,6 +25,7 @@ TSLanguage* tree_sitter_cmake(void);
 TSLanguage* tree_sitter_markdown(void);
 TSLanguage* tree_sitter_markdown_inline(void);
 TSLanguage* tree_sitter_powershell(void);
+TSLanguage* tree_sitter_batch(void);
 }
 
 namespace npide {
@@ -49,6 +50,8 @@ const TSLanguage* languageFor(LanguageId language) {
             return tree_sitter_markdown();
         case LanguageId::PowerShell:
             return tree_sitter_powershell();
+        case LanguageId::Batch:
+            return tree_sitter_batch();
         default:
             return nullptr;
     }
@@ -374,9 +377,20 @@ bool TsEngine::grammarAvailable(LanguageId language) {
     const TSLanguage* grammar = languageFor(language);
     if (grammar == nullptr) return false;
     if (ts_language_abi_version(grammar) < TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION) return false;
-    return queryCache().get(grammar, grammarToken(language), TsQueryKind::Highlights) != nullptr ||
-           queryCache().get(grammar, grammarToken(language), TsQueryKind::Tags) != nullptr ||
-           queryCache().get(grammar, grammarToken(language), TsQueryKind::Folds) != nullptr;
+    const char* token = grammarToken(language);
+    if (token == nullptr) return false;
+    // Availability is derived from the embedded generated query tables without
+    // compiling any TSQuery: idle startup must not pay for query compilation
+    // (R3.3 / BR-08 / DEV-02). Actual compiles happen lazily on first use.
+    const std::string_view view(token);
+    return !queries::highlights(view).empty() || !queries::tags(view).empty() ||
+           !queries::folds(view).empty();
+}
+
+std::size_t TsEngine::compiledQueryCount() noexcept {
+    QueryCache& cache = queryCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    return cache.queries.size();
 }
 
 const char* TsEngine::grammarToken(LanguageId language) {

@@ -34,6 +34,7 @@
 #include "security/ToolchainTrustPolicy.hpp"
 #include "toolchain/BuildEnvBuilder.hpp"
 #include "toolchain/BuildManager.hpp"
+#include "toolchain/MsvcProber.hpp"
 #include "toolchain/OutputParser.hpp"
 #include "toolchain/ToolchainCache.hpp"
 #include "toolchain/ToolchainProber.hpp"
@@ -182,8 +183,11 @@ std::unique_ptr<BenchEnvironment> makeBenchEnvironment() {
     environment->envBuilder =
         std::make_shared<npide::BuildEnvBuilder>(environment->paths, *environment->cache);
 
-    const npide::ToolchainTrustPolicy policy(
+    npide::ToolchainTrustPolicy policy(
         npide::ToolchainTrustPolicy::buildContext(environment->paths, {}));
+    // SB-C01: register the vswhere-verified official install roots (custom VS
+    // install path included) before classifying any candidate.
+    npide::registerOfficialInstallRoots(policy, environment->paths);
     std::vector<npide::ToolchainInfo> toolchains;
     std::vector<std::string> warnings;
     npide::ToolchainProber::probeMsvc(&toolchains, &warnings, policy, environment->paths);

@@ -1,0 +1,8 @@
+﻿NotePad-LiteIDE v1.0.1 packaging summary
+standalone exe sha256: 90d6d882feb41db64f35a79b165ab2e638f1d8d78e8602505a7d14b9cfc3fb98
+portable   exe sha256: f6b0f55bd75a66cd09cb6dd859a48e8b5592a8b00573ad448acdd4924fa7bc13
+standalone PE audit: PASS
+portable   PE audit: PASS
+dual products differ: True
+standalone has external themes dir: False
+portable has themes dir: True

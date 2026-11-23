@@ -71,6 +71,19 @@ std::vector<std::filesystem::path> officialInstallRoots(
     const std::vector<VsInstance>& instances,
     const std::optional<WindowsSdkLayout>& sdk);
 
+// SB-C01 L1 regression fix (v1.0.1): registers every official install root that
+// was discovered through the Microsoft-signed vswhere.exe (or the ACL-protected
+// static/registry fallback layout) with the trust policy BEFORE any candidate is
+// classified. The policy canonicalizes each root, refuses roots writable by
+// Everyone/Users and then grants L1 to binaries below the accepted roots.
+// Call once after ToolchainTrustPolicy::buildContext() and before probing; the
+// function is idempotent and thread-safe. The security layer deliberately no
+// longer trusts VSINSTALLDIR/WindowsSdkDir/exeDir environment variables, so this
+// registration is the only path that promotes a custom VS install (e.g.
+// D:\VS2026\VS2026) back to L1.
+void registerOfficialInstallRoots(ToolchainTrustPolicy& policy, const AppPaths& paths,
+                                  std::vector<std::string>* warnings = nullptr);
+
 // Classifies a candidate through ToolchainTrustPolicy and, when the static
 // context does not know about an official install root, applies the documented
 // SB-C01 L1 rule: a binary below a vswhere/registry-reported installation root

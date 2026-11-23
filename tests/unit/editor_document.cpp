@@ -433,3 +433,42 @@ TEST_CASE("SR-10 Quick Fix applies as one undo transaction before save",
     REQUIRE(document->undo());
     CHECK(RawBuffer(*document) == original);
 }
+
+// v1.0.1 R2.2 / SR-07: the whole persistence path must survive Chinese and
+// Unicode-extended names byte-for-byte (no ACP '?' replacements).
+TEST_CASE("TextDocument round-trips Chinese and Unicode paths", "[editor][document][utf8]") {
+    TempDirectory temp;
+    const std::filesystem::path directory = temp.path() / L"中文工程 目录";
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    REQUIRE(std::filesystem::is_directory(directory));
+
+    const std::filesystem::path file = directory / L"主程序 示例.cpp";
+    REQUIRE(WriteTextFile(file, "int main() {\n    return 0;\n}\n"));
+
+    std::string error;
+    const std::shared_ptr<TextDocument> document = TextDocument::load(file, &error);
+    REQUIRE(document != nullptr);
+    CHECK(error.empty());
+    CHECK(document->displayName() == npide::test::PathToUtf8(file.filename()));
+    CHECK(document->displayName().find("主程序") != std::string::npos);
+    CHECK(document->displayPath().find("中文工程 目录") != std::string::npos);
+    CHECK(document->path() == file);
+
+    document->insertText(document->length(), "// 中文注释\n");
+    REQUIRE(document->save(&error));
+    CHECK(document->path() == file);
+    const std::string saved = ReadTextFile(file);
+    CHECK(saved.find("// 中文注释") != std::string::npos);
+
+    const std::shared_ptr<TextDocument> reloaded = TextDocument::load(file, &error);
+    REQUIRE(reloaded != nullptr);
+    CHECK(RawBuffer(*reloaded) == RawBuffer(*document));
+
+    // saveAs to another Chinese name keeps the name intact as well.
+    const std::filesystem::path renamed = directory / L"重命名 文件.cpp";
+    REQUIRE(document->saveAs(renamed, &error));
+    CHECK(std::filesystem::exists(renamed));
+    CHECK(document->path() == renamed);
+    CHECK(document->displayName() == npide::test::PathToUtf8(renamed.filename()));
+}

@@ -31,6 +31,10 @@ struct ProcessOptions {
     std::vector<std::pair<std::string, std::string>> environmentBlock;
     std::uint32_t timeoutMs = 0;         // 0 = no timeout
     std::uint32_t memoryLimitMb = 0;     // 0 = no explicit job memory cap
+    // Security (SB-C06 / SR-06): probes and builds must run inside a Job Object
+    // so the whole tree can always be killed. When true, a launch that cannot
+    // create/assign the job is refused instead of running unbounded.
+    bool requireJobObject = true;
     bool hideWindow = true;
     // For LSP child processes: keep stdin open and writable via writeStdin().
     bool interactiveStdin = false;
@@ -85,6 +89,15 @@ public:
                                            ProcessOutputCallback onOutput,
                                            ProcessExitCallback onExit,
                                            ThreadPool& pool);
+
+    // Launches a detached child process (no shell, no inherited handles) for
+    // "new window" / "detach tab" commands (BR-06). Absolute paths are required
+    // (long paths are normalised to the \\?\ form); arguments are quoted with
+    // the same CommandLineToArgvW rules as run()/start(). Process and thread
+    // handles are closed immediately: the caller never owns the child.
+    static bool launchDetached(const std::string& utf8Executable,
+                               const std::vector<std::string>& utf8Arguments,
+                               const std::string& utf8WorkingDirectory, std::string* error);
 
     // Converts raw console bytes (UTF-8 / UTF-16LE / OEM / ANSI) to UTF-8
     // without mojibake (RSK-07).

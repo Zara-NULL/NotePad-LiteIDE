@@ -99,11 +99,11 @@ void MainWindow::newDocument(const std::string& initialText) {
 
 void MainWindow::openFile(const std::filesystem::path& path,
                           const std::optional<Position>& position) {
-    const PathValidation validation = PathSanitizer::validateOpenPath(path.string());
+    const PathValidation validation = PathSanitizer::validateOpenPath(npide::path::PathToUtf8(path));
     if (!validation.valid) {
         std::string message = "无法打开路径: " + validation.reason;
         message += kPathHintNewline;
-        message += "路径: " + path.string();
+        message += "路径: " + npide::path::PathToUtf8(path);
         message += kPathHintNewline;
         message += "如果路径包含空格，请用双引号包裹整个路径。";
         ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE", MB_ICONWARNING);
@@ -121,7 +121,7 @@ void MainWindow::openFile(const std::filesystem::path& path,
     if (!document) {
         std::string message = "打开文件失败: " + error;
         message += kPathHintNewline;
-        message += "路径: " + absolute.string();
+        message += "路径: " + npide::path::PathToUtf8(absolute);
         message += kPathHintNewline;
         message += "如果路径包含空格，请用双引号包裹整个路径。";
         ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE", MB_ICONERROR);
@@ -163,7 +163,7 @@ void MainWindow::openFile(const std::filesystem::path& path,
 }
 
 void MainWindow::openFolder(const std::filesystem::path& path) {
-    const PathValidation validation = PathSanitizer::validateOpenPath(path.string());
+    const PathValidation validation = PathSanitizer::validateOpenPath(npide::path::PathToUtf8(path));
     if (!validation.valid) {
         ::MessageBoxW(hwnd_, Utf8ToWide("无法打开文件夹: " + validation.reason).c_str(),
                       L"NotePad-LiteIDE", MB_ICONWARNING);
@@ -181,7 +181,10 @@ void MainWindow::openFolder(const std::filesystem::path& path) {
     sidebarVisible_ = true;
     const std::filesystem::path deferredRoot = workspaceRoot_;
     queueUiTask([this, deferredRoot]() {
+        // R3.3 / BR-08: the workspace tree is materialised only when visible.
+        if (!sidebarVisible_) return;
         fileTree_.setRoot(deferredRoot);
+        fileTreeLoaded_ = true;
         relayoutAndPaint();
     });
     updateTrustBanner();
@@ -201,7 +204,10 @@ int MainWindow::findTabForPath(const std::filesystem::path& path) const {
     for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
         const auto& document = tabs_[static_cast<std::size_t>(i)].document;
         if (!document || document->isUntitled()) continue;
-        if (npide::path::EqualI(document->path().string(), path.string())) return i;
+        if (npide::path::EqualI(npide::path::PathToUtf8(document->path()),
+                            npide::path::PathToUtf8(path))) {
+            return i;
+        }
     }
     return -1;
 }
@@ -292,7 +298,7 @@ void MainWindow::notifyLspDocumentOpen(TabState& tab) {
     if (services_ == nullptr || services_->lsp == nullptr || options_.safeMode) return;
     if (!tab.document || tab.document->isUntitled()) return;
     if (!workspaceTrusted()) return;
-    const std::string file = tab.document->path().string();
+    const std::string file = npide::path::PathToUtf8(tab.document->path());
     if (file.empty() || lspOpenedFiles_.count(file) != 0) return;
     DependencyContext context;
     context.projectRoot = workspaceRoot_;
@@ -387,40 +393,41 @@ void MainWindow::saveActiveAs() {
     updateRecentFiles(target);
     updateTabStrip();
     updateWindowTitle();
-    setTransientMessage("已另存为 " + target.filename().string());
+    setTransientMessage("已另存为 " + npide::path::PathToUtf8(target.filename()));
     relayoutAndPaint();
 }
 
-void MainWindow::closeTab(int index, bool force) {
-    (void)force;
-    if (index < 0 || index >= static_cast<int>(tabs_.size())) return;
+bool MainWindow::closeTab(int index, bool force) {
+    if (index < 0 || index >= static_cast<int>(tabs_.size())) return false;
     TabState& tab = tabs_[static_cast<std::size_t>(index)];
-    if (tab.document && tab.document->modified()) {
+    // force=true is only used by an explicit "hand this tab over" action
+    // (detach-to-new-window) where the content has already been transferred.
+    if (tab.document && tab.document->modified() && !force) {
         const std::wstring message = Utf8ToWide("是否保存对 " + tab.document->displayName() +
                                                 " 的更改？");
         const int answer = ::MessageBoxW(hwnd_, message.c_str(), L"NotePad-LiteIDE",
                                          MB_ICONQUESTION | MB_YESNOCANCEL);
-        if (answer == IDCANCEL) return;
+        if (answer == IDCANCEL) return false;
         if (answer == IDYES) {
             const int previousActive = activeTab_;
             activeTab_ = index;
             const bool saved = saveTab(index);
             activeTab_ = previousActive;
-            if (!saved) return;
+            if (!saved) return false;
         }
     }
     if (tab.document) {
         if (services_->session != nullptr) services_->session->removeDraft(tab.document->draftId());
         if (services_->lsp != nullptr && !tab.document->isUntitled()) {
             services_->lsp->closeDocument(tab.document->path());
-            lspOpenedFiles_.erase(tab.document->path().string());
+            lspOpenedFiles_.erase(npide::path::PathToUtf8(tab.document->path()));
         }
     }
     tabs_.erase(tabs_.begin() + index);
     if (tabs_.empty()) {
         activeTab_ = -1;
         newDocument();
-        return;
+        return true;
     }
     if (activeTab_ > index) {
         --activeTab_;
@@ -432,6 +439,7 @@ void MainWindow::closeTab(int index, bool force) {
     updateWindowTitle();
     updateStatusBar();
     relayoutAndPaint();
+    return true;
 }
 
 bool MainWindow::closeAllTabsForExit() {
@@ -463,13 +471,16 @@ void MainWindow::updateTabStrip() {
         TabVisualInfo info;
         if (tab.document) {
             info.title = tab.document->displayName();
-            info.tooltip = tab.document->isUntitled() ? tab.document->displayName()
-                                                      : tab.document->path().string();
+            info.tooltip = tab.document->isUntitled()
+                               ? tab.document->displayName()
+                               : npide::path::PathToUtf8(tab.document->path());
             info.modified = tab.document->modified();
             if (!tab.document->isUntitled() && services_->diagnostics) {
-                info.errorCount = services_->diagnostics->errorCount(tab.document->path().string());
+                info.errorCount = services_->diagnostics->errorCount(
+                    npide::path::PathToUtf8(tab.document->path()));
                 info.warningCount =
-                    services_->diagnostics->warningCount(tab.document->path().string());
+                    services_->diagnostics->warningCount(
+                    npide::path::PathToUtf8(tab.document->path()));
             }
         }
         info.active = i == activeTab_;
@@ -492,12 +503,17 @@ void MainWindow::restoreSession() {
         if (std::filesystem::is_directory(root, ec)) {
             workspaceRoot_ = root;
             sidebarVisible_ = services_->settings.showFileTree;
+            fileTreeLoaded_ = false;
             ProjectInfo info = ProjectRootSniffer::sniff(root, {});
             projectBuildSystem_ = info.found ? ToString(info.buildSystem) : "Unknown";
             projectScanned_ = true;
             const std::filesystem::path deferredRoot = workspaceRoot_;
             queueUiTask([this, deferredRoot]() {
+                // R3.3 / BR-08: defer the directory scan until the sidebar is
+                // actually visible (and skip it entirely when it is hidden).
+                if (!sidebarVisible_) return;
                 fileTree_.setRoot(deferredRoot);
+                fileTreeLoaded_ = true;
                 relayoutAndPaint();
             });
         }
@@ -555,13 +571,16 @@ void MainWindow::saveSessionState() {
     if (services_ == nullptr || services_->session == nullptr) return;
     storeActiveEditorState();
     SessionState state;
-    state.workspaceRoot = workspaceRoot_.empty() ? std::string() : workspaceRoot_.string();
+    state.workspaceRoot =
+        workspaceRoot_.empty() ? std::string() : npide::path::PathToUtf8(workspaceRoot_);
     state.activeTab = activeTab_;
     state.valid = true;
     for (const auto& tab : tabs_) {
         if (!tab.document) continue;
         SessionTabState sessionTab;
-        if (!tab.document->isUntitled()) sessionTab.filePath = tab.document->path().string();
+        if (!tab.document->isUntitled()) {
+            sessionTab.filePath = npide::path::PathToUtf8(tab.document->path());
+        }
         sessionTab.draftId = tab.document->draftId();
         sessionTab.displayName = tab.document->displayName();
         sessionTab.caret = tab.caret.position;
@@ -669,7 +688,7 @@ void MainWindow::updateRecentFiles(const std::filesystem::path& file) {
     if (services_ == nullptr || services_->config == nullptr) return;
     ConfigStore& config = *services_->config;
     nlohmann::json list = nlohmann::json::array();
-    const std::string value = file.string();
+    const std::string value = npide::path::PathToUtf8(file);
     list.push_back(value);
     const nlohmann::json& existing = config.root();
     if (existing.contains("recentFiles") && existing["recentFiles"].is_array()) {
@@ -714,6 +733,7 @@ std::string MainWindow::displayTitleForTab(int index) const {
 
 void MainWindow::refreshFileTree() {
     if (workspaceRoot_.empty()) return;
+    ensureFileTreeLoaded();
     fileTree_.refresh();
     relayoutAndPaint();
 }

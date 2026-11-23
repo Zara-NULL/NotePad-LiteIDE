@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Implementation of the internal probing helpers (see ProbeUtil.hpp).
 #include "core/ConfigStore.hpp"
+#include "core/PathUtil.hpp"
 #include "toolchain/ProbeUtil.hpp"
 
 #include <windows.h>
@@ -238,7 +239,8 @@ std::vector<fs::path> listSubdirectories(const fs::path& parent) {
         }
     }
     std::sort(entries.begin(), entries.end(), [](const fs::path& a, const fs::path& b) {
-        return compareVersions(a.filename().string(), b.filename().string()) < 0;
+        return compareVersions(npide::path::PathToUtf8(a.filename()),
+                               npide::path::PathToUtf8(b.filename())) < 0;
     });
     return entries;
 }
@@ -261,8 +263,8 @@ fs::path highestVersionSubdirectory(const fs::path& parent) {
     }
     std::size_t best = 0;
     for (std::size_t i = 1; i < entries.size(); ++i) {
-        if (compareVersions(entries[best].filename().string(),
-                            entries[i].filename().string()) < 0) {
+        if (compareVersions(npide::path::PathToUtf8(entries[best].filename()),
+                            npide::path::PathToUtf8(entries[i].filename())) < 0) {
             best = i;
         }
     }

@@ -552,6 +552,12 @@ TEST_CASE("ProcessRunner::run applies environment overrides and minimal env",
     ProcessOptions minimal = ChildOptions("env");
     minimal.inheritParentEnvironment = false;
     minimal.environment.emplace_back("NPIDE_TEST_MARKER", "minimal-42");
+    // The child may itself be an ASan-instrumented test binary: keep the
+    // parent PATH so its runtime DLL stays resolvable in the minimal-env case.
+    const std::string parentPath = GetEnvironmentUtf8(L"PATH");
+    if (!parentPath.empty()) {
+        minimal.environment.emplace_back("PATH", parentPath);
+    }
     const ProcessResult minimalResult = ProcessRunner::run(minimal);
     CHECK(minimalResult.started);
     CHECK(minimalResult.completed);
@@ -720,4 +726,96 @@ TEST_CASE("Destroying an AsyncJob never leaks a running child",
         // No explicit cancel: the destructor must terminate the child.
     }
     CHECK(WaitProcessDead(pid, 8000));
+}
+
+TEST_CASE("ProcessRunner enforces Job Object containment", "[platform][process][job][sr-06]") {
+    ThreadPool pool(2, "jobcheck");
+    ProcessOptions options = ChildOptions("sleep");
+    options.timeoutMs = 5000;
+    JobPort port = StartJob(pool, options);
+    REQUIRE(port.job != nullptr);
+    const unsigned long childPid = port.job->processId();
+    REQUIRE(childPid != 0);
+    HANDLE child = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, childPid);
+    REQUIRE(child != nullptr);
+    BOOL inAnyJob = FALSE;
+    REQUIRE(::IsProcessInJob(child, nullptr, &inAnyJob) != FALSE);
+    ::CloseHandle(child);
+    // requireJobObject defaults to true, so the child must live in our job and
+    // be killable through it. CHECK(cancel) below proves the job is effective.
+    CHECK(inAnyJob);
+    port.job->cancel();
+    REQUIRE(port.capture->WaitExit(15000));
+    CHECK(port.capture->ExitCount() == 1);
+    port.job.reset();
+
+    // Explicit opt-out is still allowed for callers that accept unbounded runs.
+    ProcessOptions downgraded = ChildOptions("echo");
+    downgraded.requireJobObject = false;
+    const ProcessResult downgradedResult = ProcessRunner::run(downgraded);
+    CHECK(downgradedResult.started);
+    CHECK(downgradedResult.completed);
+    CHECK(downgradedResult.exitCode == 0);
+}
+
+TEST_CASE("ProcessRunner concurrent pipe launches have no EOF deadlock or handle leak",
+          "[platform][process][concurrency][sr-06]") {
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 50;
+    // Warm-up so lazily created CRT / loader handles are not counted as leaks.
+    REQUIRE(ProcessRunner::run(ChildOptions("echo")).completed);
+    DWORD baselineHandles = 0;
+    REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &baselineHandles) != FALSE);
+
+    std::atomic<int> failures{0};
+    std::atomic<int> completed{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int threadIndex = 0; threadIndex < kThreads; ++threadIndex) {
+        workers.emplace_back([&failures, &completed]() {
+            for (int round = 0; round < kRounds; ++round) {
+                ProcessOptions options = ChildOptions("echo");
+                // A leaked pipe write end would never see EOF; the timeout turns
+                // that deadlock into an assertion failure instead of a hang.
+                options.timeoutMs = 30000;
+                const ProcessResult result = ProcessRunner::run(options);
+                if (!result.started || !result.completed || result.timedOut ||
+                    result.exitCode != 0 ||
+                    ProcessRunner::decodeOutput(result.stdoutBytes).find("child-echo") ==
+                        std::string::npos) {
+                    failures.fetch_add(1);
+                } else {
+                    completed.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(completed.load() == kThreads * kRounds);
+    DWORD afterHandles = 0;
+    REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &afterHandles) != FALSE);
+    INFO("handles before=" << baselineHandles << " after=" << afterHandles);
+    CHECK(afterHandles <= baselineHandles + 16);
+}
+
+TEST_CASE("launchDetached validates absolute executable paths",
+          "[platform][process][detached][br-06]") {
+    std::string error;
+    CHECK_FALSE(ProcessRunner::launchDetached("relative.exe", {}, "", &error));
+    CHECK_FALSE(error.empty());
+    error.clear();
+    CHECK_FALSE(ProcessRunner::launchDetached("C:\\__npide_missing_window__.exe", {}, "",
+                                              &error));
+    CHECK_FALSE(error.empty());
+    error.clear();
+    CHECK_FALSE(ProcessRunner::launchDetached("", {}, "", &error));
+    CHECK_FALSE(error.empty());
+    error.clear();
+    // Long-path form of a real executable must pass validation; the actual
+    // detached window is exercised by the UI layer (no console smoke here).
+    const std::string longExecutable = path::ToLongPath(WideToUtf8(TestExecutablePath()));
+    CHECK(path::IsAbsolute(longExecutable));
 }

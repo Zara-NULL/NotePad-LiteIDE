@@ -51,6 +51,8 @@ bool FontManager::initialize(IDWriteFactory* factory, const EditorSettings& sett
 }
 
 void FontManager::shutdown() {
+    familiesResolved_ = false;
+    metricsReady_ = false;
     cache_.clear();
     editorFormat_.Reset();
     uiFormat_.Reset();
@@ -74,8 +76,21 @@ void FontManager::updateSettings(const EditorSettings& settings) {
 
 void FontManager::rebuild() {
     if (!factory_) return;
+    // R3.3 / BR-08: defer every DWrite object (family probe, text formats and
+    // metrics layouts) until the first accessor call. Startup only stores the
+    // settings; the first paint materialises exactly the formats it needs.
     cache_.clear();
     editorFormat_.Reset();
+    uiFormat_.Reset();
+    uiSmallFormat_.Reset();
+    uiBoldFormat_.Reset();
+    iconFormat_.Reset();
+    metricsReady_ = false;
+}
+
+void FontManager::ensureFamilies() {
+    if (familiesResolved_ || !factory_) return;
+    familiesResolved_ = true;
     monoFamily_ = L"Consolas";
     {
         ::Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
@@ -104,6 +119,7 @@ void FontManager::rebuild() {
             }
         }
     }
+    iconFamily_ = L"Segoe Fluent Icons";
     {
         ::Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
         for (const auto& family : kIconFamilies) {
@@ -118,11 +134,14 @@ void FontManager::rebuild() {
         }
         if (iconFamily_.empty()) iconFamily_ = L"Segoe UI";
     }
-    editorFormat_ = font(PointsToDip(settings_.fontSize, dpiScale_), true);
-    uiFormat_ = font(PointsToDip(12.0f, dpiScale_), false);
-    uiSmallFormat_ = font(PointsToDip(10.5f, dpiScale_), false);
-    uiBoldFormat_ = font(PointsToDip(12.0f, dpiScale_), false, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    iconFormat_ = font(PointsToDip(13.0f, dpiScale_), false);
+}
+
+void FontManager::ensureEditorMetrics() {
+    if (metricsReady_ || !factory_) return;
+    if (!editorFormat_) {
+        ensureFamilies();
+        editorFormat_ = font(PointsToDip(settings_.fontSize, dpiScale_), true);
+    }
     refreshMetrics();
 }
 
@@ -148,6 +167,7 @@ IDWriteTextFormat* FontManager::createFormat(bool monospace, float dipSize,
 IDWriteTextFormat* FontManager::formatFor(bool monospace, float dipSize,
                                           DWRITE_FONT_WEIGHT weight) {
     if (!factory_) return nullptr;
+    ensureFamilies();
     const std::uint64_t key = FormatKey(monospace, dipSize, weight);
     const auto found = cache_.find(key);
     if (found != cache_.end()) return found->second.Get();
@@ -168,13 +188,56 @@ IDWriteTextFormat* FontManager::mono(float dipSize, DWRITE_FONT_WEIGHT weight) {
     return formatFor(true, dipSize, weight);
 }
 
-IDWriteTextFormat* FontManager::ui() { return uiFormat_.Get(); }
-IDWriteTextFormat* FontManager::uiSmall() { return uiSmallFormat_.Get(); }
-IDWriteTextFormat* FontManager::uiBold() { return uiBoldFormat_.Get(); }
-IDWriteTextFormat* FontManager::editor() { return editorFormat_.Get(); }
+IDWriteTextFormat* FontManager::ui() {
+    if (!uiFormat_) uiFormat_ = font(PointsToDip(12.0f, dpiScale_), false);
+    return uiFormat_.Get();
+}
+
+IDWriteTextFormat* FontManager::uiSmall() {
+    if (!uiSmallFormat_) uiSmallFormat_ = font(PointsToDip(10.5f, dpiScale_), false);
+    return uiSmallFormat_.Get();
+}
+
+IDWriteTextFormat* FontManager::uiBold() {
+    if (!uiBoldFormat_) {
+        uiBoldFormat_ =
+            font(PointsToDip(12.0f, dpiScale_), false, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    }
+    return uiBoldFormat_.Get();
+}
+
+IDWriteTextFormat* FontManager::editor() {
+    if (!editorFormat_) {
+        ensureFamilies();
+        editorFormat_ = font(PointsToDip(settings_.fontSize, dpiScale_), true);
+    }
+    return editorFormat_.Get();
+}
+
 IDWriteTextFormat* FontManager::icon() {
-    if (iconFormat_) return iconFormat_.Get();
-    return formatFor(false, PointsToDip(13.0f, dpiScale_), DWRITE_FONT_WEIGHT_NORMAL);
+    if (!iconFormat_) iconFormat_ = font(PointsToDip(13.0f, dpiScale_), false);
+    return iconFormat_.Get();
+}
+
+float FontManager::editorLineHeight() {
+    ensureEditorMetrics();
+    return editorLineHeight_;
+}
+
+float FontManager::editorAscent() {
+    ensureEditorMetrics();
+    return editorAscent_;
+}
+
+float FontManager::editorCharWidth() {
+    ensureEditorMetrics();
+    return editorCharWidth_;
+}
+
+float FontManager::uiLineHeight() {
+    ensureEditorMetrics();
+    if (!metricsReady_) return uiLineHeight_;
+    return uiLineHeight_;
 }
 
 float FontManager::editorFontSizeDip() const {
@@ -182,6 +245,7 @@ float FontManager::editorFontSizeDip() const {
 }
 
 void FontManager::refreshMetrics() {
+    metricsReady_ = true;
     editorLineHeight_ = std::max(12.0f, PointsToDip(settings_.fontSize, dpiScale_) * 1.36f);
     editorAscent_ = editorLineHeight_ * 0.78f;
     editorCharWidth_ = std::max(4.0f, PointsToDip(settings_.fontSize, dpiScale_) * 0.6f);

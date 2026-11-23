@@ -7,6 +7,7 @@
 #include <system_error>
 
 #include "core/LanguageId.hpp"
+#include "core/PathUtil.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
 #include "ui/ImageAssets.hpp"
@@ -21,7 +22,7 @@ constexpr float kIndentStep = 14.0f;
 constexpr Size kMaxEntriesPerDirectory = 5000;
 
 bool IsCodeExtension(const std::filesystem::path& path) {
-    const LanguageId language = LanguageFromPath(path.string());
+    const LanguageId language = LanguageFromPath(npide::path::PathToUtf8(path));
     return language != LanguageId::PlainText;
 }
 
@@ -32,8 +33,8 @@ bool CompareEntries(const std::filesystem::directory_entry& a,
     ec.clear();
     const bool bDir = b.is_directory(ec);
     if (aDir != bDir) return aDir;
-    std::string aName = a.path().filename().string();
-    std::string bName = b.path().filename().string();
+    std::string aName = npide::path::PathToUtf8(a.path().filename());
+    std::string bName = npide::path::PathToUtf8(b.path().filename());
     std::transform(aName.begin(), aName.end(), aName.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
@@ -91,8 +92,8 @@ void FileTreePanel::refresh() {
     }
     Node rootNode;
     rootNode.path = root_;
-    rootNode.name = root_.filename().string();
-    if (rootNode.name.empty()) rootNode.name = root_.string();
+    rootNode.name = npide::path::PathToUtf8(root_.filename());
+    if (rootNode.name.empty()) rootNode.name = npide::path::PathToUtf8(root_);
     rootNode.directory = true;
     rootNode.depth = 0;
     nodes_.push_back(std::move(rootNode));
@@ -126,7 +127,7 @@ void FileTreePanel::loadChildren(std::size_t index) {
     for (const auto& entry : entries) {
         Node child;
         child.path = entry.path();
-        child.name = entry.path().filename().string();
+        child.name = npide::path::PathToUtf8(entry.path().filename());
         std::error_code typeError;
         child.directory = entry.is_directory(typeError);
         child.depth = depth + 1;
@@ -336,7 +337,7 @@ bool FileTreePanel::onMouseWheel(PointF point, float delta) {
 std::wstring FileTreePanel::tooltipForHovered() const {
     if (hoverRow_ < 0 || hoverRow_ >= static_cast<int>(rows_.size())) return {};
     const Node& node = nodes_[rows_[static_cast<std::size_t>(hoverRow_)]];
-    return D2DContext::Utf8ToWideText(node.path.string());
+    return D2DContext::Utf8ToWideText(npide::path::PathToUtf8(node.path));
 }
 
 }  // namespace npide::ui

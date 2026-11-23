@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "core/PathUtil.hpp"
 #include "core/ThreadPool.hpp"
 #include "intelligence/WorkspaceSymbolIndex.hpp"
 #include "intel_test_util.hpp"
@@ -93,7 +94,7 @@ TEST_CASE("workspace index finds definitions, references and outline", "[intel][
     const std::vector<SymbolRecord> search = index.search("calc", 20);
     CHECK_FALSE(search.empty());
 
-    const std::string mainFile = (project.path() / "src" / "main.cpp").generic_string();
+    const std::string mainFile = path::PathToUtf8(project.path() / "src" / "main.cpp");
     const std::vector<SymbolRecord> outline = index.outlineFor(mainFile);
     REQUIRE_FALSE(outline.empty());
     CHECK(outline.front().range.start.line <= outline.back().range.start.line);
@@ -109,7 +110,7 @@ TEST_CASE("untrusted workspace only indexes explicitly opened files", "[intel][s
     CHECK(index.findDefinitions("add").empty());
 
     const std::string text = "int untrustedOnly(int value) {\n    return value;\n}\n";
-    const std::string file = (project.path() / "src" / "untrusted.cpp").generic_string();
+    const std::string file = path::PathToUtf8(project.path() / "src" / "untrusted.cpp");
     index.updateFile(fs::path(file), text, LanguageId::Cpp);
     const std::vector<SymbolRecord> definitions = index.findDefinitions("untrustedOnly");
     REQUIRE_FALSE(definitions.empty());

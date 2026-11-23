@@ -76,9 +76,9 @@ void WindowChrome::setDarkMode(bool dark) {
     ::DwmSetWindowAttribute(window_, kDwmwaUseImmersiveDarkMode, &value, sizeof(value));
 }
 
-void WindowChrome::extendFrame() {
+void WindowChrome::extendFrame(bool fullWindow) {
     if (window_ == nullptr) return;
-    MARGINS margins{1, 1, 1, 1};
+    const MARGINS margins = fullWindow ? MARGINS{-1, -1, -1, -1} : MARGINS{1, 1, 1, 1};
     ::DwmExtendFrameIntoClientArea(window_, &margins);
 }
 

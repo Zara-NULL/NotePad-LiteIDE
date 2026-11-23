@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -185,7 +186,8 @@ inline bool SetTestAcl(const std::filesystem::path& directory, bool grantEveryon
     return ok;
 }
 
-inline bool WriteTextFile(const std::filesystem::path& path, std::string_view bytes) {    if (path.has_parent_path()) {
+inline bool WriteTextFile(const std::filesystem::path& path, std::string_view bytes) {
+    if (path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
     }
@@ -205,18 +207,149 @@ inline std::string ReadTextFile(const std::filesystem::path& path) {
 
 inline bool CreateFileTouch(const std::filesystem::path& path) { return WriteTextFile(path, {}); }
 
-// Replaces an environment variable for the current process (test injection).
+// Environment access is UTF-16 based (SR-07: never use the narrow _dupenv_s).
+inline void SetEnvironmentVariableWide(const wchar_t* name, const wchar_t* value) {
+    _wputenv_s(name, value == nullptr ? L"" : value);
+}
+
+inline std::string GetEnvironmentVariableUtf8(const wchar_t* name) {
+    wchar_t* value = nullptr;
+    std::size_t length = 0;
+    if (_wdupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
+    std::string result = PathToUtf8(std::filesystem::path(value));
+    std::free(value);
+    return result;
+}
+
+inline std::string GetEnvironmentVariableUtf8(const char* name) {
+    if (name == nullptr) return {};
+    const int needed = ::MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, name, -1, wide.data(), needed);
+    return GetEnvironmentVariableUtf8(wide.c_str());
+}
+
 inline void SetEnvironmentVariableUtf8(const char* name, const char* value) {
     _putenv_s(name, value == nullptr ? "" : value);
 }
 
-inline std::string GetEnvironmentVariableUtf8(const char* name) {
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
-    std::string result(value);
-    std::free(value);
-    return result;
+// Creates a directory symbolic link/junction; false when the host has no
+// developer mode / privilege (callers then skip the junction assertion).
+inline bool TryCreateDirectoryLink(const std::filesystem::path& link,
+                                   const std::filesystem::path& target) {
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(target, link, ec);
+    if (!ec && std::filesystem::is_directory(link, ec) && !ec) return true;
+    std::filesystem::remove(link, ec);
+    const DWORD flags = SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2 /* ALLOW_UNPRIVILEGED_CREATE */;
+    if (::CreateSymbolicLinkW(link.c_str(), target.c_str(), flags) != 0) {
+        return std::filesystem::is_directory(link, ec) && !ec;
+    }
+    return false;
+}
+
+// ---- synthetic binary DACLs for the VULN-03/SR-03 object-ACE boundary tests --
+// Builds an ACL containing exactly one ACCESS_ALLOWED_OBJECT_ACE holding the
+// Everyone SID and `mask`, with `guidCount` (0/1/2) optional GUIDs. The SID is
+// therefore placed at the dynamic offset the fixed field layout would predict.
+inline bool SetObjectAceDacl(const std::filesystem::path& directory, int guidCount, DWORD mask) {
+    if (guidCount < 0 || guidCount > 2) return false;
+    SID_IDENTIFIER_AUTHORITY worldAuthority = SECURITY_WORLD_SID_AUTHORITY;
+    PSID everyone = nullptr;
+    if (::AllocateAndInitializeSid(&worldAuthority, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0,
+                                   &everyone) == 0) {
+        return false;
+    }
+    const DWORD sidLength = ::GetLengthSid(everyone);
+    const std::size_t guidBytes = static_cast<std::size_t>(guidCount) * 16u;
+    const std::size_t aceSize = 4u /* header */ + 4u /* mask */ + 4u /* flags */ + guidBytes +
+                                static_cast<std::size_t>(sidLength);
+    std::vector<unsigned char> ace(aceSize, 0);
+
+    ACE_HEADER header{};
+    header.AceType = ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+    header.AceFlags = 0;
+    header.AceSize = static_cast<WORD>(aceSize);
+    std::memcpy(ace.data(), &header, sizeof(header));
+    std::memcpy(ace.data() + 4, &mask, sizeof(mask));
+    DWORD flags = 0;
+    if (guidCount >= 1) flags |= ACE_OBJECT_TYPE_PRESENT;
+    if (guidCount >= 2) flags |= ACE_INHERITED_OBJECT_TYPE_PRESENT;
+    std::memcpy(ace.data() + 8, &flags, sizeof(flags));
+
+    GUID first{0x11111111, 0x2222, 0x3333, {0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB}};
+    GUID second{0xCCCCCCCC, 0xDDDD, 0xEEEE, {0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF}};
+    std::size_t offset = 12;
+    if (guidCount >= 1) {
+        std::memcpy(ace.data() + offset, &first, sizeof(first));
+        offset += sizeof(first);
+    }
+    if (guidCount >= 2) {
+        std::memcpy(ace.data() + offset, &second, sizeof(second));
+        offset += sizeof(second);
+    }
+    std::memcpy(ace.data() + offset, everyone, sidLength);
+
+    const std::size_t aclSize = sizeof(ACL) + aceSize;
+    std::vector<unsigned char> aclBuffer(aclSize, 0);
+    auto* acl = reinterpret_cast<PACL>(aclBuffer.data());
+    bool ok = ::InitializeAcl(acl, static_cast<DWORD>(aclSize), ACL_REVISION_DS) != 0;
+    if (ok) {
+        ok = ::AddAce(acl, ACL_REVISION_DS, MAXDWORD, ace.data(),
+                      static_cast<DWORD>(aceSize)) != 0;
+    }
+    if (ok) {
+        ok = ::SetNamedSecurityInfoW(
+                 const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT,
+                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                 nullptr, acl, nullptr) == ERROR_SUCCESS;
+    }
+    ::FreeSid(everyone);
+    return ok;
+}
+
+// Malformed variant: the ACE header claims a size that cuts the SID short, so
+// the hardened parser must Fail-Closed instead of reading past the ACE.
+inline bool SetTruncatedObjectAceDacl(const std::filesystem::path& directory) {
+    SID_IDENTIFIER_AUTHORITY worldAuthority = SECURITY_WORLD_SID_AUTHORITY;
+    PSID everyone = nullptr;
+    if (::AllocateAndInitializeSid(&worldAuthority, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0,
+                                   &everyone) == 0) {
+        return false;
+    }
+    const DWORD sidLength = ::GetLengthSid(everyone);
+    // Header + mask + flags + full SID, but AceSize only covers header+mask+flags+4.
+    const std::size_t realContent = 12u + static_cast<std::size_t>(sidLength);
+    const std::size_t claimedSize = 16u;
+    std::vector<unsigned char> ace(realContent, 0);
+    ACE_HEADER header{};
+    header.AceType = ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+    header.AceFlags = 0;
+    header.AceSize = static_cast<WORD>(claimedSize);
+    std::memcpy(ace.data(), &header, sizeof(header));
+    const DWORD writeMask = GENERIC_WRITE;
+    std::memcpy(ace.data() + 4, &writeMask, sizeof(writeMask));
+    const DWORD flags = 0;
+    std::memcpy(ace.data() + 8, &flags, sizeof(flags));
+    std::memcpy(ace.data() + 12, everyone, sidLength);
+
+    const std::size_t aclSize = sizeof(ACL) + realContent;
+    std::vector<unsigned char> aclBuffer(aclSize, 0);
+    auto* acl = reinterpret_cast<PACL>(aclBuffer.data());
+    bool ok = ::InitializeAcl(acl, static_cast<DWORD>(aclSize), ACL_REVISION_DS) != 0;
+    if (ok) {
+        ok = ::AddAce(acl, ACL_REVISION_DS, MAXDWORD, ace.data(),
+                      static_cast<DWORD>(realContent)) != 0;
+    }
+    if (ok) {
+        ok = ::SetNamedSecurityInfoW(
+                 const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT,
+                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                 nullptr, acl, nullptr) == ERROR_SUCCESS;
+    }
+    ::FreeSid(everyone);
+    return ok;
 }
 
 inline std::size_t CountOccurrences(std::string_view haystack, std::string_view needle) {

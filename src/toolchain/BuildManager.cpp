@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/ConfigStore.hpp"
+#include "core/PathUtil.hpp"
 #include "platform/AtomicFileWriter.hpp"
 #include "platform/ProcessRunner.hpp"
 #include "security/Limits.hpp"
@@ -239,7 +240,7 @@ struct BuildManager::Impl {
                 }
             }
             if (const ToolchainInfo* preferred =
-                    snapshot->defaultForExtension(sourceFile.extension().string());
+                    snapshot->defaultForExtension(path::PathToUtf8(sourceFile.extension()));
                 preferred != nullptr) {
                 if (toolchainIdOut != nullptr) {
                     *toolchainIdOut = preferred->id;

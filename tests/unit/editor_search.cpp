@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -360,4 +361,123 @@ TEST_CASE("WorkspaceSearcher asynchronous search delivers progress and finishes"
     searcher.cancel();
     CHECK_FALSE(searcher.running());
     pool.shutdown();
+}
+
+// ===========================================================================
+// v1.0.1 R0.3 / VULN-04 / SR-04: PCRE2 ReDoS budget (RAC-03)
+// ===========================================================================
+
+namespace {
+
+double MeasureMs(const std::function<void()>& operation) {
+    const auto start = std::chrono::steady_clock::now();
+    operation();
+    const auto finish = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(finish - start).count();
+}
+
+}  // namespace
+
+TEST_CASE("SearchEngine aborts catastrophic regex backtracking", "[editor][search][vuln04]") {
+    // RAC-03 sample: 100 KB of 'a' ending in a non-'a' byte. `(a+)+$` cannot be
+    // pre-filtered by PCRE2's required-code-unit optimisation, so it really
+    // forces exponential backtracking and must be stopped by the match budget.
+    const std::string text = std::string(100u * 1024u, 'a') + "1";
+    REQUIRE(text.size() == 100u * 1024u + 1u);
+
+    SearchEngine engine;
+    std::string error;
+    REQUIRE(engine.setPattern("(a+)+$", Options(false, false, true), &error));
+    CHECK(error.empty());
+
+    SECTION("findAll trips the match limit within the 50 ms budget") {
+        std::vector<SearchMatch> matches;
+        const double elapsedMs = MeasureMs([&] { matches = engine.findAll(text); });
+        WARN("ReDoS findAll aborted after " << elapsedMs << " ms; error=" << engine.lastError());
+        CHECK(matches.empty());
+        CHECK_FALSE(engine.lastError().empty());
+        CHECK(engine.lastError().find("防回溯") != std::string::npos);
+        CHECK(elapsedMs < 50.0);
+    }
+
+    SECTION("findNext trips the match limit within the 50 ms budget") {
+        std::optional<SearchMatch> next;
+        const double elapsedMs =
+            MeasureMs([&] { next = engine.findNext(text, 0, true, false); });
+        WARN("ReDoS findNext aborted after " << elapsedMs << " ms; error=" << engine.lastError());
+        CHECK_FALSE(next.has_value());
+        CHECK(engine.lastError().find("防回溯") != std::string::npos);
+        CHECK(elapsedMs < 50.0);
+    }
+
+    SECTION("replaceAll trips the match limit and leaves the text intact") {
+        std::string replaced;
+        std::string replaceError;
+        const double elapsedMs = MeasureMs(
+            [&] { replaced = engine.replaceAll(text, "x", false, &replaceError); });
+        WARN("ReDoS replaceAll aborted after " << elapsedMs << " ms; error=" << replaceError);
+        CHECK(replaced == text);
+        CHECK_FALSE(replaceError.empty());
+        CHECK(replaceError.find("防回溯") != std::string::npos);
+        CHECK(engine.lastError().find("防回溯") != std::string::npos);
+        CHECK(elapsedMs < 50.0);
+    }
+
+    SECTION("the literal (a+)+b sample from RAC-03 still returns within 50 ms") {
+        // PCRE2's required-character prefilter rejects this pattern instantly;
+        // either way it must never hang the UI thread.
+        REQUIRE(engine.setPattern("(a+)+b", Options(false, false, true), &error));
+        std::vector<SearchMatch> matches;
+        const double elapsedMs = MeasureMs([&] { matches = engine.findAll(text); });
+        WARN("RAC-03 (a+)+b sample returned in " << elapsedMs << " ms");
+        CHECK(matches.empty());
+        CHECK(elapsedMs < 50.0);
+    }
+
+    SECTION("second catastrophic pattern ([a-z]+)*$ is also bounded") {
+        REQUIRE(engine.setPattern("([a-z]+)*$", Options(true, false, true), &error));
+        std::vector<SearchMatch> matches;
+        const double elapsedMs = MeasureMs([&] { matches = engine.findAll(text); });
+        WARN("ReDoS nested-star aborted after " << elapsedMs
+                                                << " ms; error=" << engine.lastError());
+        CHECK(engine.lastError().find("防回溯") != std::string::npos);
+        CHECK(elapsedMs < 50.0);
+    }
+}
+
+TEST_CASE("SearchEngine ReDoS guard does not affect ordinary regex searches",
+          "[editor][search][vuln04]") {
+    SearchEngine engine;
+    std::string error;
+    REQUIRE(engine.setPattern("^line \\d+", Options(false, false, true), &error));
+    std::string text;
+    for (int i = 0; i < 200; ++i) {
+        text += "line " + std::to_string(i) + "\n";
+    }
+    const std::vector<SearchMatch> matches = engine.findAll(text);
+    CHECK(matches.size() == 200);
+    CHECK(engine.lastError().empty());
+}
+
+TEST_CASE("WorkspaceSearcher keeps a Chinese project path readable (SR-07)",
+          "[editor][search][utf8]") {
+    TempDirectory temp;
+    const std::filesystem::path workspace = temp.path() / L"中文 工作区";
+    std::error_code ec;
+    std::filesystem::create_directories(workspace / L"子目录", ec);
+    REQUIRE(std::filesystem::is_directory(workspace));
+    REQUIRE(WriteTextFile(workspace / L"说明 文件.txt", "needle 中文内容\n"));
+    REQUIRE(WriteTextFile(workspace / L"子目录" / L"代码.cpp", "// needle\n"));
+
+    const std::vector<WorkspaceSearchResult> results =
+        WorkspaceSearcher::searchSync(workspace, "needle", Options(), 50);
+    REQUIRE(results.size() == 2);
+    bool sawChineseName = false;
+    for (const WorkspaceSearchResult& result : results) {
+        CHECK(result.filePath.find('\xE4') != std::string::npos);  // valid UTF-8 Chinese
+        CHECK(result.filePath.find('?') == std::string::npos);     // never '?' replaced
+        if (result.filePath.find("中文 工作区") != std::string::npos) sawChineseName = true;
+        CHECK_FALSE(result.matches.empty());
+    }
+    CHECK(sawChineseName);
 }

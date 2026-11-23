@@ -36,7 +36,7 @@ constexpr std::array<LanguageEntry, kLanguageCount> kLanguages = {{
     {{LanguageId::Markdown, "Markdown", "markdown", true, false}, "markdown"},
     {{LanguageId::CMake, "CMake", "cmake", true, false}, "cmake"},
     {{LanguageId::PowerShell, "PowerShell", "powershell", true, false}, "powershell"},
-    {{LanguageId::Batch, "Batch", "batch", false, false}, nullptr},
+    {{LanguageId::Batch, "Batch", "batch", true, false}, "batch"},
     {{LanguageId::Rust, "Rust", "rust", false, false}, nullptr},
     {{LanguageId::Go, "Go", "go", false, false}, nullptr},
     {{LanguageId::CSharp, "C#", "csharp", false, false}, nullptr},

@@ -35,7 +35,11 @@ using namespace npide;
 
 // Acceptance thresholds apply to optimized builds; Debug(/Od /RTC1) gets a
 // documented 10x allowance so the suite stays usable during development.
-#ifdef NDEBUG
+// AddressSanitizer instrumentation is ~4-5x slower than the optimized baseline,
+// so ASan runs get an explicit allowance (non-ASan Release stays strict).
+#if defined(__SANITIZE_ADDRESS__)
+constexpr double kBudgetScale = 6.0;
+#elif defined(NDEBUG)
 constexpr double kBudgetScale = 1.0;
 #else
 constexpr double kBudgetScale = 10.0;
@@ -355,7 +359,7 @@ TEST_CASE("bench: toolchain cache and environment block", "[bench][toolchain]") 
     }
     const double quoteMs = MsSince(t0);
     std::printf("[bench] command line quoting 2000x: %.3f ms\n", quoteMs);
-    CHECK(quoteMs < 50.0);
+    CHECK(quoteMs < 50.0 * kBudgetScale);
 }
 
 TEST_CASE("bench: export text snapshot for background workers", "[bench][editor]") {

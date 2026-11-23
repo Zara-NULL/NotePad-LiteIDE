@@ -398,8 +398,9 @@ flowchart LR
 | 配置 | `cmake --preset windows-x64-{debug,release,asan}`；`NPIDE_BUILD_TESTS`；`BoundaryCheck` | `build/{debug,release,asan}` |
 | 模块编译 | `<module>_obj`（单模块快速迭代）+ `<module>` 静态库 | `src/*` 逐个 `target` |
 | 应用链接 | `NotePadLiteIDE.exe`（WIN32, `/MT`, 清单 `asInvoker`、`/GS//guard:cf//DYNAMICBASE//NXCOMPAT//HIGHENTROPYVA//sdl`） | `build/<cfg>/<cfg>/NotePadLiteIDE.exe` |
-| 测试 | `npide_test_core/security/editor/intel/toolchain`、`npide_fuzz_smoke`、`npide_bench`、`npide_mock_lsp_server --self-test` | `ctest` |
+| 测试 | `npide_test_core/security/editor/intel/toolchain`、`npide_fuzz_smoke`（`tests/fuzz/*.cpp`）、`npide_bench`、`npide_mock_lsp_server --self-test`、`npide_test_intel "[real]"`（真实 LuaLS，缺失时 SKIP） | `ctest` |
 | 性能基准 | `npide_bench`（`tests/bench/perf_benchmark.cpp`：PieceTable 100 MB、编辑延迟、编码、搜索、10k 高亮、面包屑/补全、工具链缓存） | 基准数据 |
+| 双产物 | `cmake --preset release-standalone`（`NPIDE_STANDALONE_EMBED_ONLY=ON`）与 `release-portable`（`OFF`）独立构建，`build/release-standalone` / `build/release-portable` | 单 exe 内嵌版 + 外置主题便携版（不同配置/哈希，BR-07） |
 | 安全证据 | `tools/audit_security.ps1`（环境/notepad 哈希/IFEO 前后 diff + PE 导入网络审计）、`tests/security/sv_*` | `docs/SECURITY-AUDIT.md`（生成物） |
 | 打包 | `tools/package.ps1`（单 exe + 便携绿包 + SHA256SUMS + PE-HARDENING-REPORT） | `dist/` |
 | 一键 | `tools/build.sh {debug,release,asan}`、`tools/integration_check.sh`（逐模块 PASS/FAIL + ctest） | CI 证据 |
@@ -441,3 +442,63 @@ flowchart LR
 - `NotePad-LiteIDE-工程文档/03-工程任务安全边界说明.md`（`SEC-NPIDE-001`，RED/SB/SV）
 - `docs/SEC-CODE-AUDIT.md`、`docs/LSP-VERIFICATION.md`、`docs/SBOM.md`、`docs/ACCEPTANCE.md`
 - `cmake/Dependencies.lock`、`README.md`、`tools/*`
+---
+
+## 13 v1.0.1 结构增补（2026-11-23）
+
+> 本节记录 v1.0.0 架构说明书之后落地的新结构；实现以源码为准。与 §11 旧条目的状态变化见 §11.1。
+
+### 13.1 渐进首帧与 Tree-sitter 懒编译（intelligence）
+
+- **首帧分阶段**：`DocumentAnalyzer::analyze()` 首帧只做视口 tree-sitter 高亮 + 语法诊断 + 括号匹配；对 >64 KB 文档使用 `ts_parser_set_included_ranges` 仅解析视口窗口（坐标仍为全文绝对坐标），全文 parse 顺延到下一次 `analyze()`（`fullParsePending`，第二帧 deferred 预算 400 ms，失败保留上一帧重试）。首帧实测 1.7–2.9 ms（10k 行 C++/Lua/JSON，Release）。
+- **折叠/outline/面包屑惰性**：`BreadcrumbTracker` 拆分 `build(..., includeFolds=false)` 与 `buildFolds()`；`DocumentAnalyzer` 在 `foldRegions()/outline()/breadcrumbsAt()` 首次调用时构建并回填 `AnalysisResult`，解析变更后失效；首次构建 C++ 10k 行约 66 ms（一次性），后续查询 ~0.0001 ms。
+- **TSQuery 懒编译**：`TsEngine::grammarAvailable()` 只检查生成查询表字符串（不 `ts_query_new`）；进程级 `QueryCache`（`std::mutex`）在首次真实 query 时按 `token:kind` 编译并缓存。空载探测全部语言实测编译数 0→0（R3.3 / BR-08）。`TsEngine::warmUp` 在文档绑定时只预热所打开语言的 parser/查询。
+- **Batch 语法**：`tree-sitter-batch` 已 vendor（`third_party/grammars/tree-sitter-batch`），`LanguageRegistry` token=`batch`、`TsEngine` 绑定 `tree_sitter_batch`；高亮 capture 由 `HighlightMapper` 映射，标签面包屑/fold 由 `BreadcrumbTracker::batchLabelScopes` 行扫描生成，引号/括号诊断由 `DocumentAnalyzer` 行级补充。
+
+### 13.2 `tests/fuzz/` 模糊测试目标（v1.0.1）
+
+- 新增 `tests/fuzz/fuzz_core_driver.cpp`，由 `tests/CMakeLists.txt:48-49` 的 `npide_test_exe(npide_fuzz_smoke PATTERNS tests/fuzz/*.cpp)` 编译为独立目标。
+- 覆盖 `PieceTable`、`TextCodec`/UTF-8 校验、`TsEngine` 解析、`SearchEngine` PCRE2 与 `quoteWindowsArgument` 等核心解析/转义面；配合 `CMakePresets.json` 的 `windows-x64-asan` 预设做 ASan 运行（本轮未执行百万级语料，见 `SEC-CODE-AUDIT.md` §16.8）。
+
+### 13.3 双产物差异构建（BR-07 / RAC-10）
+
+- `CMakePresets.json` 新增两个 configure preset：
+  - `release-standalone`：`NPIDE_STANDALONE_EMBED_ONLY=ON`，`binaryDir=build/release-standalone`，严格单 `.exe`（主题/语法查询内嵌）；
+  - `release-portable`：`NPIDE_STANDALONE_EMBED_ONLY=OFF`，`binaryDir=build/release-portable`，允许外置可覆盖 `themes/` 与 `portable.flag`。
+  - 构建预设 `:79-85` 分别对应两者；`release` 为 legacy alias（继承 portable）。两者配置不同 → 产物哈希不同，`tools/package.ps1` 与 `PE-HARDENING-REPORT.txt` 随产物生成。
+
+### 13.4 渲染通路与回退（R1.5 / UI-DEF-05）
+
+- 默认渲染为 **DirectComposition swap chain + 预乘 Alpha**（`D2DContext.cpp:3-5`），使 `WS_EX_NOREDIRECTIONBITMAP` 窗口可由 DWM 合成 Mica 背景；`MainWindow.cpp:156-166` 创建窗口时使用该扩展样式，`D2DContext::initializeComposition`（`D2DContext.cpp:67`）失败时**自动回退** `HwndRenderTarget`（`createTarget`）。
+- 兼容开关：环境变量 `NPIDE_RENDERER=hwnd` 强制 legacy opaque 路径（`D2DContext.cpp:25-58`；同时用于 DPI-aware `PrintWindow` 截图）；回退时 `MainWindow.cpp:187` 移除 `WS_EX_NOREDIRECTIONBITMAP`。
+- DWM Mica：`WindowChrome.cpp:30-41` 使用 `DWMWA_SYSTEMBACKDROP_TYPE=38`（Win11 22H2+），旧系统回退 `DWMWA_MICA_EFFECT=1029`；标题栏/标签区以半透明合成让 Mica 透出（`MainWindow.cpp:946`、`TabBar.cpp:106`）。不支持的版本自动退回纯色 chrome（视觉等价）。
+
+### 13.5 安全结构增补（v1.0.1）
+
+- **ProcessRunner**：新增 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`（仅继承 stdin/out/stdout/stderr 三根管道，`ProcessRunner.cpp:181-216`）、`CREATE_BREAKAWAY_FROM_JOB` 重试（`:242,501-515`）与 `requireJobObject=true` 时 Job 失败即拒（`:454-476`）。
+- **ToolchainTrustPolicy**：L1/L2 校验增加 `WinVerifyTrust`（`ToolchainTrustPolicy.cpp:387-440`），L2 仍要求 `aclLooksSafe`（`:744-800`）。
+- **LSP**：`discoverAsync` 已接线（`MainWindow.cpp:460`），自动发现 L1 与 ACL 安全 L2（标注 `[L2]`，`LspManager.cpp:201-227`）；LuaLS 配置强制 `runtime.plugin=""`（`:121-151`，受限态加 `workspace.useGitIgnore`）；virtual `.luarc.json` 生成侧同样强制（`ContextDependencyResolver.cpp:527-528`）。
+- **路径 UTF-8**：`src/intelligence` 清零 `path.string()/generic_string()/u8string()/_dupenv_s`，统一 `path::PathToUtf8` + `_wdupenv_s` + `WideToUtf8`；`LspClient::minimalEnvironment` 用 `str::EqualsI` 匹配 `Path`。
+
+### 13.6 测试目标矩阵（当前）
+
+| 目标 | 内容 | ctest 注册 |
+|---|---|---|
+| `npide_test_intel` | intelligence 单测（含 Batch、LuaLS 安全、懒查询、LSP mock/manager/L2、真实 LuaLS `[real]`） | `add_test` |
+| `npide_test_toolchain` / `npide_test_core` / `npide_test_editor` / `npide_test_security` | 其余模块单测 | `add_test` |
+| `npide_fuzz_smoke` | `tests/fuzz/fuzz_core_driver.cpp`（ASan 预设下运行） | `add_test`（fuzz 具体用例由 driver 自定） |
+| `npide_mock_lsp_server` | 自研 mock LSP，`--self-test` 冒烟 | `add_test` |
+| `npide_bench` | 性能基准（W6.4） | 手工/bench 运行 |
+
+## 11.1 已知偏差状态更新（v1.0.1）
+
+| 原条目（§11） | v1.0.1 状态 | 证据 |
+|---|---|---|
+| Quick Fix 多行改写未弹差异预览（P0-1） | **已修复**：`requiresPreview` 走差异预览确认 | `MainWindowCommands.cpp:87-129,1106-1117` |
+| QuickOpen UI 遍历缺环路保护（P0-2） | **已修复**：`CycleGuard` 接入 | `MainWindowCommands.cpp:997-998` |
+| `LspManager::discoverAsync` 未接线（P1-2） | **已修复**：启动后台发现 | `MainWindow.cpp:460` |
+| 手动添加 L3 工具链被 BuildManager 拒绝（P1-3） | 保持安全拒绝（设计现状） | `ToolchainTrustPolicy`/`BuildManager` |
+| Markdown inline 高亮 | 未变（grammar 已编译，按需） | `TsEngine.cpp` |
+| LSP semanticTokens delta / incremental didChange | 未变（full sync/full tokens） | `docs/LSP-VERIFICATION.md` §6 |
+| 真实 clangd/lua-language-server 实机验证 | 新增 `intel_lsp_real.cpp`（LuaLS 缺失时 SKIP）；待提供二进制后执行 | `docs/LSP-VERIFICATION.md` §9 |
+| ASan/fuzz 运行结果 | `tests/fuzz/npide_fuzz_smoke` 目标已就绪，运行证据待 CI/ASan 执行 | `tests/CMakeLists.txt:48-49`、`CMakePresets.json` windows-x64-asan |

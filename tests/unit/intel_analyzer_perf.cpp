@@ -96,8 +96,8 @@ AnalyzeMeasure MeasureFirstAnalyze(LanguageId language, const std::string& text,
 }
 
 #if defined(NDEBUG)
-constexpr double kFirstAnalyzeBudgetMs = 40.0;
-constexpr double kLazyQueryBudgetMs = 600.0;
+constexpr double kFirstAnalyzeBudgetMs = 40.0 * npide::test::kPerfScale;
+constexpr double kLazyQueryBudgetMs = 600.0 * npide::test::kPerfScale;
 #else
 // Debug builds compile tree-sitter / grammar sources with /Od and RTC1; the
 // Release gate above is the AC-03 requirement value. Debug only prints.

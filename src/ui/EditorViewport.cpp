@@ -486,8 +486,11 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
         wchar_t buffer[32]{};
         std::swprintf(buffer, 32, L"%zu", line + 1);
         const bool active = line == currentLine;
-        const RectF textRect{bounds_.left, top, bounds_.left + gutterWidth_ - kGutterPadding,
-                             lineHeight_};
+        // R1.1 / UI-DEF-01: RectF is {left, top, right, bottom}; the old code
+        // passed a *height* as `bottom`, producing a negative-height rectangle for
+        // every line below y=20 (line numbers were fully clipped).
+        const RectF textRect = RectF::FromXYWH(bounds_.left, top,
+                                               gutterWidth_ - kGutterPadding, lineHeight_);
         ctx.drawText(std::wstring_view(buffer), context_.fonts->uiSmall(), textRect,
                      active ? theme.code.gutterActiveForeground : theme.code.gutterForeground,
                      DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
@@ -1842,9 +1845,12 @@ void EditorViewport::endImeComposition() {
 POINT EditorViewport::compositionCaretPoint() {
     const RectF rect = caretRect();
     const float scale = context_.d2d != nullptr ? context_.d2d->scale() : 1.0f;
+    // ImmSetCompositionWindow expects coordinates relative to the *window client
+    // area*, not the editor sub-rectangle. caretRect() is already absolute in
+    // client DIPs, so only the DPI scaling is needed here (IME-01 / R4.3).
     POINT point{};
-    point.x = static_cast<LONG>(std::lround((rect.left - bounds_.left) * scale));
-    point.y = static_cast<LONG>(std::lround((rect.top - bounds_.top) * scale));
+    point.x = static_cast<LONG>(std::lround(rect.left * scale));
+    point.y = static_cast<LONG>(std::lround(rect.top * scale));
     return point;
 }
 

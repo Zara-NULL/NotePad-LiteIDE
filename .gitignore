@@ -24,3 +24,7 @@ layout-debug.txt
 /project/
 /rust_project/
 /_bench_tmp/
+
+# build trees of the dual-product presets and lead scratch
+/build*/
+/userdata/

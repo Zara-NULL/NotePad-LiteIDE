@@ -38,6 +38,9 @@ public:
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme);
+    // When true the menu strip paints a translucent background so the DWM Mica
+    // material shows through (composition renderer only).
+    void setTranslucent(bool translucent) { translucent_ = translucent; }
     void setDelegate(Delegate delegate) { delegate_ = std::move(delegate); }
     void setBounds(const RectF& bounds) { bounds_ = bounds; }
     const RectF& bounds() const { return bounds_; }
@@ -70,6 +73,8 @@ private:
     std::vector<MenuDefinition> menus_;
     int hoverIndex_ = -1;
     int openIndex_ = -1;
+    bool translucent_ = false;
+    mutable float padding_ = 11.0f;
 };
 
 }  // namespace npide::ui

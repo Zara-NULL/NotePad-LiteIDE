@@ -65,6 +65,11 @@ public:
     std::string replaceAll(std::string_view text, std::string_view replacement,
                            bool preserveCase, std::string* error = nullptr) const;
 
+    // Human-readable error of the most recent findAll/findNext/replaceAll
+    // (empty when the operation completed normally). Set when the PCRE2
+    // backtracking/depth/heap budget trips (VULN-04 / SR-04). Added in v1.0.1.
+    std::string lastError() const;
+
     // Maximum replacement text length accepted for a single match.
     static constexpr std::size_t kMaxReplacementBytes = 1u << 20;
 

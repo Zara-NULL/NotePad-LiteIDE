@@ -161,11 +161,65 @@ private:
 // SearchEngine::Impl
 // ===========================================================================
 
+namespace {
+
+// RAII PCRE2 match context carrying the ReDoS resource budget (VULN-04/SR-04).
+// A fresh context is created per search call because the same SearchEngine is
+// shared by the workspace search worker threads.
+struct MatchContextGuard {
+    pcre2_match_context* context = nullptr;
+
+    MatchContextGuard() {
+        context = pcre2_match_context_create(nullptr);
+        if (context != nullptr) {
+            pcre2_set_match_limit(context, 100000);   // backtracking step budget
+            pcre2_set_depth_limit(context, 1024);     // nested call depth budget
+            pcre2_set_heap_limit(context, 16384);     // 16 MB heap budget (KB units)
+        }
+    }
+    ~MatchContextGuard() {
+        if (context != nullptr) pcre2_match_context_free(context);
+    }
+    MatchContextGuard(const MatchContextGuard&) = delete;
+    MatchContextGuard& operator=(const MatchContextGuard&) = delete;
+
+    bool valid() const { return context != nullptr; }
+};
+
+// User-facing English/Chinese message for the three PCRE2 resource errors.
+constexpr char kBacktrackGuardMessage[] =
+    "正则表达式复杂度过高，已触发防回溯保护（PCRE2 match/depth/heap limit）";
+
+bool IsPcre2BudgetError(int code) noexcept {
+    return code == PCRE2_ERROR_MATCHLIMIT || code == PCRE2_ERROR_DEPTHLIMIT ||
+           code == PCRE2_ERROR_HEAPLIMIT;
+}
+
+}  // namespace
+
 struct SearchEngine::Impl {
     std::string pattern;
     SearchOptions options;
     bool hasPattern = false;
     std::string error;
+
+    // Last-operation error, kept thread-safe because WorkspaceSearcher shares
+    // one engine across the thread pool (VULN-04 / SR-04 diagnostics).
+    mutable std::mutex errorMutex;
+    mutable std::string lastError;
+
+    void clearLastError() const {
+        std::lock_guard<std::mutex> lock(errorMutex);
+        lastError.clear();
+    }
+    void setLastError(std::string message) const {
+        std::lock_guard<std::mutex> lock(errorMutex);
+        lastError = std::move(message);
+    }
+    std::string getLastError() const {
+        std::lock_guard<std::mutex> lock(errorMutex);
+        return lastError;
+    }
 
     pcre2_code* code = nullptr;
     std::vector<unsigned char> foldedPattern;
@@ -256,13 +310,28 @@ struct SearchEngine::Impl {
         const uint32_t matchFlags = PCRE2_NO_UTF_CHECK;
 
         pcre2_match_data* matchData = pcre2_match_data_create_from_pattern(code, nullptr);
-        if (matchData == nullptr) return matches;
+        if (matchData == nullptr) {
+            setLastError("无法分配正则匹配数据");
+            return matches;
+        }
+        MatchContextGuard matchContext;
+        if (!matchContext.valid()) {
+            pcre2_match_data_free(matchData);
+            setLastError("无法创建正则表达式匹配上下文");
+            return matches;
+        }
         LineTracker tracker(text);
         PCRE2_SIZE startOffset = 0;
         while (matches.size() < maxResults && startOffset <= text.size()) {
             const int result =
                 pcre2_match(code, reinterpret_cast<PCRE2_SPTR>(text.data()), text.size(),
-                            startOffset, matchFlags, matchData, nullptr);
+                            startOffset, matchFlags, matchData, matchContext.context);
+            if (IsPcre2BudgetError(result)) {
+                // ReDoS guard tripped: stop immediately, keep what we have and
+                // surface a readable reason to the caller.
+                setLastError(kBacktrackGuardMessage);
+                break;
+            }
             if (result < 0) break;  // NOMATCH or a match error: no more matches
             PCRE2_SIZE* ovector = pcre2_get_ovector_pointer(matchData);
             const std::size_t begin = ovector[0];
@@ -345,14 +414,18 @@ const SearchOptions& SearchEngine::options() const { return impl_->options; }
 std::vector<SearchMatch> SearchEngine::findAll(std::string_view text,
                                                std::size_t maxResults) const {
     const Impl& state = *impl_;
+    state.clearLastError();
     if (!state.hasPattern || text.empty() || maxResults == 0) return {};
     if (state.options.regex) return state.findAllRegex(text, maxResults);
     return state.findAllLiteral(text, maxResults);
 }
 
+std::string SearchEngine::lastError() const { return impl_->getLastError(); }
+
 std::optional<SearchMatch> SearchEngine::findNext(std::string_view text, Size fromOffset,
                                                   bool forward, bool wrap) const {
     const Impl& state = *impl_;
+    state.clearLastError();
     if (!state.hasPattern || text.empty()) return std::nullopt;
     const std::size_t clamped = std::min(fromOffset, text.size());
 
@@ -360,14 +433,27 @@ std::optional<SearchMatch> SearchEngine::findNext(std::string_view text, Size fr
         if (state.options.regex) {
             if (!Utf8IsValid(text)) return std::nullopt;
             pcre2_match_data* matchData = pcre2_match_data_create_from_pattern(state.code, nullptr);
-            if (matchData == nullptr) return std::nullopt;
+            if (matchData == nullptr) {
+                state.setLastError("无法分配正则匹配数据");
+                return std::nullopt;
+            }
+            MatchContextGuard matchContext;
+            if (!matchContext.valid()) {
+                pcre2_match_data_free(matchData);
+                state.setLastError("无法创建正则表达式匹配上下文");
+                return std::nullopt;
+            }
             std::optional<SearchMatch> found;
             PCRE2_SIZE startOffset = clamped;
             LineTracker tracker(text);
             while (startOffset <= text.size()) {
                 const int result =
                     pcre2_match(state.code, reinterpret_cast<PCRE2_SPTR>(text.data()), text.size(),
-                                startOffset, PCRE2_NO_UTF_CHECK, matchData, nullptr);
+                                startOffset, PCRE2_NO_UTF_CHECK, matchData, matchContext.context);
+                if (IsPcre2BudgetError(result)) {
+                    state.setLastError(kBacktrackGuardMessage);
+                    break;
+                }
                 if (result < 0) break;
                 PCRE2_SIZE* ovector = pcre2_get_ovector_pointer(matchData);
                 const std::size_t begin = ovector[0];
@@ -385,7 +471,7 @@ std::optional<SearchMatch> SearchEngine::findNext(std::string_view text, Size fr
                 break;
             }
             pcre2_match_data_free(matchData);
-            if (!found && wrap && clamped > 0) {
+            if (!found && state.getLastError().empty() && wrap && clamped > 0) {
                 return findNext(text, 0, true, false);
             }
             return found;
@@ -436,6 +522,7 @@ std::string SearchEngine::replaceAll(std::string_view text, std::string_view rep
                                      bool preserveCase, std::string* error) const {
     if (error != nullptr) error->clear();
     const Impl& state = *impl_;
+    state.clearLastError();
     if (!state.hasPattern) {
         if (error != nullptr) *error = "no search pattern configured";
         return std::string(text);
@@ -486,6 +573,13 @@ std::string SearchEngine::replaceAll(std::string_view text, std::string_view rep
     pcre2_match_data* matchData = pcre2_match_data_create_from_pattern(state.code, nullptr);
     if (matchData == nullptr) {
         if (error != nullptr) *error = "cannot allocate regex match data";
+        return std::string(text);
+    }
+    MatchContextGuard matchContext;
+    if (!matchContext.valid()) {
+        pcre2_match_data_free(matchData);
+        state.setLastError("无法创建正则表达式匹配上下文");
+        if (error != nullptr) *error = state.getLastError();
         return std::string(text);
     }
 
@@ -554,7 +648,14 @@ std::string SearchEngine::replaceAll(std::string_view text, std::string_view rep
     while (startOffset <= text.size()) {
         const int result =
             pcre2_match(state.code, reinterpret_cast<PCRE2_SPTR>(text.data()), text.size(),
-                        startOffset, PCRE2_NO_UTF_CHECK, matchData, nullptr);
+                        startOffset, PCRE2_NO_UTF_CHECK, matchData, matchContext.context);
+        if (IsPcre2BudgetError(result)) {
+            // ReDoS guard tripped: abort the replace and tell the caller why.
+            pcre2_match_data_free(matchData);
+            state.setLastError(kBacktrackGuardMessage);
+            if (error != nullptr) *error = kBacktrackGuardMessage;
+            return std::string(text);
+        }
         if (result < 0) break;
         const PCRE2_SIZE* ovector = pcre2_get_ovector_pointer(matchData);
         const std::size_t begin = ovector[0];

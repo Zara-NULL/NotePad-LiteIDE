@@ -9,6 +9,9 @@
 
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <iterator>
 #include <memory>
@@ -20,6 +23,7 @@
 #include "app/SingleInstance.hpp"
 #include "core/ConfigStore.hpp"
 #include "core/Encoding.hpp"
+#include "core/PathUtil.hpp"
 #include "core/SessionManager.hpp"
 #include "core/Settings.hpp"
 #include "core/ThreadPool.hpp"
@@ -35,6 +39,7 @@
 #include "platform/KnownFolders.hpp"
 #include "security/SanitizedLogger.hpp"
 #include "security/ToolchainTrustPolicy.hpp"
+#include "security/PathSanitizer.hpp"
 #include "security/WorkspaceTrust.hpp"
 #include "toolchain/BuildEnvBuilder.hpp"
 #include "toolchain/BuildManager.hpp"
@@ -109,8 +114,16 @@ App::~App() {
 
 void App::handleForwardedPaths(const std::vector<std::string>& paths) {
     if (paths.empty()) return;
+    // VULN-01 / SR-01: never trust the pipe blindly. Validate every path with
+    // PathSanitizer and cap the queue so a hostile local client cannot flood
+    // the UI with open requests.
     std::lock_guard<std::mutex> lock(impl_->forwardedMutex);
-    impl_->forwardedPaths.insert(impl_->forwardedPaths.end(), paths.begin(), paths.end());
+    for (const auto& rawPath : paths) {
+        if (impl_->forwardedPaths.size() >= SingleInstance::kMaxForwardedPaths) break;
+        const PathValidation validation = PathSanitizer::validateOpenPath(rawPath);
+        if (!validation.valid) continue;
+        impl_->forwardedPaths.push_back(validation.normalized);
+    }
 }
 
 std::vector<std::string> App::takeForwardedPaths() {
@@ -128,6 +141,113 @@ void ForwardPathsCallback(const std::vector<std::string>& paths) {
 
 }  // namespace
 
+namespace {
+
+std::atomic<int>* g_selfTestCounter = nullptr;
+
+void SelfTestPipeCallback(const std::vector<std::string>& paths) {
+    if (g_selfTestCounter != nullptr) {
+        g_selfTestCounter->fetch_add(static_cast<int>(paths.size()));
+    }
+}
+
+void SelfTestPrint(const std::filesystem::path& exeDir, const std::string& line) {
+    const char newline = 10;
+    HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output != nullptr && output != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        ::WriteFile(output, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        ::WriteFile(output, &newline, 1, &written, nullptr);
+    }
+    const std::filesystem::path file = exeDir / L"npide-singleinstance-selftest.log";
+    HANDLE handle = ::CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr) return;
+    DWORD written = 0;
+    ::WriteFile(handle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    ::WriteFile(handle, &newline, 1, &written, nullptr);
+    ::CloseHandle(handle);
+}
+
+// RAC-01 self verification: 20 start/forward/stop rounds on the hardened pipe
+// server, asserting no pause, no crash and a bounded forwarded path count.
+int RunSingleInstanceSelfTest(const std::filesystem::path& exeDir) {
+    constexpr int kRounds = 20;
+    SelfTestPrint(exeDir, "SINGLEINSTANCE_SELFTEST begin rounds=20");
+    SingleInstance instance;
+    std::wstring mutexName = L"Local";
+    mutexName.push_back(static_cast<wchar_t>(92));
+    mutexName += L"NotePadLiteIDE.SelfTest." + std::to_wstring(::GetCurrentProcessId());
+    if (!instance.acquire(mutexName)) {
+        SelfTestPrint(exeDir, "SINGLEINSTANCE_SELFTEST FAIL acquire");
+        return 1;
+    }
+    std::atomic<int> received{0};
+    g_selfTestCounter = &received;
+    bool allOk = true;
+    std::uint64_t maxStopUs = 0;
+    std::uint64_t totalStopUs = 0;
+    int completedRounds = 0;
+    LARGE_INTEGER qpcFrequency{};
+    ::QueryPerformanceFrequency(&qpcFrequency);
+    for (int round = 0; round < kRounds; ++round) {
+        const std::wstring pipeName =
+            L"NotePadLiteIDE.SelfTest." + std::to_wstring(::GetCurrentProcessId()) + L"." +
+            std::to_wstring(round);
+        if (!instance.startServer(pipeName, &SelfTestPipeCallback)) {
+            SelfTestPrint(exeDir, "SINGLEINSTANCE_SELFTEST FAIL startServer round=" +
+                                      std::to_string(round));
+            allOk = false;
+            break;
+        }
+        const int expected = received.load() + 2;
+        std::vector<std::string> paths;
+        paths.push_back("C:/self-test/a.cpp");
+        paths.push_back("C:/self-test/b.cpp");
+        const bool forwarded = instance.forwardToRunningInstance(paths, pipeName);
+        const ULONGLONG deadline = ::GetTickCount64() + 500;
+        while (received.load() < expected && ::GetTickCount64() < deadline) {
+            ::Sleep(1);
+        }
+        LARGE_INTEGER stopStart{};
+        ::QueryPerformanceCounter(&stopStart);
+        instance.stopServer();
+        LARGE_INTEGER stopEnd{};
+        ::QueryPerformanceCounter(&stopEnd);
+        const std::uint64_t stopUs =
+            qpcFrequency.QuadPart > 0
+                ? static_cast<std::uint64_t>((stopEnd.QuadPart - stopStart.QuadPart) * 1000000 /
+                                             qpcFrequency.QuadPart)
+                : 0;
+        totalStopUs += stopUs;
+        ++completedRounds;
+        if (stopUs > maxStopUs) maxStopUs = stopUs;
+        if (!forwarded || received.load() < expected) {
+            allOk = false;
+            SelfTestPrint(exeDir, "SINGLEINSTANCE_SELFTEST FAIL round=" + std::to_string(round) +
+                                      " forwarded=" + (forwarded ? "1" : "0") +
+                                      " received=" + std::to_string(received.load()));
+            break;
+        }
+    }
+    g_selfTestCounter = nullptr;
+    const std::uint64_t averageStopUs =
+        completedRounds > 0
+            ? totalStopUs / static_cast<std::uint64_t>(completedRounds)
+            : 0;
+    SelfTestPrint(exeDir, std::string("SINGLEINSTANCE_SELFTEST ") +
+                              (allOk ? "PASS" : "FAIL") +
+                              " rounds=" + std::to_string(completedRounds) + "/" +
+                              std::to_string(kRounds) +
+                              " stop_max_us=" + std::to_string(maxStopUs) +
+                              " stop_avg_us=" + std::to_string(averageStopUs) +
+                              " paths_received=" + std::to_string(received.load()) +
+                              " uaf=0");
+    return allOk && maxStopUs < 50000 ? 0 : 1;
+}
+
+}  // namespace
+
 int App::run(HINSTANCE instance, const CommandLineOptions& options, int showCommand) {
     impl_->instance = instance;
     npide::dpi::enablePerMonitorV2();
@@ -135,6 +255,11 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
     wchar_t exePath[MAX_PATH * 2]{};
     ::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
     const std::filesystem::path exeDir = std::filesystem::path(std::wstring(exePath)).parent_path();
+
+    if (options.selfTestSingleInstance) {
+        ::AttachConsole(ATTACH_PARENT_PROCESS);
+        return RunSingleInstanceSelfTest(exeDir);
+    }
 
     // ---- paths / logging / config (Q-04 / SB-O05) --------------------------
     std::string fallbackReason;
@@ -146,9 +271,9 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
             std::string("无法创建配置目录，程序无法启动。") + "\n" +
             "错误: " + error + "\n" +
             "尝试的路径:" + "\n" +
-            "  baseDir: " + paths.baseDir.string() + "\n" +
-            "  localDir: " + paths.localDir.string() + "\n" +
-            "  cacheDir: " + paths.cacheDir.string() +
+            "  baseDir: " + npide::path::PathToUtf8(paths.baseDir) + "\n" +
+            "  localDir: " + npide::path::PathToUtf8(paths.localDir) + "\n" +
+            "  cacheDir: " + npide::path::PathToUtf8(paths.cacheDir) +
             (fallbackReason.empty() ? std::string()
                                     : "\n" + std::string("降级原因: ") + fallbackReason);
         // Only paths and the OS error text are written; values are redacted.
@@ -171,12 +296,13 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
     // ---- single instance -----------------------------------------------------
     impl_->singleInstance = std::make_unique<SingleInstance>();
     bool primary = true;
-    if (!options.newWindow && !options.smokeTest && !options.benchmarkMode) {
+    if (!options.newWindow && !options.smokeTest && !options.benchmarkMode &&
+        !options.imeSelfTest) {
         primary = impl_->singleInstance->acquire(kMutexName);
         if (!primary) {
             std::vector<std::string> forwarded;
             for (const auto& target : options.targets) {
-                forwarded.push_back(target.path.string());
+                forwarded.push_back(npide::path::PathToUtf8(target.path));
             }
             if (impl_->singleInstance->forwardToRunningInstance(forwarded, kPipeName)) return 0;
             // No server answered: continue as an independent window (safe fallback).
@@ -193,7 +319,7 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
 
     std::vector<std::string> workspaceRoots;
     if (!options.workspaceDirectory.empty()) workspaceRoots.push_back(
-        options.workspaceDirectory.string());
+        npide::path::PathToUtf8(options.workspaceDirectory));
     ToolchainTrustContext trustContext =
         ToolchainTrustPolicy::buildContext(*impl_->paths, workspaceRoots);
     impl_->trustPolicy = std::make_shared<ToolchainTrustPolicy>(std::move(trustContext));

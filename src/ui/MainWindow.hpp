@@ -135,7 +135,9 @@ private:
     void openFile(const std::filesystem::path& path, const std::optional<Position>& position);
     void openFolder(const std::filesystem::path& path);
     void activateTab(int index);
-    void closeTab(int index, bool force);
+    // Returns true when the tab was actually closed (false when the user
+    // cancelled a save prompt or saving failed).
+    bool closeTab(int index, bool force);
     void closeActiveTab();
     void saveActive();
     void saveActiveAs();
@@ -247,8 +249,30 @@ private:
     // ---- misc ------------------------------------------------------------------------
     void showAbout();
     void showShortcuts();
+    // R1.2: exact width of the app icon + "NotePad-LiteIDE" brand label.
+    float productLabelWidth();
+    // R1.3: visible desktop work area expressed in client-space DIPs, used to
+    // keep popups (quick jump / completion) inside the current monitor.
+    RectF popupWorkAreaDip() const;
+    // R1.4 / NP-01: hand a tab over to a brand new process window.
+    void detachTabToNewWindow(int index, POINT screenPoint);
+    // R1.6: safe detached process launch with dynamic path buffer and the
+    // platform argument quoting helpers (placeholder until
+    // ProcessRunner::launchDetached lands in src/platform).
+    bool launchDetachedInstance(const std::vector<std::string>& utf8Arguments,
+                                std::string* error);
+    // IME automation hook: reports the composition window coordinate versus the
+    // theoretical caret coordinate as one machine-readable JSON line.
+    void runImeSelfTest();
     void beginSmoke();
     void finishBenchmark();
+    // R3.3 / BR-08: drop resident pages once the UI is idle or minimized (no
+    // state is lost; the operating system pages regions back in on demand).
+    void trimWorkingSet();
+    void scheduleIdleTrim();
+    // Lazily materialise the workspace file tree only when the sidebar is shown.
+    void ensureFileTreeLoaded();
+    static void sampleProcessMemory(double* workingSetMb, double* privateMb);
     void saveSettings();
     void updateRecentFiles(const std::filesystem::path& file);
     void openRecentFile(int index);
@@ -352,6 +376,12 @@ private:
     UINT_PTR messageTimer_ = 0;
     bool draftPending_ = false;
     bool breadcrumbPending_ = false;
+    UINT_PTR idleTrimTimer_ = 0;
+    UINT_PTR benchmarkTimer_ = 0;
+    ULONGLONG lastActivityTick_ = 0;
+    bool idleTrimScheduled_ = false;
+    double benchmarkWsInitialMb_ = 0.0;
+    bool fileTreeLoaded_ = false;
 
     // IME.
     ImeBridge imeBridge_;
@@ -378,6 +408,11 @@ private:
     bool targetsRestoredFromSession_ = false;
     bool trackingMouse_ = false;
     bool suppressEditorCallbacks_ = false;
+
+    // RAC-07 debug hook: NPIDE_DEBUG_DPI forces the layout/font DPI so the
+    // screenshot tool can validate 150%/200% layouts on any monitor.
+    bool debugDpiOverride_ = false;
+    UINT debugDpiValue_ = 96;
 
     // Client size in DIPs (pixels / dpi scale).
     float clientWidthDip_ = 0.0f;

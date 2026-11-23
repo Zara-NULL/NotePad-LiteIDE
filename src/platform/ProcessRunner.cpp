@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 // NotePad-LiteIDE - CreateProcessW based execution with strict
 // CommandLineToArgvW quoting (SB-C05) and Windows Job Objects (SB-C06).
 // Never goes through cmd.exe / ShellExecute (RED-05).
@@ -23,6 +23,7 @@
 #include "core/Encoding.hpp"
 #include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
+#include "core/Log.hpp"
 #include "core/TextCodec.hpp"
 #include "platform/KnownFolders.hpp"
 
@@ -177,31 +178,94 @@ HANDLE CreateKillOnCloseJob(std::uint32_t memoryLimitMb) {
     return job;
 }
 
-// Launches the child suspended, attaches it to a Job Object and resumes it.
-bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::string* error) {
+// RAII wrapper for the PROC_THREAD_ATTRIBUTE_HANDLE_LIST that restricts child
+// handle inheritance to exactly the pipes this launch created (SR-06 / VULN-06):
+// without it, concurrent CreateProcessW calls can leak another thread's pipe
+// write end into an unrelated child, so ReadFile never sees EOF and the
+// editor deadlocks.
+class ProcThreadAttributeList {
+public:
+    ProcThreadAttributeList() = default;
+    ~ProcThreadAttributeList() { reset(); }
+    ProcThreadAttributeList(const ProcThreadAttributeList&) = delete;
+    ProcThreadAttributeList& operator=(const ProcThreadAttributeList&) = delete;
+
+    bool initialize() {
+        reset();
+        SIZE_T requiredSize = 0;
+        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &requiredSize);
+        if (requiredSize == 0) {
+            return false;
+        }
+        storage_.assign(requiredSize, 0);
+        list_ = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage_.data());
+        SIZE_T size = requiredSize;
+        if (!::InitializeProcThreadAttributeList(list_, 1, 0, &size)) {
+            list_ = nullptr;
+            storage_.clear();
+            return false;
+        }
+        initialized_ = true;
+        return true;
+    }
+
+    bool setHandleList(const std::vector<HANDLE>& handles) {
+        if (!initialized_ || handles.empty()) {
+            return false;
+        }
+        return ::UpdateProcThreadAttribute(list_, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                           const_cast<HANDLE*>(handles.data()),
+                                           handles.size() * sizeof(HANDLE), nullptr,
+                                           nullptr) != FALSE;
+    }
+
+    LPPROC_THREAD_ATTRIBUTE_LIST get() const noexcept { return list_; }
+
+private:
+    void reset() noexcept {
+        if (initialized_) {
+            ::DeleteProcThreadAttributeList(list_);
+            initialized_ = false;
+        }
+        list_ = nullptr;
+        storage_.clear();
+    }
+
+    std::vector<unsigned char> storage_;
+    LPPROC_THREAD_ATTRIBUTE_LIST list_ = nullptr;
+    bool initialized_ = false;
+};
+
+struct LaunchAttempt {
+    bool ok = false;
+    // Set when AssignProcessToJobObject was denied: the caller retries the whole
+    // launch with CREATE_BREAKAWAY_FROM_JOB before giving up.
+    bool jobAssignmentDenied = false;
+    std::string error;
+};
+
+// One full launch attempt (pipes -> suspended child -> job -> resume).
+LaunchAttempt LaunchOnce(const ProcessOptions& options, DWORD extraCreationFlags,
+                         ProcessHandles* handles) {
+    LaunchAttempt attempt;
     if (handles == nullptr) {
-        return false;
+        attempt.error = "null process handles";
+        return attempt;
     }
     if (options.executable.empty()) {
-        if (error != nullptr) {
-            *error = "empty executable path";
-        }
-        return false;
+        attempt.error = "empty executable path";
+        return attempt;
     }
     if (!path::IsAbsolute(options.executable)) {
-        if (error != nullptr) {
-            *error = "executable must be an absolute path: " + options.executable;
-        }
-        return false;
+        attempt.error = "executable must be an absolute path: " + options.executable;
+        return attempt;
     }
     const std::wstring executableWide = ToWide(options.executable);
     const DWORD fileAttributes = ::GetFileAttributesW(executableWide.c_str());
     if (fileAttributes == INVALID_FILE_ATTRIBUTES ||
         (fileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        if (error != nullptr) {
-            *error = "executable not found: " + options.executable;
-        }
-        return false;
+        attempt.error = "executable not found: " + options.executable;
+        return attempt;
     }
 
     std::vector<std::wstring> argumentsWide;
@@ -216,10 +280,8 @@ bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::
         workingDirectory = ToWide(path::Absolute(options.workingDirectory));
         std::error_code directoryError;
         if (!std::filesystem::is_directory(workingDirectory, directoryError) || directoryError) {
-            if (error != nullptr) {
-                *error = "working directory does not exist: " + options.workingDirectory;
-            }
-            return false;
+            attempt.error = "working directory does not exist: " + options.workingDirectory;
+            return attempt;
         }
     }
 
@@ -270,20 +332,16 @@ bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::
 
     if (needPipes) {
         if (!CreateInheritablePipe(&stdinRead, &stdinWrite, false)) {
-            if (error != nullptr) {
-                *error = "cannot create stdin pipe: " + sys::formatWin32Error(::GetLastError());
-            }
+            attempt.error = "cannot create stdin pipe: " + sys::formatWin32Error(::GetLastError());
             cleanupPipes();
-            return false;
+            return attempt;
         }
         if (options.captureStdout) {
             if (!CreateInheritablePipe(&stdoutRead, &stdoutWrite, true)) {
-                if (error != nullptr) {
-                    *error =
-                        "cannot create stdout pipe: " + sys::formatWin32Error(::GetLastError());
-                }
+                attempt.error =
+                    "cannot create stdout pipe: " + sys::formatWin32Error(::GetLastError());
                 cleanupPipes();
-                return false;
+                return attempt;
             }
         } else {
             nullDevice = OpenInheritableNullDevice();
@@ -293,12 +351,10 @@ bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::
             stderrWrite = stdoutWrite;
         } else if (options.captureStderr) {
             if (!CreateInheritablePipe(&stderrRead, &stderrWrite, true)) {
-                if (error != nullptr) {
-                    *error =
-                        "cannot create stderr pipe: " + sys::formatWin32Error(::GetLastError());
-                }
+                attempt.error =
+                    "cannot create stderr pipe: " + sys::formatWin32Error(::GetLastError());
                 cleanupPipes();
-                return false;
+                return attempt;
             }
         } else {
             if (nullDevice == nullptr) {
@@ -308,15 +364,47 @@ bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::
         }
     }
 
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
+    // Whitelist exactly the child-side handles of this attempt (de-duplicated:
+    // stderr may alias stdout, which may alias the NUL device).
+    std::vector<HANDLE> inheritedHandles;
+    const auto addInheritedHandle = [&inheritedHandles](HANDLE handle) {
+        if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        for (const HANDLE existing : inheritedHandles) {
+            if (existing == handle) {
+                return;
+            }
+        }
+        inheritedHandles.push_back(handle);
+    };
+
+    STARTUPINFOEXW startupInfo{};
+    ProcThreadAttributeList attributeList;
     if (needPipes) {
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = stdinRead;
-        startup.hStdOutput = stdoutWrite;
-        startup.hStdError = stderrWrite;
+        startupInfo.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+        startupInfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startupInfo.StartupInfo.hStdInput = stdinRead;
+        startupInfo.StartupInfo.hStdOutput = stdoutWrite;
+        startupInfo.StartupInfo.hStdError = stderrWrite;
+        addInheritedHandle(stdinRead);
+        addInheritedHandle(stdoutWrite);
+        addInheritedHandle(stderrWrite);
+        if (!attributeList.initialize() || !attributeList.setHandleList(inheritedHandles)) {
+            attempt.error = "cannot build inherited handle list: " +
+                            sys::formatWin32Error(::GetLastError());
+            cleanupPipes();
+            return attempt;
+        }
+        startupInfo.lpAttributeList = attributeList.get();
+    } else {
+        startupInfo.StartupInfo.cb = sizeof(STARTUPINFOW);
     }
-    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+
+    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | extraCreationFlags;
+    if (needPipes) {
+        creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
     if (options.createNewConsole) {
         creationFlags |= CREATE_NEW_CONSOLE;
     } else if (options.hideWindow) {
@@ -324,45 +412,78 @@ bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::
     }
 
     PROCESS_INFORMATION processInfo{};
+    HANDLE job = nullptr;
+    const auto abortCreatedProcess = [&]() {
+        if (processInfo.hProcess != nullptr) {
+            ::TerminateProcess(processInfo.hProcess, 1);
+            ::WaitForSingleObject(processInfo.hProcess, kTerminateGraceMs);
+        }
+        if (processInfo.hThread != nullptr) {
+            ::CloseHandle(processInfo.hThread);
+            processInfo.hThread = nullptr;
+        }
+        if (processInfo.hProcess != nullptr) {
+            ::CloseHandle(processInfo.hProcess);
+            processInfo.hProcess = nullptr;
+        }
+        CloseHandleIfValid(job);
+        CloseHandleIfValid(stdinWrite);
+        CloseHandleIfValid(stdoutRead);
+        CloseHandleIfValid(stderrRead);
+    };
+
+    LPSTARTUPINFOW startupPointer =
+        needPipes ? reinterpret_cast<LPSTARTUPINFOW>(&startupInfo) : &startupInfo.StartupInfo;
     const BOOL created = ::CreateProcessW(
         executableWide.c_str(), commandLine.data(), nullptr, nullptr, needPipes ? TRUE : FALSE,
         creationFlags, environmentBlock.empty() ? nullptr : environmentBlock.data(),
-        workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup, &processInfo);
+        workingDirectory.empty() ? nullptr : workingDirectory.c_str(), startupPointer,
+        &processInfo);
     if (!created) {
-        if (error != nullptr) {
-            *error = "CreateProcessW failed: " + sys::formatWin32Error(::GetLastError());
-        }
+        attempt.error = "CreateProcessW failed: " + sys::formatWin32Error(::GetLastError());
         cleanupPipes();
-        return false;
+        return attempt;
     }
 
     // The child ends of the pipes are now owned by the child.
     closeChildEnds();
     CloseHandleIfValid(stdinRead);
 
-    HANDLE job = CreateKillOnCloseJob(options.memoryLimitMb);
-    if (job != nullptr) {
-        if (!::AssignProcessToJobObject(job, processInfo.hProcess)) {
-            // Some environments (nested jobs) refuse assignment; keep running
-            // without a job rather than failing the child launch.
-            CloseHandleIfValid(job);
+    job = CreateKillOnCloseJob(options.memoryLimitMb);
+    if (job == nullptr) {
+        if (options.requireJobObject) {
+            attempt.error = "cannot create Job Object (requireJobObject=true): " +
+                            sys::formatWin32Error(::GetLastError());
+            abortCreatedProcess();
+            return attempt;
         }
+        Log::warn("process-runner",
+                  "Job Object creation failed; child runs unbounded (requireJobObject=false)");
+    } else if (!::AssignProcessToJobObject(job, processInfo.hProcess)) {
+        const DWORD assignError = ::GetLastError();
+        if (options.requireJobObject) {
+            attempt.jobAssignmentDenied = (assignError == ERROR_ACCESS_DENIED);
+            attempt.error = "AssignProcessToJobObject failed: " +
+                            sys::formatWin32Error(assignError) +
+                            " (requireJobObject=true refuses an unbounded child)";
+            if (job != nullptr) {
+                ::TerminateJobObject(job, 1);
+            }
+            abortCreatedProcess();
+            return attempt;
+        }
+        Log::warn("process-runner",
+                  "AssignProcessToJobObject failed; child runs unbounded (requireJobObject=false)");
+        CloseHandleIfValid(job);
     }
+
     if (::ResumeThread(processInfo.hThread) == static_cast<DWORD>(-1)) {
-        if (error != nullptr) {
-            *error = "ResumeThread failed: " + sys::formatWin32Error(::GetLastError());
-        }
+        attempt.error = "ResumeThread failed: " + sys::formatWin32Error(::GetLastError());
         if (job != nullptr) {
             ::TerminateJobObject(job, 1);
         }
-        ::TerminateProcess(processInfo.hProcess, 1);
-        ::CloseHandle(processInfo.hThread);
-        ::CloseHandle(processInfo.hProcess);
-        CloseHandleIfValid(job);
-        CloseHandleIfValid(stdinWrite);
-        CloseHandleIfValid(stdoutRead);
-        CloseHandleIfValid(stderrRead);
-        return false;
+        abortCreatedProcess();
+        return attempt;
     }
     ::CloseHandle(processInfo.hThread);
 
@@ -371,9 +492,44 @@ bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::
     handles->stdoutRead = stdoutRead;
     handles->stderrRead = stderrRead;
     handles->stdinWrite = stdinWrite;
-    return true;
+    attempt.ok = true;
+    return attempt;
 }
 
+// Launches the child suspended, attaches it to a Job Object and resumes it.
+// When a nested outer job denies the assignment, the launch is retried once with
+// CREATE_BREAKAWAY_FROM_JOB (SR-06). With requireJobObject=true a child that
+// still cannot be contained is refused instead of being left uncancellable.
+bool LaunchProcess(const ProcessOptions& options, ProcessHandles* handles, std::string* error) {
+    if (handles == nullptr) {
+        if (error != nullptr) {
+            *error = "null process handles";
+        }
+        return false;
+    }
+    const LaunchAttempt first = LaunchOnce(options, 0, handles);
+    if (first.ok) {
+        return true;
+    }
+    if (first.jobAssignmentDenied) {
+        const LaunchAttempt retry = LaunchOnce(options, CREATE_BREAKAWAY_FROM_JOB, handles);
+        if (retry.ok) {
+            Log::warn("process-runner",
+                      "AssignProcessToJobObject denied by an outer job; relaunched with "
+                      "CREATE_BREAKAWAY_FROM_JOB");
+            return true;
+        }
+        if (error != nullptr) {
+            *error = first.error +
+                     "; CREATE_BREAKAWAY_FROM_JOB retry failed: " + retry.error;
+        }
+        return false;
+    }
+    if (error != nullptr) {
+        *error = first.error;
+    }
+    return false;
+}
 // Reads a pipe to EOF, appending to `sink` (capped) and optionally streaming
 // chunks through `onChunk`.
 void PumpPipe(HANDLE pipe, std::string* sink, std::size_t cap,
@@ -1057,6 +1213,76 @@ std::unique_ptr<ProcessRunner::AsyncJob> ProcessRunner::start(const ProcessOptio
         return nullptr;
     }
     return job;
+}
+
+bool ProcessRunner::launchDetached(const std::string& utf8Executable,
+                                   const std::vector<std::string>& utf8Arguments,
+                                   const std::string& utf8WorkingDirectory, std::string* error) {
+    if (error != nullptr) {
+        error->clear();
+    }
+    if (utf8Executable.empty()) {
+        if (error != nullptr) {
+            *error = "empty executable path";
+        }
+        return false;
+    }
+    if (!path::IsAbsolute(utf8Executable)) {
+        if (error != nullptr) {
+            *error = "executable must be an absolute path: " + utf8Executable;
+        }
+        return false;
+    }
+    // Long-path aware (\\?\ prefix) executable + argument command line.
+    const std::wstring executableWide = Utf8ToWide(path::ToLongPath(utf8Executable));
+    const DWORD attributes = ::GetFileAttributesW(executableWide.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if (error != nullptr) {
+            *error = "executable not found: " + utf8Executable;
+        }
+        return false;
+    }
+    std::vector<std::wstring> argumentsWide;
+    argumentsWide.reserve(utf8Arguments.size());
+    for (const std::string& argument : utf8Arguments) {
+        argumentsWide.push_back(Utf8ToWide(argument));
+    }
+    const std::wstring commandLine = buildCommandLine(executableWide, argumentsWide);
+
+    std::wstring workingDirectory;
+    if (!utf8WorkingDirectory.empty()) {
+        workingDirectory = Utf8ToWide(path::ToLongPath(path::Absolute(utf8WorkingDirectory)));
+        std::error_code directoryError;
+        if (!std::filesystem::is_directory(workingDirectory, directoryError) ||
+            directoryError) {
+            if (error != nullptr) {
+                *error = "working directory does not exist: " + utf8WorkingDirectory;
+            }
+            return false;
+        }
+    }
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION processInfo{};
+    // bInheritHandles=FALSE: the detached window never receives the editor's
+    // pipe/file handles. No shell, lpApplicationName is the explicit absolute
+    // path, and no CREATE_NO_WINDOW so a normal application window can appear.
+    const BOOL created = ::CreateProcessW(
+        executableWide.c_str(), const_cast<LPWSTR>(commandLine.c_str()), nullptr, nullptr, FALSE,
+        CREATE_UNICODE_ENVIRONMENT, nullptr,
+        workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup, &processInfo);
+    if (!created) {
+        if (error != nullptr) {
+            *error = "CreateProcessW failed: " + sys::formatWin32Error(::GetLastError());
+        }
+        return false;
+    }
+    // Detached: close our handles immediately, the child owns its own lifetime.
+    ::CloseHandle(processInfo.hThread);
+    ::CloseHandle(processInfo.hProcess);
+    return true;
 }
 
 }  // namespace npide

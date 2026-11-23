@@ -38,7 +38,9 @@ public:
     static void handleGetMinMaxInfo(HWND window, MINMAXINFO* info);
 
     // Extends the DWM frame so shadows / rounded corners are drawn correctly.
-    void extendFrame();
+    // fullWindow=true is used by the composition (Mica) path so the system
+    // backdrop is visible across the whole client area.
+    void extendFrame(bool fullWindow = false);
 
     static bool systemUsesDarkTheme();
     // Resize grip width in DIPs.

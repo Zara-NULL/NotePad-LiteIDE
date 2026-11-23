@@ -253,6 +253,12 @@ void ToolchainProber::probeAsync(DoneCallback done) {
             }
             return;
         }
+        // SB-C01 L1 regression fix: register the vswhere-verified VS/BuildTools
+        // install roots (and the registry Windows Kits root) with the shared trust
+        // policy once, before any candidate is classified. The security layer no
+        // longer trusts VSINSTALLDIR/WindowsSdkDir/exeDir, so this registration is
+        // what promotes a custom install path (e.g. D:\VS2026\VS2026) back to L1.
+        registerOfficialInstallRoots(*core->policy, core->paths, nullptr);
         ProbeCollector collected = runAllProbers(core->paths, core->policy);
         ToolchainSnapshot snapshot;
         snapshot.createdAt = iso8601Now();

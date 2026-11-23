@@ -18,6 +18,7 @@
 
 #include "core/AtomicWriteInternal.hpp"
 #include "core/MappedFileLoader.hpp"
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 
 namespace npide {
@@ -308,7 +309,7 @@ void SessionManager::cleanOrphanDrafts(const std::vector<std::string>& keepIds) 
         if (!iterator->is_regular_file(entryError) || entryError) {
             continue;
         }
-        const std::string name = iterator->path().filename().string();
+        const std::string name = path::PathToUtf8(iterator->path().filename());
         if (str::EndsWith(name, ".draft")) {
             const bool referenced = std::find(keep.begin(), keep.end(), name) != keep.end();
             if (!referenced) {

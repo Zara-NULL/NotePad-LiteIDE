@@ -116,6 +116,61 @@ std::string_view foldQueryFor(LanguageId language) {
     }
 }
 
+// Batch/cmd files are line-oriented: a `:label` line starts a region that
+// lasts until the next label. The tree-sitter-batch grammar has no scope query
+// for labels, so the structure index is derived lexically (R2.4 / BR-09).
+std::vector<BreadcrumbTracker::Scope> batchLabelScopes(std::string_view text) {
+    struct Label {
+        std::uint32_t row = 0;
+        Size lineStart = 0;
+        std::string name;
+    };
+    std::vector<Label> labels;
+    std::uint32_t row = 0;
+    Size position = 0;
+    while (position <= text.size()) {
+        Size lineEnd = text.find('\n', position);
+        if (lineEnd == std::string_view::npos) lineEnd = text.size();
+        const std::string_view line = text.substr(position, lineEnd - position);
+        std::size_t cursor = 0;
+        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
+        if (cursor < line.size() && line[cursor] == ':') {
+            std::size_t end = cursor + 1;
+            while (end < line.size()) {
+                const char c = line[end];
+                const bool labelChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                       (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+                if (!labelChar) break;
+                ++end;
+            }
+            if (end > cursor + 1) {
+                labels.push_back(Label{row, position, std::string(line.substr(cursor + 1, end - cursor - 1))});
+            }
+        }
+        if (lineEnd == text.size()) break;
+        position = lineEnd + 1;
+        ++row;
+    }
+    std::vector<BreadcrumbTracker::Scope> scopes;
+    const std::uint32_t lastRow = row;
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        BreadcrumbTracker::Scope scope;
+        scope.kind = "label";
+        scope.label = labels[i].name;
+        scope.startRow = labels[i].row;
+        scope.startColumn = 0;
+        scope.startByte = labels[i].lineStart;
+        const bool hasNext = i + 1 < labels.size();
+        scope.endRow = hasNext ? (labels[i + 1].row > 0 ? labels[i + 1].row - 1 : 0) : lastRow;
+        scope.endByte = hasNext ? (labels[i + 1].lineStart > 0 ? labels[i + 1].lineStart - 1 : 0)
+                                : (text.empty() ? 0 : text.size() - 1);
+        if (scope.endByte < scope.startByte) scope.endByte = scope.startByte;
+        scope.level = 1;
+        scopes.push_back(std::move(scope));
+    }
+    return scopes;
+}
+
 bool isSpaceChar(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }
 
 std::string_view trimView(std::string_view text) {
@@ -590,6 +645,12 @@ void BreadcrumbTracker::build(const TsEngine& engine, const TsTree& tree, std::s
     impl_->built = true;
     if (!tree.valid() || language == LanguageId::PlainText) return;
 
+    if (language == LanguageId::Batch) {
+        impl_->scopes = batchLabelScopes(text);
+        if (includeFolds) buildFolds(engine, tree, text, language);
+        return;
+    }
+
     const std::string_view scopeQuery = scopeQueryFor(language);
     if (!scopeQuery.empty()) {
         const std::string cacheKey = "scopes:" + std::string(TsEngine::grammarToken(language) != nullptr
@@ -765,7 +826,16 @@ void BreadcrumbTracker::buildFolds(const TsEngine& engine, const TsTree& tree, s
             }
         }
     } else {
-        // Folds: custom queries for C/C++/Lua, generated folds query otherwise.
+        if (language == LanguageId::Batch) {
+        for (const Scope& scope : impl_->scopes) {
+            if (scope.endRow > scope.startRow) {
+                impl_->folds.push_back(FoldRegion{scope.startRow, scope.endRow});
+            }
+        }
+        return;
+    }
+
+    // Folds: custom queries for C/C++/Lua, generated folds query otherwise.
         const std::string_view foldQuery = foldQueryFor(language);
         if (!foldQuery.empty()) {
             const std::string cacheKey = "folds:" + std::string(TsEngine::grammarToken(language));

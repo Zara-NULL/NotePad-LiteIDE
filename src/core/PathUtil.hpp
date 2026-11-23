@@ -11,6 +11,12 @@ namespace npide::path {
 
 namespace fs = std::filesystem;
 
+// Deterministic, locale-independent UTF-8 conversions (NFR-06 / SR-07).
+// Business code must use these instead of path::string()/generic_string(),
+// which return the ANSI code page on Windows and corrupt non-ASCII paths.
+std::string PathToUtf8(const fs::path& path);
+fs::path PathFromUtf8(std::string_view utf8);
+
 // Normalizes separators to '\\' and removes redundant "." / trailing slashes.
 std::string Normalize(std::string_view path);
 

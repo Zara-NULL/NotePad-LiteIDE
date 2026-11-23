@@ -243,10 +243,10 @@ std::vector<VsInstance> discoverVsInstancesFromStaticLayout(const AppPaths& path
             std::filesystem::path(probe::widen(*value)) / "Microsoft Visual Studio";
         addCandidate(base, "Visual Studio");
         for (const std::filesystem::path& yearDirectory : probe::listSubdirectories(base)) {
-            addCandidate(yearDirectory, yearDirectory.filename().string());
+            addCandidate(yearDirectory, path::PathToUtf8(yearDirectory.filename()));
             for (const std::filesystem::path& editionDirectory :
                  probe::listSubdirectories(yearDirectory)) {
-                addCandidate(editionDirectory, editionDirectory.filename().string());
+                addCandidate(editionDirectory, path::PathToUtf8(editionDirectory.filename()));
             }
         }
     }
@@ -419,7 +419,7 @@ std::optional<WindowsSdkLayout> findWindowsSdk(const AppPaths& paths, TargetArch
     const std::vector<std::filesystem::path> versions =
         probe::listSubdirectories(layout.root / "Include");
     for (auto iterator = versions.rbegin(); iterator != versions.rend(); ++iterator) {
-        const std::string name = iterator->filename().string();
+        const std::string name = path::PathToUtf8(iterator->filename());
         if (name.rfind("10.", 0) != 0) {
             continue;
         }
@@ -443,6 +443,30 @@ std::optional<WindowsSdkLayout> findWindowsSdk(const AppPaths& paths, TargetArch
     appendExisting(&layout.binDirectories,
                    layout.root / "bin" / probe::widen(layout.version) / probe::widen(archName));
     return layout;
+}
+
+void registerOfficialInstallRoots(ToolchainTrustPolicy& policy, const AppPaths& paths,
+                                  std::vector<std::string>* warnings) {
+    (void)warnings;
+    // discoverVsInstances() already verified the Microsoft Authenticode signature
+    // of vswhere.exe (SB-C01) and, on failure, degraded to the read-only static
+    // layout / uninstall-registry scan. Every returned path is therefore a
+    // verified official install candidate.
+    const std::vector<VsInstance> instances = discoverVsInstances(paths, &policy, nullptr);
+    for (const VsInstance& instance : instances) {
+        if (instance.installationPath.empty()) {
+            continue;
+        }
+        // The security policy canonicalizes the root, refuses roots writable by
+        // Everyone/Users and then grants L1 to binaries below accepted roots.
+        std::string reason;
+        policy.addOfficialRoot(instance.installationPath, &reason);
+    }
+    // Windows Kits root comes from the read-only HKLM KitsRoot10 registry value.
+    if (const std::optional<WindowsSdkLayout> sdk = findWindowsSdk(paths);
+        sdk.has_value() && !sdk->root.empty()) {
+        policy.addOfficialRoot(sdk->root, nullptr);
+    }
 }
 
 std::vector<std::filesystem::path> officialInstallRoots(
@@ -539,7 +563,7 @@ void MsvcProber::probe(std::vector<ToolchainInfo>* out, std::vector<std::string>
         if (toolsDirectory.empty()) {
             continue;
         }
-        const std::string toolsVersion = toolsDirectory.filename().string();
+        const std::string toolsVersion = path::PathToUtf8(toolsDirectory.filename());
         const std::string vsLabel = vsShortLabel(instance);
         for (const HostTarget& hostTarget : kHostTargets) {
             const std::filesystem::path binDirectory =

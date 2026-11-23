@@ -66,16 +66,27 @@ void ImageAssets::draw(D2DContext& context, IconId id, const RectF& boxIn, D2D1_
         }
         case IconId::File:
         case IconId::FileCode: {
-            const RectF page = RectF::FromXYWH(px(0.26f), py(0.10f), w * 0.48f, h * 0.80f);
-            context.strokeRoundedRect(page, w * 0.06f, color, stroke);
-            context.drawLine({px(0.36f), py(0.34f)}, {px(0.64f), py(0.34f)}, color, stroke * 0.8f);
-            context.drawLine({px(0.36f), py(0.48f)}, {px(0.64f), py(0.48f)}, color, stroke * 0.8f);
+            // R1.5 / UI-DEF-05: explicit folded-page outline drawn in icon units
+            // (never a font glyph, never a scaled-fill shape).
+            const float outline = stroke * 0.72f;
+            context.drawLine({px(0.28f), py(0.12f)}, {px(0.62f), py(0.12f)}, color, outline);
+            context.drawLine({px(0.62f), py(0.12f)}, {px(0.74f), py(0.26f)}, color, outline);
+            context.drawLine({px(0.74f), py(0.26f)}, {px(0.74f), py(0.88f)}, color, outline);
+            context.drawLine({px(0.74f), py(0.88f)}, {px(0.28f), py(0.88f)}, color, outline);
+            context.drawLine({px(0.28f), py(0.88f)}, {px(0.28f), py(0.12f)}, color, outline);
+            // Folded corner.
+            context.drawLine({px(0.62f), py(0.12f)}, {px(0.62f), py(0.26f)}, color, outline);
+            context.drawLine({px(0.62f), py(0.26f)}, {px(0.74f), py(0.26f)}, color, outline);
             if (id == IconId::FileCode) {
-                context.drawLine({px(0.36f), py(0.64f)}, {px(0.44f), py(0.72f)}, color, stroke);
-                context.drawLine({px(0.52f), py(0.64f)}, {px(0.44f), py(0.72f)}, color, stroke);
+                // "</>" chevrons make the file type unambiguous.
+                context.drawLine({px(0.38f), py(0.50f)}, {px(0.47f), py(0.60f)}, color, outline);
+                context.drawLine({px(0.38f), py(0.70f)}, {px(0.47f), py(0.60f)}, color, outline);
+                context.drawLine({px(0.64f), py(0.50f)}, {px(0.55f), py(0.60f)}, color, outline);
+                context.drawLine({px(0.64f), py(0.70f)}, {px(0.55f), py(0.60f)}, color, outline);
             } else {
-                context.drawLine({px(0.36f), py(0.64f)}, {px(0.56f), py(0.64f)}, color,
-                                 stroke * 0.8f);
+                context.drawLine({px(0.36f), py(0.50f)}, {px(0.64f), py(0.50f)}, color, outline);
+                context.drawLine({px(0.36f), py(0.64f)}, {px(0.64f), py(0.64f)}, color, outline);
+                context.drawLine({px(0.36f), py(0.78f)}, {px(0.54f), py(0.78f)}, color, outline);
             }
             break;
         }

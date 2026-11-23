@@ -143,19 +143,12 @@ void MainWindow::bindCommands() {
     CommandController& c = commands_;
     c.bind(Command::NewFile, [this]() { newDocument(); });
     c.bind(Command::NewWindow, [this]() {
-        wchar_t exePath[MAX_PATH * 2]{};
-        if (::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath))) == 0) {
-            return;
-        }
-        std::wstring commandLine = std::wstring(L"\"") + exePath + L"\" -n";
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        const BOOL ok = ::CreateProcessW(exePath, commandLine.data(), nullptr, nullptr, FALSE, 0,
-                                         nullptr, nullptr, &startup, &process);
-        if (ok) {
-            ::CloseHandle(process.hThread);
-            ::CloseHandle(process.hProcess);
+        // R1.6 / UI-DEF-06: long-path safe executable resolution and canonical
+        // argument escaping live in launchDetachedInstance (platform helper
+        // based until ProcessRunner::launchDetached is available).
+        std::string launchError;
+        if (!launchDetachedInstance({"--new-window"}, &launchError)) {
+            setTransientMessage("新建窗口失败: " + launchError);
         }
     });
     c.bind(Command::OpenFile, [this]() {
@@ -171,6 +164,7 @@ void MainWindow::bindCommands() {
         projectScanned_ = false;
         sidebarVisible_ = false;
         fileTree_.clear();
+        fileTreeLoaded_ = false;
         updateTrustBanner();
         updateStatusBar();
         relayoutAndPaint();
@@ -581,7 +575,7 @@ void MainWindow::showCommandPalette() { setTransientMessage("命令面板暂未�
 
 void MainWindow::toggleSidebar() {
     sidebarVisible_ = !sidebarVisible_;
-    if (sidebarVisible_ && !workspaceRoot_.empty()) fileTree_.setRoot(workspaceRoot_);
+    if (sidebarVisible_) ensureFileTreeLoaded();
     services_->settings.showFileTree = sidebarVisible_;
     saveSettings();
     relayoutAndPaint();
@@ -647,9 +641,10 @@ void MainWindow::updateStatusBar() {
         state.readOnly = tab->document->readOnly();
         state.degraded = tab->readOnlyLarge;
         if (services_->diagnostics && !tab->document->isUntitled()) {
-            state.errorCount = services_->diagnostics->errorCount(tab->document->path().string());
-            state.warningCount =
-                services_->diagnostics->warningCount(tab->document->path().string());
+            state.errorCount = services_->diagnostics->errorCount(
+                npide::path::PathToUtf8(tab->document->path()));
+            state.warningCount = services_->diagnostics->warningCount(
+                npide::path::PathToUtf8(tab->document->path()));
         }
         state.indent = services_->settings.editor.insertSpaces
                            ? "空格: " + std::to_string(services_->settings.editor.tabSize)
@@ -821,26 +816,39 @@ void MainWindow::rebuildBreadcrumbs() {
         return;
     }
     std::vector<BreadcrumbSegment> pathSegments;
-    const std::filesystem::path filePath = tab->document->path();
-    std::filesystem::path relative = filePath;
-    if (!workspaceRoot_.empty() && !tab->document->isUntitled()) {
-        std::error_code ec;
-        const std::filesystem::path candidate = std::filesystem::relative(filePath, workspaceRoot_, ec);
-        if (!ec && !candidate.empty() && candidate.native().find(L"..") == std::wstring::npos) {
-            relative = candidate;
-        }
-    }
     int index = 0;
-    if (!workspaceRoot_.empty()) {
-        std::string rootName = workspaceRoot_.filename().string();
-        if (rootName.empty()) rootName = workspaceRoot_.string();
-        pathSegments.push_back(BreadcrumbSegment{rootName, "root", false, index++});
+    const std::filesystem::path filePath = tab->document->path();
+    std::error_code relativeError;
+    std::filesystem::path workspaceRelative;
+    bool insideWorkspace = false;
+    if (!tab->document->isUntitled() && !workspaceRoot_.empty()) {
+        workspaceRelative = std::filesystem::relative(filePath, workspaceRoot_, relativeError);
+        insideWorkspace = !relativeError && !workspaceRelative.empty() &&
+                          workspaceRelative.native().find(L"..") == std::wstring::npos;
     }
-    if (!tab->document->isUntitled()) {
-        std::filesystem::path accumulator;
-        for (const auto& part : relative) {
-            const std::string name = part.string();
+    if (insideWorkspace) {
+        // Workspace mode: workspace folder name followed by the relative path.
+        std::string rootName = npide::path::PathToUtf8(workspaceRoot_.filename());
+        if (rootName.empty()) rootName = npide::path::PathToUtf8(workspaceRoot_);
+        pathSegments.push_back(BreadcrumbSegment{rootName, "root", false, index++});
+        for (const auto& part : workspaceRelative) {
+            const std::string name = npide::path::PathToUtf8(part);
             if (name.empty()) continue;
+            pathSegments.push_back(BreadcrumbSegment{name, "file", false, index++});
+        }
+    } else if (!tab->document->isUntitled()) {
+        // Single-file mode: emit the drive/UNC root as ONE segment ("C:\")
+        // instead of the redundant "C:" + "\\" pair (UI-DEF-05 / BR-05).
+        const std::filesystem::path rootPath = filePath.root_path();
+        std::string rootLabel = npide::path::PathToUtf8(rootPath);
+        if (rootLabel.empty()) rootLabel = npide::path::PathToUtf8(filePath);
+        pathSegments.push_back(BreadcrumbSegment{rootLabel, "root", false, index++});
+        std::error_code ec;
+        std::filesystem::path relative = filePath.lexically_relative(rootPath);
+        if (relative.empty()) relative = filePath.filename();
+        for (const auto& part : relative) {
+            const std::string name = npide::path::PathToUtf8(part);
+            if (name.empty() || name == ".") continue;
             pathSegments.push_back(BreadcrumbSegment{name, "file", false, index++});
         }
     } else {
@@ -876,7 +884,7 @@ void MainWindow::onBreadcrumbPathClicked(int pathIndex) {
     const PointF dipAnchor{static_cast<float>(anchor.x) / scale(),
                            static_cast<float>(anchor.y) / scale()};
     quickJump_.show(QuickJumpPopup::Mode::PathJump, std::move(items), dipAnchor,
-                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                    popupWorkAreaDip());
     invalidateAll();
 }
 
@@ -888,7 +896,7 @@ void MainWindow::onBreadcrumbSymbolClicked(int symbolIndex) {
     const PointF dipAnchor{static_cast<float>(anchor.x) / scale(),
                            static_cast<float>(anchor.y) / scale()};
     quickJump_.show(QuickJumpPopup::Mode::Outline, std::move(items), dipAnchor,
-                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                    popupWorkAreaDip());
     invalidateAll();
 }
 
@@ -914,12 +922,12 @@ std::vector<PopupItem> MainWindow::buildPathPopupItems(int pathIndex) {
         const bool dirA = a.is_directory(ecA);
         const bool dirB = b.is_directory(ecB);
         if (dirA != dirB) return dirA;
-        return str::ToLowerAscii(a.path().filename().string()) <
-               str::ToLowerAscii(b.path().filename().string());
+        return str::ToLowerAscii(npide::path::PathToUtf8(a.path().filename())) <
+               str::ToLowerAscii(npide::path::PathToUtf8(b.path().filename()));
     });
     for (const auto& entry : entries) {
         PopupItem item;
-        item.label = entry.path().filename().string();
+        item.label = npide::path::PathToUtf8(entry.path().filename());
         item.file = entry.path();
         std::error_code dirError;
         item.isDirectory = entry.is_directory(dirError);
@@ -948,7 +956,7 @@ std::vector<PopupItem> MainWindow::buildOutlineItems() {
         }
     }
     if (items.empty() && services_->symbolIndex != nullptr && !file.empty()) {
-        for (const auto& symbol : services_->symbolIndex->outlineFor(file.string())) {
+        for (const auto& symbol : services_->symbolIndex->outlineFor(npide::path::PathToUtf8(file))) {
             PopupItem item;
             item.label = symbol.name;
             item.kind = symbol.kind;
@@ -970,7 +978,7 @@ void MainWindow::showOutlinePopup() {
     const PointF anchor{breadcrumbRect_.left + 20.0f,
                         breadcrumbRect_.empty() ? menuRect_.bottom : breadcrumbRect_.bottom};
     quickJump_.show(QuickJumpPopup::Mode::Outline, std::move(items), anchor,
-                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                    popupWorkAreaDip());
     invalidateAll();
 }
 
@@ -1001,7 +1009,7 @@ void MainWindow::showQuickOpenPopup() {
             it.disable_recursion_pending();
             continue;
         }
-        const std::string name = it->path().filename().string();
+        const std::string name = npide::path::PathToUtf8(it->path().filename());
         if (name.empty() || name[0] == '.') {
             std::error_code dirError;
             if (it->is_directory(dirError)) it.disable_recursion_pending();
@@ -1024,7 +1032,8 @@ void MainWindow::showQuickOpenPopup() {
         item.file = it->path();
         item.kind = "file";
         std::error_code relError;
-        item.detail = std::filesystem::relative(it->path(), root, relError).parent_path().string();
+        item.detail = npide::path::PathToUtf8(
+            std::filesystem::relative(it->path(), root, relError).parent_path());
         items.push_back(std::move(item));
         ++count;
     }
@@ -1034,7 +1043,7 @@ void MainWindow::showQuickOpenPopup() {
     }
     const PointF anchor{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f};
     quickJump_.show(QuickJumpPopup::Mode::QuickOpen, std::move(items), anchor,
-                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                    popupWorkAreaDip());
     invalidateAll();
 }
 
@@ -1059,7 +1068,7 @@ void MainWindow::showWorkspaceSymbolPopup() {
     }
     const PointF anchor{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f};
     quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items), anchor,
-                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                    popupWorkAreaDip());
     invalidateAll();
 }
 
@@ -1308,11 +1317,11 @@ void MainWindow::triggerCompletion(Size offset, bool explicitRequest) {
         intelliSense_.setItems(std::move(localItems));
     } else {
         intelliSense_.show(std::move(localItems), editor_.caretRect(),
-                           RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                           popupWorkAreaDip());
     }
     // Semantic road: merge LSP candidates asynchronously into the open popup.
     if (services_->lsp != nullptr && !options_.safeMode && !tab->document->isUntitled() &&
-        lspOpenedFiles_.count(tab->document->path().string()) != 0) {
+        lspOpenedFiles_.count(npide::path::PathToUtf8(tab->document->path())) != 0) {
         services_->lsp->requestCompletion(
             tab->document->path(), offset,
             [this, offset, localCopy](std::vector<CompletionItem> lspItems) {
@@ -1348,7 +1357,7 @@ std::vector<Diagnostic> MainWindow::activeDiagnostics() {
     if (!services_->diagnostics) return {};
     TabState* tab = activeTab();
     if (tab == nullptr || !tab->document || tab->document->isUntitled()) return {};
-    return services_->diagnostics->forFile(tab->document->path().string());
+    return services_->diagnostics->forFile(npide::path::PathToUtf8(tab->document->path()));
 }
 
 void MainWindow::publishSyntaxDiagnostics() {
@@ -1382,7 +1391,7 @@ void MainWindow::publishBuildDiagnostics(std::vector<ProblemRow> problems) {
         if (fsPath.is_relative() && !workspaceRoot_.empty()) {
             fsPath = workspaceRoot_ / fsPath;
         }
-        path = npide::path::CanonicalExisting(fsPath.string());
+        path = npide::path::CanonicalExisting(npide::path::PathToUtf8(fsPath));
         services_->diagnostics->replace("cl.exe", path, list);
     }
     updateTabStrip();
@@ -1451,7 +1460,7 @@ void MainWindow::startBuild(bool runAfter) {
             event.timedOut = state.timedOut;
             event.durationMs = state.durationMs;
             event.banner = state.toolchainBanner;
-            event.text = state.outputExecutable.string();
+            event.text = npide::path::PathToUtf8(state.outputExecutable);
             queueBuildEvent(std::move(event));
         },
         &error);
@@ -1713,7 +1722,7 @@ void MainWindow::findReferences() {
             }
             quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items),
                             PointF{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f},
-                            RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+                            popupWorkAreaDip());
             invalidateAll();
             return;
         }

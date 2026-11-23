@@ -7,7 +7,8 @@
 | 审计类型 | 只读静态审计（未修改任何源码/CMake/测试；本报告是本轮唯一新增产物之一） |
 | 审计基线 | `SEC-NPIDE-001`（安全边界说明 v1.1）`RED-01`～`RED-12`、`SB-L/O/C/I/D/P`、`SG-0`～`SG-5`、`SV-01`～`SV-14` |
 | 审计时间 | 2026-11-23（Asia/Hong_Kong） |
-| 审计结论 | **未发现 RED-01～RED-12 中任何"一票否决"级确定性违规**；发现 **2 项 SG-4/SG-5 必须整改的控制项偏离**（SB-D01 预览、SB-I03 QuickOpen 环路保护）和 1 项 SBOM 许可证元数据错误，见 [§10](#10-发现的问题与整改建议)。静态扫描层面：零 `cmd/system/ShellExecute/popen`、零网络 API、零注册表/环境变量写入、零 System32/IFEO 写入。 |
+| 复核版本 | **v1.0.1 整改复核**（2026-11-23）：原 2 项 SG-4/SG-5 控制项偏离、SBOM 许可证元数据与 LSP/路径/懒加载整改已闭环，逐项结论与证据见 §16 |
+| 审计结论 | **未发现 RED-01～RED-12 中任何"一票否决"级确定性违规**；v1.0 发现的 **2 项 SG-4/SG-5 控制项偏离**（SB-D01 预览、SB-I03 QuickOpen 环路保护）与 SBOM 许可证元数据错误已在 **v1.0.1 修复**（§16）。静态扫描层面：零 `cmd/system/ShellExecute/popen`、零网络 API、零注册表/环境变量写入、零 System32/IFEO 写入。 |
 
 > 说明：本报告结论来自源码与仓库产物的静态证据，不能替代运行时对抗测试（`SV-*` 实机/抓包/进程树/PE 检查）。凡依赖运行期或人工判断的条目均标注 **需人工确认**，清单见 [§12](#12-需人工确认清单)。
 
@@ -78,9 +79,9 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 | `RED-02` 系统 notepad / IFEO | **PASS** | 全仓库无 `notepad.exe`/`Image File Execution Options` 写入；`tools/audit_security.ps1:33-35,61-62` 仅**读取** notepad 哈希与 IFEO 做前后对比 |
 | `RED-03` 全局环境/注册表/代理 | **PASS** | 无 `SetEnvironmentVariable`/`RegSetValue`；注册表仅 `RegistryQuery.cpp:38,205` 只读；无系统代理写入 |
 | `RED-04` 工作区/相对/TEMP/UNC 自动执行 | **PASS** | `ToolchainTrustPolicy.cpp:382-453` L3 拒绝（相对路径/UNC/工作区/别名解析后工作区/TEMP/Desktop/Downloads/可移动/网络盘）；Prober 全部 `if (!verdict.autoProbeAllowed) continue/skip`（`ClangGccProber.cpp:246`、`BuildToolProber.cpp:324`、`MsvcProber.cpp:145-146,279-281`）；`tests/security/sv_02_fake_compiler.cpp`、`sv_05_untrusted_workspace.cpp` |
-| `RED-05` Shell/命令拼接 | **PASS** | 0 处 shell/system；`ProcessRunner.cpp:327-330` 传 `executableWide` 为 `lpApplicationName`，`buildCommandLine` 按 `CommandLineToArgvW` 规则逐参数转义（`ProcessRunner.cpp:501-543`，`tests/unit/platform_process_test.cpp:293` 回环校验）；`MainWindowCommands.cpp:103` 只重启自身 exe（路径取 `GetModuleFileNameW`，无用户可控路径） |
-| `RED-06` 不可信 CWD 引发 DLL 劫持 | **PASS** | 探针 CWD=专属空目录（`ProbeUtil.cpp:600-609`，回退工具链 bin）；快照采集/构建 CWD=构建缓存目录（`BuildManager.cpp:495,568`、`BuildEnvBuilder.cpp:422`）；LSP CWD=服务器 exe 目录（`LspClient.cpp:370-371`）；均非工作区根 |
-| `RED-07` 未信任工作区自执行 | **PASS** | 受限态：不启动 LSP（`MainWindowDocuments.cpp:179-182,208-217`）、不启动符号索引（同文件 `176-178`）、构建需弹窗显式信任（`MainWindowCommands.cpp:1302-1309`）；无读取/执行 `.clangd`/`tasks.json`/CMakePresets 的代码（仓库 grep 无此类解析/执行）；`tests/security/sv_05_untrusted_workspace.cpp` |
+| `RED-05` Shell/命令拼接 | **PASS** | 0 处 shell/system；`ProcessRunner.cpp:437-440` 传 `executableWide` 为 `lpApplicationName`，`buildCommandLine` 按 `CommandLineToArgvW` 规则逐参数转义（`ProcessRunner.cpp:657-696`，`tests/unit/platform_process_test.cpp:293` 回环校验）；`MainWindowCommands.cpp:103` 只重启自身 exe（路径取 `GetModuleFileNameW`，无用户可控路径） |
+| `RED-06` 不可信 CWD 引发 DLL 劫持 | **PASS** | 探针 CWD=专属空目录（`ProbeUtil.cpp:600-609`，回退工具链 bin）；快照采集/构建 CWD=构建缓存目录（`BuildManager.cpp:495,568`、`BuildEnvBuilder.cpp:422`）；LSP CWD=服务器 exe 目录（`LspClient.cpp:435-436`）；`ProcessRunner` 对不存在的 CWD 直接拒绝启动（`ProcessRunner.cpp:278-283`）；均非工作区根 |
+| `RED-07` 未信任工作区自执行 | **PASS** | 受限态：不启动 LSP（`MainWindowDocuments.cpp:188,224-230,297,315`）、不启动符号索引（`MainWindowDocuments.cpp:796`）、构建需弹窗显式信任（`MainWindowCommands.cpp` 构建前 `workspaceTrusted()` 判定）；v1.0.1 中 `discoverAsync` 已接线（`MainWindow.cpp:460`）但仍受 L1/L2 与信任态约束；无读取/执行 `.clangd`/`tasks.json`/CMakePresets 的代码（仓库 grep 无此类解析/执行）；`tests/security/sv_05_untrusted_workspace.cpp` |
 | `RED-08` 探测无上界/软链环路 | **PASS（含 1 项 UI 整改）** | 上界 `limits::kMaxProjectRootDepth=5`（`Limits.hpp:26`）在 `ProjectRootSniffer.cpp:241-246` 强制；盘符/用户根/TEMP/Desktop/Downloads 硬止步（`ProjectRootSniffer.cpp:291-304`、`PathSanitizer.cpp:198-227`）；索引/搜索/嗅探均用 `PathSanitizer::fileIdentity`+`CycleGuard`（`PathSanitizer.cpp:388-428`；`SearchEngine.cpp:611-628`；`WorkspaceSymbolIndex.cpp:291-311`；`ProjectRootSniffer.cpp:241`）。**例外**：QuickOpen UI 遍历未加环路保护 → 见 §10 P0-2 |
 | `RED-09` 大文件/畸形输入抗 DoS | **PASS（静态）** | 常量与引用：`Limits.hpp:11-15,26-29`；`TextDocument.cpp:232` 加载上限；`MainWindowDocuments.cpp:124-128` 大文件只读/降级；`DocumentAnalyzer.cpp:705-707,777-800,838-844`（20 MB/50 万行/100 KB 单行/256 层/40 ms 预算）；`TsEngine.cpp:426,466` `ts_parser_set_cancellation_flag`；索引上限 `WorkspaceSymbolIndex.cpp:320`；解析炸弹测试 `tests/unit/intel_tsengine.cpp`。ASan/Fuzz 运行未执行 → §12 |
 | `RED-10` 静默改写/无 Undo | **PASS（含 1 项预览整改）** | L1 仅在用户显式触发（Ctrl+.，`MainWindowCommands.cpp:991`）后调用 `quickFixesFor`；应用经 `applyEdits(edits, true)` 单 Undo 组（`MainWindowCommands.cpp:1022`；L0 见 `EditorViewport.cpp:1048,1295-1370`）；`AutoFixEngine.cpp:639` 对 JSON 格式化置 `requiresPreview=true`。**但预览流程未实现** → §10 P0-1 |
@@ -135,12 +136,12 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 
 | 控制项 | 结论 | 证据 / 说明 |
 |---|---|---|
-| `SB-C01` 三级路径信任 | **PASS（附 1 项人工确认）** | `ToolchainTrustPolicy.cpp:382-453` 完整三级分类：相对/UNC/工作区（词法+`CanonicalExisting` 解析双向检查，`:405-411`）/TEMP/Desktop/Downloads/可移动网络盘 → L3 拒绝（`:413-421`）；L1=`ProgramFiles/SystemRoot/Windows Kits/LLVM/VS`（`buildContext:278-306`）；L2=受控用户根+清洗 PATH+ACL 非 Everyone/Users 可写（`:199-228,434-449`）。**未实现 Authenticode 签名校验**（全仓库无 `WinVerifyTrust`），vswhere 仅靠 L1 路径+ACL → §12 人工确认 |
+| `SB-C01` 三级路径信任 | **PASS（v1.0.1：已补 Authenticode 校验，见 §16.1）** | `ToolchainTrustPolicy.cpp:382-453` 完整三级分类：相对/UNC/工作区（词法+`CanonicalExisting` 解析双向检查，`:405-411`）/TEMP/Desktop/Downloads/可移动网络盘 → L3 拒绝（`:413-421`）；L1=`ProgramFiles/SystemRoot/Windows Kits/LLVM/VS`（`buildContext:278-306`）；L2=受控用户根+清洗 PATH+ACL 非 Everyone/Users 可写（`:199-228,434-449`）。**v1.0.1 已实现 Authenticode 校验**：`ToolchainTrustPolicy.cpp:387-440` 对 vswhere/L1 工具链执行 `WinVerifyTrust`（离线缓存策略）；分类主体在 `:652-742`，L2 ACL 在 `:744-800` |
 | `SB-C02` 探针参数白名单/超时 | **PASS** | 探针只跑只读版本参数：vswhere `-all -products * -format json -utf8`（`MsvcProber.cpp:150-151`）、clang/gcc `--version/-dumpversion/-dumpmachine`（`ClangGccProber.cpp:257-300`）、通用工具 `--version`（`BuildToolProber.cpp:332-340`）；单次超时 `limits::kProbeTimeoutMs=3000`（`Limits.hpp:33`，调用处均传入）；另校验 PE 镜像（`ProbeUtil.cpp:623-628`）；无 `-e`/脚本执行 |
 | `SB-C03` vcvars 采集沙箱化 | **超规格满足** | 设计为"不执行 vcvars"，直接用已探测 VS/SDK 布局**合成**环境（`BuildEnvBuilder.cpp:4-9`；`captureMsvcEnvironment` 仅调用 `synthesizeMsvcEnvironment`，`:340-348`）；因此无 `.bat` 执行面 |
 | `SB-C04` 隔离 CWD | **PASS** | 探针 `ProbeUtil.cpp:600-609` 优先 `%LOCALAPPDATA%\...\EmptySandbox`，回退工具链 bin；`TEMP/TMP` 重定向进沙箱（`:637-641`）；构建 CWD=构建缓存目录（`BuildManager.cpp:495,568`）；快照采集 CWD=bin 目录（`BuildManager.cpp:260`）；LSP CWD=服务器目录（`LspClient.cpp:370-371`） |
 | `SB-C05` 零 Shell + 严格转义 | **PASS** | 唯一通用执行器是 `ProcessRunner`：`CreateProcessW(executableWide, commandLine, …)` 显式 `lpApplicationName`（`:327-330`）；参数按 `CommandLineToArgvW` 规则转义（`:501-543`）；`Quote`/环境块单测（`tests/unit/platform_process_test.cpp:293-320`）；全仓库 0 处 `system/ShellExecute/popen` |
-| `SB-C06` Job Object 树杀/限额 | **PASS（1 处降级保留）** | `CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（`ProcessRunner.cpp:161-178`），`CREATE_SUSPENDED` 启动→绑定→`ResumeThread`（`:319,343-351`）；内存上限 `JOB_OBJECT_LIMIT_PROCESS_MEMORY`（构建 4096 MB，LSP 1536 MB）；嵌套 Job 拒绝绑定时保留运行而不失败（`:343-350` 注释明确），属可接受降级（Win8+ 嵌套 Job 通常可绑定）；整树清理单测 `platform_process_test.cpp:643` |
+| `SB-C06` Job Object 树杀/限额 | **PASS（v1.0.1：句柄白名单 + 嵌套 Job 重试 + requireJobObject 强拒，见 §16.1）** | `CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（`ProcessRunner.cpp:163-178`），`CREATE_SUSPENDED`→`AssignProcessToJobObject`→`ResumeThread`；v1.0.1 增加 **`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单**（`:181-216`，仅继承本进程刚建的三根管道）、嵌套 Job 失败时 `CREATE_BREAKAWAY_FROM_JOB` 重试（`:242,501-515`）与 `requireJobObject` 失败即拒（`:454-476`）；内存上限 `JOB_OBJECT_LIMIT_PROCESS_MEMORY`（构建 4096 MB，LSP 1536 MB）；整树清理单测 `platform_process_test.cpp:643` |
 | `SB-C07` 缓存防篡改失效 | **PASS** | 快照记录指纹（size+lastWrite+fileVersion，`ProbeUtil.cpp:109-139`），加载前 `ToolchainCache::validate` 逐工具链比对，缺失/变更即失效（`ToolchainCache.cpp:373-417`）；环境快照同样按 fingerprint 校验（`:455-485`） |
 
 ---
@@ -151,9 +152,9 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 |---|---|---|
 | `SB-I01` Workspace Trust 双态 | **PASS** | 状态机 `WorkspaceTrust.cpp:181-203`（受限态全能力关闭）；信任列表规范路径持久化（`:99-166`，canonical+lower）；继承子目录（`:168-179`）；UI 受限横幅（`MainWindowDocuments.cpp:687-688`）与显式信任命令（`MainWindowCommands.cpp:395,668-673`）；受限态不启动 LSP/索引/构建（见 RED-07 证据）；`tests/security/sv_05_untrusted_workspace.cpp`、`tests/unit/sec_workspace_trust.cpp` |
 | `SB-I02` 向上嗅探硬边界 | **PASS** | ≤5 层（`ProjectRootSniffer.cpp:244`，常量 `Limits.hpp:26`）；盘符根/环境边界含 `USERPROFILE/SystemRoot/ProgramFiles/APPDATA/TEMP/Desktop/Downloads`（`ProjectRootSniffer.cpp:75-95,291-304`）；无"整盘/桌面当项目"的路径；`tests/unit/intel_sniffer.cpp` 覆盖 5 层、边界、TEMP 止步 |
-| `SB-I03` 黑名单与环路熔断 | **PASS（含 1 项 UI 整改）** | 黑名单 13 项（.git/node_modules/target/build/.vs/__pycache__/.ssh/.gnupg/…，`PathSanitizer.cpp:337-357`）；唯一文件 ID `(dwVolumeSerialNumber, nFileIndexHigh/Low)` 取 `GetFileInformationByHandle`（`:388-415`）；`CycleGuard.visit`（`:417-428`）用于 `SearchEngine.cpp:611-628`、`WorkspaceSymbolIndex.cpp:291-311`、`ProjectRootSniffer.cpp:241`；二进制跳过（`SearchEngine.cpp:654`）。**例外**：QuickOpen UI 遍历 → §10 P0-2 |
+| `SB-I03` 黑名单与环路熔断 | **PASS（v1.0.1 已含 QuickOpen 环路保护）** | 黑名单 13 项（.git/node_modules/target/build/.vs/__pycache__/.ssh/.gnupg/…，`PathSanitizer.cpp:337-357`）；唯一文件 ID `(dwVolumeSerialNumber, nFileIndexHigh/Low)` 取 `GetFileInformationByHandle`（`:388-415`）；`CycleGuard.visit`（`:417-428`）用于 `SearchEngine.cpp:611-628`、`WorkspaceSymbolIndex.cpp:291-311`、`ProjectRootSniffer.cpp:241`；二进制跳过（`SearchEngine.cpp:654`）。QuickOpen UI 遍历已接入 `PathSanitizer::CycleGuard`（`MainWindowCommands.cpp:997-998`），P0-2 闭环（§16） |
 | `SB-I04` 只读静态解析 | **PASS** | `ContextDependencyResolver` 仅文本/JSON 解析（CMakeLists include、compile_commands.json、Lua 路径、virtual JSON），不包含/调用 ProcessRunner（`intelligence/ContextDependencyResolver.cpp` 全文件无进程 API）；工程配置无"自动执行"路径；`.clangd`/`.luarc.json` 仅作为识别标记/语法高亮关联（`LanguageRegistry.cpp:162`、`ProjectRootSniffer.cpp:48`），无加载执行 |
-| `SB-I05` LSP 安全沙箱与熔断 | **PASS（附集成说明）** | ①仅从 L1（无工作区上下文时）/已信任 L2 启动（`LspManager.cpp:179-186,300-316`；`ToolchainTrustPolicy::classify`）；工作区伪装 exe 为 L3 被拒；②仅 stdio 匿名管道，无 socket/listen（`LspClient.cpp` 全文）；③Job Object + 内存软限 1536 MB（`LspManager.cpp:315`、`LspClient.cpp:380-381`）+ 60 s 内 3 次异常熔断（`LspClient.cpp:320-341`，常量 `Limits.hpp:42-43`）；④受限态根本不启动 LSP（`MainWindowDocuments.cpp:179-182,208-217`），因此 `runtime.plugin`/`.clangd` 自定义配置在受限态无执行路径；**注意**：`LspManager::discoverAsync` 当前无调用点（LSP 链路未接线，见 §10 P1-2），且 clangd 未显式传 `--enable-config=false`（trusted 态下读取工作区 `.clangd` 属 SB-I01 允许行为，但仍建议集成时加硬开关并做 SV-03/05 回归） |
+| `SB-I05` LSP 安全沙箱与熔断 | **PASS（v1.0.1：VULN-05 闭环，见 §16.2）** | **v1.0.1 已修复 VULN-05**：①`LspManager::addServerIfTrusted` 允许 `autoProbeAllowed` 的 L1 与 **ACL 安全的 L2**（`LspManager.cpp:201-227`，L2 标 `[L2]`），`discoverAsync` 已在 `MainWindow.cpp:460` 接线；②LuaLS 配置强制 `"runtime.plugin": ""`（`LspManager.cpp:121-151` 删除项目可执行扩展项并在 `Lua.runtime.plugin`/嵌套形式覆盖；`ContextDependencyResolver.cpp:527-528` 在 virtual `.luarc.json` 中强制空插件），受限态另下发 `workspace.useGitIgnore=true`（`LspManager.cpp:146-148`）；③仅 stdio 匿名管道、无 socket/listen；④Job Object + 内存软限 1536 MB（`LspClient.cpp:445-446`）+ 60 s 内 3 次异常熔断（`LspClient.cpp:385-395`）；⑤受限态不启动 LSP（`MainWindowDocuments.cpp:188,224-230,297,315`）；v1.0.1 新增 RAC-04 回归 `intel_hardening.cpp`（恶意 `.luarc.json` 被覆盖）与 L2 发现用例（`intel_lsp_client.cpp` 的 `[l2]`），真实 LuaLS 冒烟见 `intel_lsp_real.cpp`（服务器不可用时 SKIP） |
 
 ---
 
@@ -161,7 +162,7 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 
 | 控制项 | 结论 | 证据 / 说明 |
 |---|---|---|
-| `SB-D01` L0/L1 分级与 Undo | **FAIL（预览缺失，其他 PASS）** | L0 仅在按键事件返回 `MicroEdit`（`AutoFixEngine.cpp:246-332`），应用为单 Undo 组（`EditorViewport.cpp:1048,1295-1370`）；L1 必须显式触发（`MainWindowCommands.cpp:991-1001`）且 `applyEdits(..., true)` 单组（`:1022`）；多行 JSON 格式化标记 `requiresPreview=true`（`AutoFixEngine.cpp:639`）。**缺陷**：UI 只显示"(需预览)"文案，未真正弹差异预览即应用（`MainWindowCommands.cpp:1010-1022`）→ §10 P0-1 |
+| `SB-D01` L0/L1 分级与 Undo | **PASS（v1.0.1：差异预览已补齐，见 §16.1）** | L0 仅在按键事件返回 `MicroEdit`（`AutoFixEngine.cpp:246-332`），应用为单 Undo 组（`EditorViewport.cpp:1048,1295-1370`）；L1 必须显式触发（`MainWindowCommands.cpp:991-1001`）且 `applyEdits(..., true)` 单组（`:1022`）；多行 JSON 格式化标记 `requiresPreview=true`（`AutoFixEngine.cpp:639`）。**v1.0.1 已修复**：`fix.requiresPreview` 的改动先经 `BuildQuickFixPreview`（`MainWindowCommands.cpp:87-129`）弹差异预览确认（`MainWindowCommands.cpp:1106-1117`）后才以单 Undo 组应用 |
 | `SB-D02` 原子写盘/属性保护 | **PASS** | 同目录隐藏临时文件 `CREATE_NEW`（`AtomicFileWriter.cpp:140-158`）→ `FlushFileBuffers`（`:162-164`）→ 保留属性/时间戳/安全描述符（`:165-181`）→ `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)`（`:190-196`）；只读文件拒绝覆盖（`:120-127`）；失败不动原文件（`:184-196` + `TextDocument.cpp:750-756`）；保存保留 BOM/编码/EOL（`TextDocument.cpp:719-782`）；写后清理隐藏/临时属性（`:758-764`） |
 | `SB-D03` 熔断阈值 | **PASS（静态）** | 20 MB / 50 万行 / 单行 100 KB / 深度 256 / 解析预算 40 ms / 索引 30,000（`Limits.hpp:11-15,26-29`）；引用点见 RED-09；降级原因回传 UI（`AnalysisResult.degraded/degradationReason`，`MainWindowDocuments.cpp:124-128`）；工作区搜索上限（`SearchEngine.cpp:618,631`）。运行时 100 MB/1 MB 单行/1000 层样本压测与 ASan 不在本轮范围 → §12 |
 | `SB-D04` 路径校验 | **PASS** | `PathSanitizer::validateOpenPath`（`:250-334`）：NUL 截断、控制字符、Win32 非法字符、ADS `:`、保留设备名逐组件、`\\?\` 长路径规范化；用于打开文件/文件夹/另存/拖放路径（`MainWindowDocuments.cpp:101,157`；`TextDocument.cpp:704`）；`tests/unit/sec_path.cpp` 覆盖 |
@@ -174,7 +175,7 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 | 控制项 | 结论 | 证据 / 说明 |
 |---|---|---|
 | `SB-P01` 100% 离线零遥测 | **PASS（静态）** | 0 网络 API（src/third_party）；LSP 仅 stdio；无更新检查/遥测代码（grep `checkUpdate/new version` 0 命中）；`SB-P03` 无任何外部连接功能 |
-| `SB-P02` 日志脱敏 | **PASS（附 1 项建议）** | `SanitizedLogger` 在写入前脱敏：URL 凭据、`Authorization/Proxy-Authorization`、`*token/password/secret/api-key/credential/proxy*`、`--password` 等长选项、裸 Bearer、PEM 私钥（`SanitizedLogger.cpp:51-98,180-201`）；落盘/环形缓冲/导出均为脱敏后文本，`rawMessage` 恒空（`:203-254`）；进程环境块采用最小白名单（`ProcessRunner.cpp:125-140`），仅子进程可见且不含 token；业务日志仅 1 处（`App.cpp:143`）且不含源码/凭据；单测 `tests/unit/sec_logger.cpp:144`（SV-13）。建议：`App.cpp:50-66` 启动失败诊断直写明文（路径+错误，无凭据）建议统一走 SanitizedLogger → §12 |
+| `SB-P02` 日志脱敏 | **PASS（v1.0.1：启动诊断已走脱敏器，见 §16.1）** | `SanitizedLogger` 在写入前脱敏：URL 凭据、`Authorization/Proxy-Authorization`、`*token/password/secret/api-key/credential/proxy*`、`--password` 等长选项、裸 Bearer、PEM 私钥（`SanitizedLogger.cpp:51-98,180-201`）；落盘/环形缓冲/导出均为脱敏后文本，`rawMessage` 恒空（`:203-254`）；进程环境块采用最小白名单（`ProcessRunner.cpp:125-140`），仅子进程可见且不含 token；业务日志仅 1 处（`App.cpp:143`）且不含源码/凭据；单测 `tests/unit/sec_logger.cpp:144`（SV-13）。v1.0.1 已修复 P2-2：启动失败诊断统一经 `SanitizedLogger::sanitize` 后写盘（`App.cpp:280`），不再直写明文 |
 | `SB-P03` 可选外部连接显式控制 | **N/A（v1.0 无网络功能）** | 无下载/更新/云端补全代码 |
 
 ---
@@ -322,3 +323,91 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 | `cmake/Dependencies.lock` / `tools/fetch_dependencies.sh` | 全文 / 14-24 | SHA256 锁定与校验 |
 | `docs/SBOM.md` / `docs/ACCEPTANCE.md` | 表格 | 依赖许可证清单（P2-1）/ 验收与 SV 现状 |
 | `tests/security/*`、`tests/unit/platform_process_test.cpp`、`tests/unit/sec_logger.cpp` | 见 §12 | SV-02/05/07/13 与命令转义/进程树单测 |
+---
+
+## 16 v1.0.1 整改复核（2026-11-23）
+
+> 本节是 v1.0 审计（§1–§15）的增量复核：仅列出状态发生变化/证据失效需更新的条目；未列出的仍保持原结论。
+> 复核手段：源码逐行复核 + Debug/Release 构建（零警告）+ `npide_test_intel` / `npide_test_toolchain` / `npide_mock_lsp_server` 自动化回归。
+
+### 16.1 原问题闭环状态
+
+| 原编号 | v1.0 状态 | v1.0.1 状态 | 新证据（file:line / 测试） |
+|---|---|---|---|
+| P0-1 Quick Fix 无差异预览（SB-D01②） | FAIL | **FIXED** | 预览构造 `MainWindowCommands.cpp:87-129`；`requiresPreview` 弹窗确认后才应用 `:1106-1117` |
+| P0-2 QuickOpen 遍历无环路保护（SB-I03/RED-08） | FAIL | **FIXED** | `PathSanitizer::CycleGuard` 接入 `MainWindowCommands.cpp:984-1005`（visit `:997-998`） |
+| P1-2 `discoverAsync` 未接线 | 功能缺口 | **FIXED** | `MainWindow.cpp:460` 启动后台发现；L1/L2 过滤见 `LspManager.cpp:201-227` |
+| P2-2 启动失败诊断绕过脱敏 | 建议 | **FIXED** | `App.cpp:280` `WriteStartupDiagnostic(exeDir, SanitizedLogger::sanitize(detail))` |
+| P2-1 PCRE2 许可证元数据 | 文档错误 | **FIXED（lead 修正）** | `docs/SBOM.md` pcre2=BSD-3-Clause WITH PCRE2-exception；Catch2=BSL-1.0 |
+| VULN-05 / SR-05 LuaLS 插件执行 + L2 发现 | 高危 | **FIXED** | §16.2 |
+| VULN-07 / SR-07 窄字符路径 | 中危 | **FIXED（intel 范围）** | §16.3 |
+| DEV-02 / BR-08 空载 TSQuery 预编译 | P1 | **FIXED（intel 范围）** | §16.4 |
+| DEV-03 / BR-09 Batch 语法 + `-isystem` 截断 | P1 | **FIXED** | §16.5 |
+| SB-C01 vswhere Authenticode | 人工确认 | **FIXED** | `ToolchainTrustPolicy.cpp:387-440` |
+| SB-C06 管道句柄继承/Job 降级 | 附降级 | **FIXED** | `ProcessRunner.cpp:181-216,242,454-476,501-515` |
+
+### 16.2 R2.1 / SR-05 / VULN-05（LuaLS 安全与 L2 发现）
+
+- 强制覆盖：`LspManager::workspaceConfigurationFor` 从项目 virtual `.luarc.json` 复制时**剔除** `runtime.plugin` / `runtime.pluginArgs` / `runtime.path`（`LspManager.cpp:121-139`），再强制写入：
+  - `Lua.runtime.plugin = ""`（`LspManager.cpp:144`）
+  - `Lua.runtime.plugin = ""` 的嵌套形式 `Lua.runtime = { plugin: "" }`（`:145`）
+  - 顶层点号形式 `"Lua.runtime.plugin": ""`（`:150`）
+  - 受限工作区额外 `workspace.useGitIgnore=true`（`:146-148`）
+  以上同时用于 `workspace/didChangeConfiguration`（`LspClient.cpp:283-290`）与 `workspace/configuration` 应答（`LspClient.cpp:297-313`）。
+- 生成侧：`ContextDependencyResolver::buildDependencyContext` 在 virtual `.luarc.json` 写 `"runtime.plugin": ""` 与空 `pluginArgs` 数组（`ContextDependencyResolver.cpp:527-528`），不读取/合并项目磁盘 `.luarc.json`。
+- L2 发现：`addServerIfTrusted` 仅要求 `verdict.autoProbeAllowed` 且级别为 L1/L2（`LspManager.cpp:212-213`），来源标注 `[L2]`/`[L1]`（`:226`）；L2 的 ACL 安全由 `ToolchainTrustPolicy::aclLooksSafe`（`:744-800`）保证。L2 启动仍要求已信任工作区（`LspManager.cpp:332-335`），安全边界不放宽。
+- 自动化证据：`tests/unit/intel_hardening.cpp`（恶意 `.luarc.json` 的 2 类配置全部被覆盖、非执行项保留）、`tests/unit/intel_lsp_client.cpp` 的 `[l2]`（PATH 注入 ACL 安全临时目录 + mock `lua-language-server.exe`，`discoverAsync` 发现且 source 含 `[L2]`，实测 verdict=`L2 autoProbe=true`）。RAC-04 静态/单元闭环；真实 LuaLS 冒烟见 §16.6。
+
+### 16.3 R2.2 / SR-07（intel 路径 UTF-8）
+
+`src/intelligence` 内 `path.string()` / `.generic_string()` / `.u8string()` / `_dupenv_s` 全部清零（复核命令：`grep -rnE '\.(generic_string|string|u8string)\(\)|_dupenv_s' src/intelligence` → **0 命中**），统一使用 `npide::path::PathToUtf8` 与 `_wdupenv_s` + `npide::WideToUtf8`：
+- `LspManager.cpp`：环境变量 `PATH`/`ProgramFiles`/`USERPROFILE`（`_wdupenv_s` + `WideToUtf8`，`:50-63`；PATH 条目 `PathFromUtf8`，`:200-211`）、executable/URI 路径键、openDocuments 键。
+- `ContextDependencyResolver.cpp`：CMake/compile_commands/`.luarc.json` 路径；JSON 类输出用 `utf8GenericPath`（`PathToUtf8` 后统一 `/`，`:54-61`）保持 clangd 兼容并修复中文路径。
+- `WorkspaceSymbolIndex.cpp` / `ProjectRootSniffer.cpp` / `DocumentAnalyzer.cpp` / `LspClient.cpp`：同规则替换；`LspClient::minimalEnvironment` 使用 `str::EqualsI` 匹配 `Path`（`LspClient.cpp:79-86`），修复 `PATH` 丢失。
+- 回归：`tests/unit/intel_symbols.cpp`、`intel_resolver.cpp` 的路径键/JSON 期望同步更新；中文工程路径相关断言通过。
+
+### 16.4 R3.3 / BR-08（Tree-sitter 查询懒编译）
+
+- `TsEngine::grammarAvailable` 不再通过 `ts_query_new` 判断可用性，改为检查生成查询表字符串（`TsEngine.cpp:373-385`），空载/语言探测**不编译任何 TSQuery**。
+- `QueryCache` 仍为进程级、线程安全（`std::mutex`），仅在首次真实高亮/作用域/折叠查询时按 `token:kind` 编译并缓存（`TsEngine.cpp:71-104`）；打开文档时的 `TsEngine::warmUp` 只预编译该语言所需 query（`TsEngine.cpp` warmUp）。
+- 自动化证据：`tests/unit/intel_hardening.cpp` 的 `[lazy]` 用例，Release 单测实测 `compiledQueryCount` **0 → 探测全部语言后仍 0**；首帧/时延门槛见 §16.6 与 `docs/BENCHMARK.md`。
+
+### 16.5 R2.4 / BR-09 / DEV-03（Batch 语法 + `-isystem`）
+
+- Batch 接入：`LanguageRegistry` 中 `Batch treeSitter=true, token="batch"`（`LanguageRegistry.cpp:39`）；`TsEngine::languageFor` 绑定 `tree_sitter_batch`（`TsEngine.cpp:52-53`）；`HighlightMapper` 增加 vendor 查询 capture 映射（batch 组，`HighlightMapper.cpp`）。
+- 结构/诊断：`DocumentAnalyzer` 为 Batch 追加行级引号/括号诊断（`unclosed-quote`/`unclosed-parenthesis`/`unbalanced-parenthesis`）；`BreadcrumbTracker` 用 `:label` 行扫描生成标签面包屑/outline/fold（`BreadcrumbTracker.cpp` `batchLabelScopes`）。
+- `-isystem` 修复：`ContextDependencyResolver.cpp:451-457`，offset 8 + 可选 `=` 剥离；`-isystem/opt/inc` 不再截掉首字符。
+- 自动化证据：`tests/unit/intel_batch.cpp`（6 用例/56 assertions，Debug+Release 绿）：`.bat/.cmd` 注册、keyword/variable/label 高亮、`@label` capture、引号/括号诊断、标签面包屑/outline/folds、`-isystem`/`-isystem=`/空格形式完整路径。RAC-09 闭环。
+
+### 16.6 首帧与懒加载实测（Release / RelWithDebInfo）
+
+命令：`ctest --test-dir build/intel2 -C RelWithDebInfo -R "npide_test_intel|npide_mock"` → **2/2 passed（4.4 s）**；Debug 同命令 → **2/2 passed（11.0 s）**；两个配置构建零警告。
+
+| 指标 | 实测值（Release） | 门槛 | 结论 |
+|---|---|---|---|
+| 10k 行 C++ 文档首帧 analyze（渐进视口解析） | **1.75 ms** | < 40 ms | PASS |
+| 10k 行 Lua/JSON 首帧 analyze | **2.86 / 2.81 ms** | < 40 ms | PASS |
+| 第二帧补全 full parse | 35.9 / 38.9 / 13.3 ms | 单帧预算外延（deferred） | PASS |
+| TsEngine 首帧解析（C++/Lua/JSON，warmup+best-of-7） | **32.24 / 33.16 / 8.78 ms**（CPU 31.25 ms） | < 40 ms | PASS |
+| 单字符增量重解析 | **0.30 ms** | < 3 ms | PASS |
+| 面包屑查询 | **0.0001 ms** | < 2 ms | PASS |
+| 本地补全 | **4.03 ms** | < 30 ms | PASS |
+| 空载 TSQuery 编译数（探测全部语言前后） | **0 → 0** | 空载 0 编译 | PASS |
+| 首次惰性 fold/outline 查询（一次性） | C++ 59.5 ms / Lua 41.1 ms / JSON 0.57 ms（scopes+folds 回填，后续 ~0.0001 ms） | 延迟到查询时，不占首帧 | PASS（设计取舍） |
+
+### 16.7 真实 LSP 联调（AC-10 / R4.4 / RAC-13）
+
+- 官方 LuaLS **v3.19.2 win32-x64** 已就位（`_cache/test-tools/lua-language-server`，SHA256 `4a3dc851b3b31e7b75a23f645d1ba4a2137579a55f5fa4edbb17a3e2a6254044`）；`tests/unit/intel_lsp_real.cpp` 自动定位并跑通：
+  - Ready **191.6 ms**（176.6–237.4 ms 区间），publishDiagnostics **3–8 条/Error=3**（延迟 ~0.66–0.84 s），completion **55–74 条**。
+  - `LspClient::stop()` 修复为 `closeStdin()` → `AsyncJob::cancel()`（Job Object 整树 kill）→ `reset()`；实测 **shutdown=5.2–15.6 ms、cleanup=2.8–4.3 ms、leftover=0**（此前 15001.6 ms 清理失败已闭环）。
+  - 测试清理改为“按镜像路径匹配的 PID 基线差集 + RAII 清理守卫”，失败/SKIP 不再泄漏 LuaLS；断言收紧为 `leftover=0` 且 `cleanupMs < 1000`。
+- ASan 全量回归发现的 `FrameDecoder::next` container-overflow 数据竞争已修复：`LspClient::Impl` 新增 `decoderMutex`，`onOutput()` 对 `append+next+handleMessage` 整体加锁，`stop()` 在 reader join 后加锁 `reset()`；ASan 连续 3 次全量运行 **0 条 AddressSanitizer 报告**（详见 `docs/LSP-VERIFICATION.md` §9.2.1/§9.2.2）。
+- 完整证据：`docs/LSP-VERIFICATION.md` §9.2。
+
+### 16.8 残留项 / 需人工确认
+
+1. **真实 LuaLS 运行证据**：已完成（v3.19.2，Ready 191.6ms / Error=3 / completion 55–74 / cleanup 2.8–4.3ms / leftover=0），见 §16.7 与 `docs/LSP-VERIFICATION.md` §9.2；ASan 下真实用例偶发 LuaLS 启动慢时按更长时间窗重试。
+2. **SB-L01/L02** 洁净室/资产零提取仍为人工确认项（与 v1.0 相同）。
+3. **ASan/Fuzz 运行**：`tests/fuzz/npide_fuzz_smoke` 目标与 `windows-x64-asan` 预设已就绪（见 `docs/ARCHITECTURE.md` v1.0.1 增补），但本报告未执行百万级变异运行 → 保留为人工/CI 门禁项。
+4. `clangd --enable-config=false` 硬开关仍建议在集成阶段补（trusted 态读取工作区 `.clangd` 属允许行为）。
+5. 手动添加 L3 工具链的构建执行策略（P1-3）不在本次安全修复范围，保持“安全拒绝”现状。

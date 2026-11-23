@@ -1,93 +1,208 @@
 // SPDX-License-Identifier: MIT
-// Single instance mutex + named pipe forwarding (NP-09).
+// Hardened single instance mutex + asynchronous named pipe forwarding.
 #include "app/SingleInstance.hpp"
 
+#include <sddl.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "core/Encoding.hpp"
 
+#pragma comment(lib, "advapi32.lib")
+
 namespace npide::app {
-namespace {
 
-constexpr DWORD kPipeBufferSize = 64 * 1024;
-constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\";
-
+// Shared between the SingleInstance object and the pipe worker thread. The
+// worker keeps its own shared_ptr so the context can never be freed while the
+// thread is still executing (fixes the previous g_pipeContext UAF).
 struct PipeContext {
     HANDLE stopEvent = nullptr;
     std::wstring pipeName;
     void (*callback)(const std::vector<std::string>&) = nullptr;
+    std::atomic<HANDLE> activePipe{nullptr};
 };
 
+namespace {
+
+constexpr DWORD kPipeBufferSize = 64 * 1024;
+constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\";
+constexpr wchar_t kUserOnlySddl[] = L"D:(A;;GA;;;OW)";
+
+struct ThreadStart {
+    std::shared_ptr<PipeContext> context;
+};
+
+PSECURITY_DESCRIPTOR CreateOwnerOnlySecurityDescriptor() {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kUserOnlySddl, SDDL_REVISION_1, &descriptor, nullptr) == FALSE) {
+        return nullptr;
+    }
+    return descriptor;
+}
+
+void ClosePipeHandles(HANDLE* pipe, HANDLE* event) {
+    if (*event != nullptr) {
+        ::CloseHandle(*event);
+        *event = nullptr;
+    }
+    if (*pipe != nullptr && *pipe != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(*pipe);
+        *pipe = nullptr;
+    }
+}
+
+// Waits for an overlapped operation while also watching the stop event.
+// Returns 1 = completed, 0 = stop requested, -1 = error.
+int WaitOverlappedOrStop(HANDLE pipe, OVERLAPPED* overlapped, HANDLE stopEvent,
+                         DWORD* transferredBytes) {
+    if (transferredBytes != nullptr) *transferredBytes = 0;
+    HANDLE waits[2] = {overlapped->hEvent, stopEvent};
+    const DWORD wait = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    if (wait == WAIT_OBJECT_0 + 1) {
+        ::CancelIoEx(pipe, overlapped);
+        return 0;
+    }
+    if (wait != WAIT_OBJECT_0) return -1;
+    DWORD transferred = 0;
+    if (::GetOverlappedResult(pipe, overlapped, &transferred, FALSE) == FALSE) {
+        const DWORD error = ::GetLastError();
+        if (error == ERROR_OPERATION_ABORTED) return 0;
+        return -1;
+    }
+    if (transferredBytes != nullptr) *transferredBytes = transferred;
+    return 1;
+}
+
+std::vector<std::string> ParsePathPayload(const std::string& payload) {
+    std::vector<std::string> paths;
+    std::string current;
+    for (const char ch : payload) {
+        if (ch == '\n') {
+            if (!current.empty()) {
+                if (paths.size() < SingleInstance::kMaxForwardedPaths) paths.push_back(current);
+                current.clear();
+            }
+        } else if (ch != '\r') {
+            current.push_back(ch);
+        }
+    }
+    if (!current.empty() && paths.size() < SingleInstance::kMaxForwardedPaths) {
+        paths.push_back(current);
+    }
+    return paths;
+}
+
 DWORD WINAPI PipeServerThread(LPVOID parameter) {
-    auto* context = static_cast<PipeContext*>(parameter);
-    if (context == nullptr) return 0;
+    std::unique_ptr<ThreadStart> start(static_cast<ThreadStart*>(parameter));
+    if (!start || !start->context) return 0;
+    const std::shared_ptr<PipeContext> context = start->context;
+    const std::wstring fullName = std::wstring(kPipePrefix) + context->pipeName;
+    PSECURITY_DESCRIPTOR descriptor = CreateOwnerOnlySecurityDescriptor();
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = FALSE;
+    attributes.lpSecurityDescriptor = descriptor;
     std::vector<char> buffer(kPipeBufferSize);
-    while (::WaitForSingleObject(context->stopEvent, 0) == WAIT_TIMEOUT) {
-        const std::wstring fullName = std::wstring(kPipePrefix) + context->pipeName;
+    bool stopping = false;
+    while (!stopping) {
+        if (::WaitForSingleObject(context->stopEvent, 0) == WAIT_OBJECT_0) break;
         HANDLE pipe = ::CreateNamedPipeW(
-            fullName.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE |
-                                                    PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, kPipeBufferSize, kPipeBufferSize, 0, nullptr);
+            fullName.c_str(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+            kPipeBufferSize, kPipeBufferSize, 0,
+            descriptor != nullptr ? &attributes : nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
-            ::Sleep(200);
+            ::Sleep(100);
             continue;
         }
-        // Wait for either a client connection or the stop event.
+        context->activePipe.store(pipe);
+        HANDLE event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (event == nullptr) {
+            context->activePipe.store(nullptr);
+            ClosePipeHandles(&pipe, &event);
+            ::Sleep(50);
+            continue;
+        }
         OVERLAPPED overlapped{};
-        overlapped.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        const BOOL connected =
-            ::ConnectNamedPipe(pipe, overlapped.hEvent != nullptr ? &overlapped : nullptr) != 0;
-        const DWORD connectError = connected ? ERROR_SUCCESS : ::GetLastError();
-        if (!connected && connectError == ERROR_IO_PENDING && overlapped.hEvent != nullptr) {
-            HANDLE waits[2] = {overlapped.hEvent, context->stopEvent};
-            const DWORD wait = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-            if (wait == WAIT_OBJECT_0 + 1) {
-                ::CancelIo(pipe);
-                ::CloseHandle(pipe);
-                if (overlapped.hEvent != nullptr) ::CloseHandle(overlapped.hEvent);
+        overlapped.hEvent = event;
+        const BOOL connected = ::ConnectNamedPipe(pipe, &overlapped);
+        DWORD connectError = connected ? ERROR_SUCCESS : ::GetLastError();
+        if (!connected && connectError == ERROR_IO_PENDING) {
+            const int result =
+                WaitOverlappedOrStop(pipe, &overlapped, context->stopEvent, nullptr);
+            if (result == 0) {
+                stopping = true;
+                context->activePipe.store(nullptr);
+                ClosePipeHandles(&pipe, &event);
                 break;
             }
-            DWORD transferred = 0;
-            if (::GetOverlappedResult(pipe, &overlapped, &transferred, FALSE) == FALSE) {
-                ::CloseHandle(pipe);
-                if (overlapped.hEvent != nullptr) ::CloseHandle(overlapped.hEvent);
+            if (result < 0) {
+                context->activePipe.store(nullptr);
+                ClosePipeHandles(&pipe, &event);
                 continue;
             }
+        } else if (!connected && connectError != ERROR_PIPE_CONNECTED) {
+            context->activePipe.store(nullptr);
+            ClosePipeHandles(&pipe, &event);
+            continue;
         }
-        if (overlapped.hEvent != nullptr) ::CloseHandle(overlapped.hEvent);
-
-        std::string payload;
-        DWORD read = 0;
-        if (::ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) &&
-            read > 0) {
-            payload.assign(buffer.data(), read);
+        if (::WaitForSingleObject(context->stopEvent, 0) == WAIT_OBJECT_0) {
+            ::DisconnectNamedPipe(pipe);
+            context->activePipe.store(nullptr);
+            ClosePipeHandles(&pipe, &event);
+            break;
         }
+        // Asynchronous read of the forwarded payload.
+        ::ResetEvent(event);
+        DWORD bytesRead = 0;
+        const BOOL readOk = ::ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()),
+                                       &bytesRead, &overlapped);
+        DWORD readError = readOk ? ERROR_SUCCESS : ::GetLastError();
+        if (readOk) {
+            // Completed synchronously.
+        } else if (readError == ERROR_IO_PENDING) {
+            const int result =
+                WaitOverlappedOrStop(pipe, &overlapped, context->stopEvent, &bytesRead);
+            if (result == 0) {
+                stopping = true;
+                context->activePipe.store(nullptr);
+                ClosePipeHandles(&pipe, &event);
+                break;
+            }
+            if (result < 0) {
+                context->activePipe.store(nullptr);
+                ClosePipeHandles(&pipe, &event);
+                continue;
+            }
+        } else {
+            context->activePipe.store(nullptr);
+            ClosePipeHandles(&pipe, &event);
+            continue;
+        }
+        context->activePipe.store(nullptr);
         ::FlushFileBuffers(pipe);
         ::DisconnectNamedPipe(pipe);
-        ::CloseHandle(pipe);
-        if (payload.empty()) continue;
-        std::vector<std::string> paths;
-        std::string current;
-        for (const char ch : payload) {
-            if (ch == '\n') {
-                if (!current.empty()) {
-                    paths.push_back(current);
-                    current.clear();
-                }
-            } else if (ch != '\r') {
-                current.push_back(ch);
-            }
-        }
-        if (!current.empty()) paths.push_back(current);
-        if (!paths.empty() && context->callback != nullptr) context->callback(paths);
+        ClosePipeHandles(&pipe, &event);
+        if (bytesRead == 0 || bytesRead > buffer.size()) continue;
+        const std::string payload(buffer.data(), bytesRead);
+        const std::vector<std::string> paths = ParsePathPayload(payload);
+        if (paths.empty()) continue;
+        if (context->callback != nullptr) context->callback(paths);
     }
+    context->activePipe.store(nullptr);
+    if (descriptor != nullptr) ::LocalFree(descriptor);
     return 0;
 }
 
-PipeContext* g_pipeContext = nullptr;
-
 }  // namespace
+
+SingleInstance::SingleInstance() = default;
 
 SingleInstance::~SingleInstance() {
     stopServer();
@@ -115,13 +230,23 @@ bool SingleInstance::acquire(const std::wstring& mutexName) {
 bool SingleInstance::forwardToRunningInstance(const std::vector<std::string>& utf8Paths,
                                               const std::wstring& pipeName) {
     const std::wstring fullName = std::wstring(kPipePrefix) + pipeName;
-    HANDLE pipe = ::CreateFileW(fullName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
-                                nullptr);
+    // The primary instance's worker may still be creating its first pipe
+    // instance when a second process forwards immediately; retry briefly.
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        pipe = ::CreateFileW(fullName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                             nullptr);
+        if (pipe != INVALID_HANDLE_VALUE && pipe != nullptr) break;
+        ::Sleep(20);
+    }
     if (pipe == INVALID_HANDLE_VALUE || pipe == nullptr) return false;
     std::string payload;
+    std::size_t count = 0;
     for (const auto& path : utf8Paths) {
+        if (count >= kMaxForwardedPaths) break;
         payload += path;
         payload.push_back('\n');
+        ++count;
     }
     if (payload.empty()) payload = "\n";
     DWORD written = 0;
@@ -135,17 +260,22 @@ bool SingleInstance::forwardToRunningInstance(const std::vector<std::string>& ut
 bool SingleInstance::startServer(const std::wstring& pipeName,
                                  void (*callback)(const std::vector<std::string>&)) {
     if (pipeThread_ != nullptr) return true;
-    stopEvent_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stopEvent_ == nullptr) return false;
-    auto* context = new PipeContext();
+    if (stopEvent_ == nullptr) {
+        stopEvent_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (stopEvent_ == nullptr) return false;
+    } else {
+        ::ResetEvent(stopEvent_);
+    }
+    auto context = std::make_shared<PipeContext>();
     context->stopEvent = stopEvent_;
     context->pipeName = pipeName;
     context->callback = callback;
-    g_pipeContext = context;
-    pipeThread_ = ::CreateThread(nullptr, 0, &PipeServerThread, context, 0, nullptr);
+    context_ = context;
+    auto* threadStart = new ThreadStart{context};
+    pipeThread_ = ::CreateThread(nullptr, 0, &PipeServerThread, threadStart, 0, nullptr);
     if (pipeThread_ == nullptr) {
-        delete context;
-        g_pipeContext = nullptr;
+        delete threadStart;
+        context_.reset();
         ::CloseHandle(stopEvent_);
         stopEvent_ = nullptr;
         return false;
@@ -153,10 +283,21 @@ bool SingleInstance::startServer(const std::wstring& pipeName,
     return true;
 }
 
-void SingleInstance::stopServer() {
+std::uint64_t SingleInstance::stopServer() {
+    LARGE_INTEGER frequency{};
+    LARGE_INTEGER start{};
+    ::QueryPerformanceFrequency(&frequency);
+    ::QueryPerformanceCounter(&start);
     if (stopEvent_ != nullptr) ::SetEvent(stopEvent_);
+    if (context_) {
+        HANDLE active = context_->activePipe.load();
+        if (active != nullptr && active != INVALID_HANDLE_VALUE) ::CancelIoEx(active, nullptr);
+    }
     if (pipeThread_ != nullptr) {
-        ::WaitForSingleObject(pipeThread_, 2000);
+        // The worker observes the stop event / cancelled I/O within a few ms;
+        // wait briefly to guarantee it has released its shared_ptr before we
+        // drop our own reference.
+        ::WaitForSingleObject(pipeThread_, 1000);
         ::CloseHandle(pipeThread_);
         pipeThread_ = nullptr;
     }
@@ -164,10 +305,12 @@ void SingleInstance::stopServer() {
         ::CloseHandle(stopEvent_);
         stopEvent_ = nullptr;
     }
-    if (g_pipeContext != nullptr) {
-        delete g_pipeContext;
-        g_pipeContext = nullptr;
-    }
+    context_.reset();
+    LARGE_INTEGER end{};
+    ::QueryPerformanceCounter(&end);
+    if (frequency.QuadPart <= 0) return 0;
+    return static_cast<std::uint64_t>((end.QuadPart - start.QuadPart) * 1000 /
+                                      frequency.QuadPart);
 }
 
 bool SingleInstance::isPrimary() const { return primary_; }

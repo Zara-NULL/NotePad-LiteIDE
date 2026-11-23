@@ -1,12 +1,18 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "base",
       "hidden": true,
-      "generator": "Visual Studio 18 2026",
-      "architecture": { "value": "x64", "strategy": "set" },
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
       "cacheVariables": {
         "NPIDE_BUILD_TESTS": "ON"
       }
@@ -16,18 +22,13 @@
       "displayName": "Windows x64 Debug (iteration)",
       "inherits": "base",
       "binaryDir": "${sourceDir}/build/debug",
-      "cacheVariables": { "CMAKE_CONFIGURATION_TYPES": "Debug" }
-    },
-    {
-      "name": "windows-x64-release",
-      "displayName": "Windows x64 Release",
-      "inherits": "base",
-      "binaryDir": "${sourceDir}/build/release",
-      "cacheVariables": { "CMAKE_CONFIGURATION_TYPES": "Release", "NPIDE_ENABLE_LTO": "ON" }
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug"
+      }
     },
     {
       "name": "windows-x64-asan",
-      "displayName": "Windows x64 ASan/UBSan (fuzz + unit)",
+      "displayName": "Windows x64 ASan (fuzz + unit)",
       "inherits": "base",
       "binaryDir": "${sourceDir}/build/asan",
       "cacheVariables": {
@@ -36,25 +37,91 @@
         "NPIDE_ENABLE_LTO": "OFF",
         "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
       }
+    },
+    {
+      "name": "release-standalone",
+      "displayName": "Release - strict single .exe (embedded themes/grammars)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/release-standalone",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "NPIDE_ENABLE_LTO": "ON",
+        "NPIDE_STANDALONE_EMBED_ONLY": "ON",
+        "NPIDE_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "release-portable",
+      "displayName": "Release - portable green package (external themes/)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/release-portable",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "NPIDE_ENABLE_LTO": "ON",
+        "NPIDE_STANDALONE_EMBED_ONLY": "OFF",
+        "NPIDE_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "release-tests",
+      "displayName": "Release (portable layout + unit tests, for regression)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "NPIDE_ENABLE_LTO": "ON",
+        "NPIDE_STANDALONE_EMBED_ONLY": "OFF"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "debug", "configurePreset": "windows-x64-debug", "configuration": "Debug" },
-    { "name": "release", "configurePreset": "windows-x64-release", "configuration": "Release" },
-    { "name": "asan", "configurePreset": "windows-x64-asan", "configuration": "RelWithDebInfo" }
+    {
+      "name": "debug",
+      "configurePreset": "windows-x64-debug",
+      "configuration": "Debug"
+    },
+    {
+      "name": "release-standalone",
+      "configurePreset": "release-standalone",
+      "configuration": "Release"
+    },
+    {
+      "name": "release-portable",
+      "configurePreset": "release-portable",
+      "configuration": "Release"
+    },
+    {
+      "name": "release-tests",
+      "configurePreset": "release-tests",
+      "configuration": "Release"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "windows-x64-asan",
+      "configuration": "RelWithDebInfo"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release-tests",
+      "configuration": "Release"
+    }
   ],
   "testPresets": [
     {
       "name": "debug",
       "configurePreset": "windows-x64-debug",
       "configuration": "Debug",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     },
     {
-      "name": "release",
-      "configurePreset": "windows-x64-release",
-      "configuration": "Release",
-      "output": { "outputOnFailure": true }
+      "name": "asan",
+      "configurePreset": "windows-x64-asan",
+      "configuration": "RelWithDebInfo",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

@@ -612,3 +612,63 @@ TEST_CASE("vswhere signature verification and static-layout fallback (SB-C01)",
     }
     npide::resetVsInstanceCacheForTesting();
 }
+
+TEST_CASE("SB-C01 official-root registration promotes a custom VS install to L1",
+          "[toolchain][real][security]") {
+    RealEnvironment& environment = realEnvironment();
+    REQUIRE(environment.snapshot != nullptr);
+    const npide::ToolchainInfo* msvc = nullptr;
+    for (const npide::ToolchainInfo& toolchain : environment.snapshot->toolchains) {
+        if (toolchain.kind == npide::ToolchainKind::Msvc &&
+            toolchain.arch == npide::TargetArch::X64) {
+            msvc = &toolchain;
+            break;
+        }
+    }
+    REQUIRE(msvc != nullptr);
+    REQUIRE(msvc->tools.count(npide::ToolchainKind::Msvc) == 1);
+    const fs::path clPath = msvc->tools.at(npide::ToolchainKind::Msvc);
+    REQUIRE(fs::exists(clPath));
+
+    // The probe path itself must classify the real compiler as L1 even when VS is
+    // installed outside Program Files (D:\VS2026\VS2026 on this host) because the
+    // vswhere-verified installation root was registered at probe start.
+    CHECK(msvc->trust == npide::TrustLevel::L1System);
+
+    // Fresh policy without registration: the custom root is not L1 (security no
+    // longer trusts VSINSTALLDIR / exeDir environment variables).
+    npide::ToolchainTrustPolicy unregistered(
+        npide::ToolchainTrustPolicy::buildContext(environment.paths, {}));
+    const npide::TrustVerdict before = unregistered.classify(clPath);
+    INFO("before registration: level=" << npide::ToString(before.level)
+                                       << " reason=" << before.reason);
+    const bool vsInsideProgramFiles =
+        before.level == npide::TrustLevel::L1System;  // program-files install
+    if (!vsInsideProgramFiles) {
+        CHECK(before.level != npide::TrustLevel::L1System);
+    }
+
+    // Register the vswhere-verified official roots, then re-classify.
+    npide::registerOfficialInstallRoots(unregistered, environment.paths);
+    const npide::TrustVerdict after = unregistered.classify(clPath);
+    INFO("after registration: level=" << npide::ToString(after.level)
+                                      << " reason=" << after.reason);
+    CHECK(after.level == npide::TrustLevel::L1System);
+    CHECK(after.autoProbeAllowed);
+    CHECK(after.executionAllowed);
+    CHECK(msvc->trust == npide::TrustLevel::L1System);
+
+    // An unregistered custom directory (forged cl.exe, not vswhere-discovered and
+    // not under Program Files) must stay filtered as L3 with no auto-probing.
+    const fs::path forgedCl = environment.temp.writeFile("custom_vs/bin/cl.exe", "MZ forged");
+    const npide::TrustVerdict forged = unregistered.classify(forgedCl);
+    INFO("unregistered custom dir: level=" << npide::ToString(forged.level)
+                                           << " reason=" << forged.reason);
+    CHECK(forged.level == npide::TrustLevel::L3Untrusted);
+    CHECK_FALSE(forged.autoProbeAllowed);
+    CHECK_FALSE(forged.executionAllowed);
+    for (const npide::ToolchainInfo& toolchain : environment.snapshot->toolchains) {
+        const std::string root = npide::test::narrow(toolchain.root.wstring());
+        CHECK(root.find("custom_vs") == std::string::npos);
+    }
+}

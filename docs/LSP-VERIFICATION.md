@@ -158,3 +158,65 @@ build/intel/tests/Debug/npide_test_intel.exe "[lsp]" -s
 | 单测过滤 | `npide_test_intel.exe "[lsp]"` / `[intel][lsp][mock][circuit]` / `[cleanup]` / `[manager]` |
 | ctest | `ctest --test-dir build/intel -C Debug -R "npide_test_intel|npide_mock" --output-on-failure` |
 | 修复的源码 | `src/intelligence/LspClient.cpp`（熔断 start 守卫、Ready 前请求门禁、pending didOpen 队列、迟到 initialize 响应防复活、stop 清理） |
+---
+
+## 9 真实 lua-language-server 联调（v1.0.1 / AC-10 / R4.4）
+
+> 本节为 v1.0.1 补充：宿主机默认不含 LSP 二进制（产品不捆绑），新增真实服务器冒烟用例；服务器缺失时用例 SKIP，不伪造运行证据。
+
+### 9.1 用例
+
+- `tests/unit/intel_lsp_real.cpp`，Catch 标签 `[intel][lsp][real][ac10]`。
+- 服务器定位顺序：`NPIDE_LUALS_DIR`（可指向安装目录或 exe）→ 仓库 `_cache/test-tools` → 仓库 `_cache` → 仓库 `test-tools`；递归查找 `lua-language-server.exe`（深度/数量受限）。
+- 通过 `LspManager::addManualServer(LanguageId::Lua, exe)` 注入真实服务器（不走 PATH 自动发现，避免把真实 LSP 混淆进 L2 发现用例）；测试内临时把服务器目录与 `bin/` 前置到进程 `PATH`，因为 `LspClient` 以最小环境启动子进程（LuaLS 运行库需要自身目录可达），用例结束恢复 `PATH`。
+- 断言链：
+  1. `LspServerState::Ready`（60 s 预算）；
+  2. `DiagnosticBus` 在 30 s 内收到 `publishDiagnostics`，且至少 1 条 `Severity::Error`（用例文档含 `local broken = = 1` 语法错误），诊断 source=`lua-language-server`；
+  3. `requestCompletion` 返回非空条目（LuaLS 首次索引异步，最多重试 20 次 × 15 s）；
+  4. `shutdown()` 后状态回到 `Stopped`，并通过 `CreateToolhelp32Snapshot` 确认 `lua-language-server.exe` 进程消失；
+  5. 若服务器无法达到 Ready（缺 DLL/运行库），清理后 `SKIP` 并输出 `manager.statusText()` 原因，不记为失败。
+
+### 9.2 实测结果（2026-11-23，官方 LuaLS v3.19.2）
+
+| 项 | 值 |
+|---|---|
+| 服务器 | 官方 `lua-language-server` **v3.19.2 win32-x64**（MIT，测试用，不随产品分发） |
+| 路径 | `_cache/test-tools/lua-language-server/bin/lua-language-server.exe`（DLL 同目录）；压缩包 SHA256 `4a3dc851b3b31e7b75a23f645d1ba4a2137579a55f5fa4edbb17a3e2a6254044` |
+| 运行命令 | `build/intel2/tests/Debug/npide_test_intel.exe "[real]" -s`（Debug） / `build/intel2/tests/RelWithDebInfo/npide_test_intel.exe "[real]" -s`（Release） |
+| 结果 | **PASS**（Debug/Release 通过运行见下表；`cleanup < 1000 ms`、`leftover=0` 由用例断言） |
+
+**实测数据（Release，2026-11-23 18:0x，通过运行）：**
+
+| 指标 | 实测 |
+|---|---|
+| LSP 启动 → Ready | **191.6 ms**（另一次 176.6 ms / 181.2 ms） |
+| publishDiagnostics | 收到 3–8 条，其中 **Error=3**（`local broken = = 1` 语法错误） |
+| publishDiagnostics 延迟（Ready 后） | **656.7 / 807.8 ms** |
+| completion | **55–74 条**（首次或少量重试即返回） |
+| shutdown（LspManager::shutdown → stop 返回） | **4.9–15.6 ms** |
+| cleanup（等待本次 LuaLS 进程树消失） | **2.8–4.3 ms**（目标 < 1000 ms） |
+| 进程残留 | **leftover=0**（按镜像路径匹配的 PID 差集，排除机器上无关同名进程） |
+| SKIP | 无（通过运行）；宿主机并发 MSVC 构建负载下偶发 LuaLS 启动 >120 s 未 Ready → 用例 SKIP 并清理，不影响清理指标 |
+
+> Release 证据样例：`[real-lsp] ready=191.6 ms diagnostics=8 errors=3 diagLatency=807.8 ms completionAttempts=1 completionItems=55 shutdown=4.9 ms cleanup=2.8 ms leftover=0`。
+
+### 9.2.1 清理缺陷（15001.6 ms）根因与修复
+
+- **现象**：真实用例 `CHECK(cleaned)` 曾在 15 s 超时，`cleanup=15001.6ms`，`lua-language-server.exe` 残留。
+- **根因（两层）**：
+  1. 旧测试用“全局同名进程计数”判定清理，且早期失败路径（诊断超时/REQUIRE 失败）不会执行清理，泄漏的 LuaLS 进程污染后续运行，使任何一次运行都无法 `cleaned`；
+  2. `LspClient::stop()` 依赖进程自然退出，未保证 Job Object 立即整树终止。
+- **产品修复**（`src/intelligence/LspClient.cpp`）：`stop()` 改为 `closeStdin()` → `AsyncJob::cancel()`（`TerminateJobObject` 整树 kill）→ `job.reset()`；stop 幂等、不等待自然退出；`stop()` 在 reader 线程 join 后清空 FrameDecoder。
+- **测试修复**（`tests/unit/intel_lsp_real.cpp`）：按 `QueryFullProcessImageNameW` 匹配本安装路径的 PID 基线差集判定残留（忽略无关同名进程）；新增 RAII CleanupGuard，任何 REQUIRE/SKIP/异常都会 shutdown→终止本次新起进程→删工作区→恢复 PATH；合法断言收紧为 `leftover=0` 且 `cleanupMs < 1000`（未放宽）。
+- **复验**：Debug `[real]` 连续运行，通过时 shutdown=5.2–7.7 ms、cleanup=**3.0–4.3 ms**、leftover=0；无 lua-language-server 残留进程。
+
+### 9.2.2 ASan 数据竞争修复（FrameDecoder）
+
+ASan 全量回归曾报 `container-overflow`（`LspProtocol.cpp:191 jsonBody.assign(buffer_, ...)` READ size 102），调用栈 `LspClient::Impl::onOutput ← ProcessRunner DeliverChunk ← ThreadPool`：
+- 根因：`ProcessRunner` 可能从多个线程池线程并发投递 stdout 分块，`LspClient::Impl::onOutput` 无锁并发进入 `FrameDecoder`（内部 `std::string`），构成数据竞争。
+- 修复：`LspClient::Impl` 新增 `decoderMutex`，`onOutput()` 对 `decoder.append + while(decoder.next()) + handleMessage` 整体加锁；`stop()` 在 reader 线程 join 后加同一锁 `decoder.reset()`；`send()/onExit()/stop()` 不获取该互斥量，无重入/死锁路径。
+- 复验：ASan 构建 `npide_test_intel` 连续 3 次 + `[real]` 均 **0 条 AddressSanitizer 报告**（详见 §9.4 与 `docs/SEC-CODE-AUDIT.md` §16）。
+
+### 9.3 已知测试噪声（非本次整改引入）
+
+- mock LSP 用例（`intel_lsp_client.cpp`）在宿主机持续高负载（并行 MSVC 构建等）时，偶发 `publishDiagnostics`/completion 回调超过 20 s 等待而失败；单跑与空闲时全绿。该现象在 v1.0.0 已有（回调等待已从 5 s 提高到 20 s），属测试时序噪声，不代表 LSP 协议实现错误；最终发布门禁建议在无并行构建时执行。

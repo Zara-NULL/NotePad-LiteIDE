@@ -49,10 +49,12 @@ public:
 
     // ---- metrics ----------------------------------------------------------
     float editorFontSizeDip() const;
-    float editorLineHeight() const { return editorLineHeight_; }
-    float editorAscent() const { return editorAscent_; }
-    float editorCharWidth() const { return editorCharWidth_; }
-    float uiLineHeight() const { return uiLineHeight_; }
+    // R3.3 / BR-08: metrics are materialised lazily on first use (the first
+    // paint needs them anyway, but nothing is created during startup).
+    float editorLineHeight();
+    float editorAscent();
+    float editorCharWidth();
+    float uiLineHeight();
     const std::wstring& monoFamily() const { return monoFamily_; }
     const std::wstring& uiFamily() const { return uiFamily_; }
     bool ligaturesEnabled() const { return settings_.ligatures; }
@@ -68,6 +70,8 @@ private:
     IDWriteTextFormat* createFormat(bool monospace, float dipSize, DWRITE_FONT_WEIGHT weight);
     IDWriteTextFormat* formatFor(bool monospace, float dipSize, DWRITE_FONT_WEIGHT weight);
     void rebuild();
+    void ensureFamilies();
+    void ensureEditorMetrics();
     void refreshMetrics();
 
     ::Microsoft::WRL::ComPtr<IDWriteFactory> factory_;
@@ -81,6 +85,8 @@ private:
     float editorAscent_ = 15.0f;
     float editorCharWidth_ = 9.0f;
     float uiLineHeight_ = 20.0f;
+    bool familiesResolved_ = false;
+    bool metricsReady_ = false;
     ::Microsoft::WRL::ComPtr<IDWriteTextFormat> editorFormat_;
     ::Microsoft::WRL::ComPtr<IDWriteTextFormat> uiFormat_;
     ::Microsoft::WRL::ComPtr<IDWriteTextFormat> uiSmallFormat_;

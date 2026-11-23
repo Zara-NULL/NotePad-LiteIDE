@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/ConfigStore.hpp"
+#include "core/PathUtil.hpp"
 #include "platform/KnownFolders.hpp"
 #include "platform/RegistryQuery.hpp"
 #include "security/Limits.hpp"
@@ -52,9 +53,10 @@ void appendCompilerSet(std::vector<Candidate>* candidates, const fs::path& direc
     appendIfExecutable(candidates, directory, "clang++.exe", ToolchainKind::Clang, source);
     appendIfExecutable(candidates, directory, "clang.exe", ToolchainKind::Clang, source);
     appendIfExecutable(candidates, directory, "clang-cl.exe", ToolchainKind::ClangCl, source);
-    const bool mingwLike = probe::containsAsciiI(directory.string(), "mingw") ||
-                           probe::containsAsciiI(directory.string(), "msys") ||
-                           probe::containsAsciiI(directory.string(), "tdm-gcc");
+    const std::string directoryUtf8 = path::PathToUtf8(directory);
+    const bool mingwLike = probe::containsAsciiI(directoryUtf8, "mingw") ||
+                           probe::containsAsciiI(directoryUtf8, "msys") ||
+                           probe::containsAsciiI(directoryUtf8, "tdm-gcc");
     appendIfExecutable(candidates, directory, "g++.exe",
                        mingwLike ? ToolchainKind::MinGw : ToolchainKind::Gcc, source);
     appendIfExecutable(candidates, directory, "gcc.exe",
@@ -98,7 +100,7 @@ void collectLlmvCandidates(std::vector<Candidate>* candidates) {
     }
     for (const fs::path& programFiles : programFilesRoots()) {
         for (const fs::path& directory : probe::listSubdirectories(programFiles)) {
-            const std::string name = probe::lowerAscii(directory.filename().string());
+            const std::string name = probe::lowerAscii(path::PathToUtf8(directory.filename()));
             if (name.rfind("llvm", 0) == 0) {
                 appendCompilerSet(candidates, directory / "bin", "programfiles");
             }

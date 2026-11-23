@@ -25,6 +25,8 @@
 #include "core/ConfigStore.hpp"
 #include "core/Encoding.hpp"
 #include "core/Log.hpp"
+#include "core/PathUtil.hpp"
+#include "core/StringUtil.hpp"
 #include "core/ThreadPool.hpp"
 #include "intelligence/LspProtocol.hpp"
 #include "intelligence/LspTypes.hpp"
@@ -46,9 +48,8 @@ using json = nlohmann::json;
 constexpr int kLspContentModified = -32801;
 constexpr int kLspMethodNotFound = -32601;
 
-std::string pathToUtf8(const fs::path& path) {
-    const std::u8string encoded = path.u8string();
-    return std::string(encoded.begin(), encoded.end());
+std::string pathToUtf8(const fs::path& value) {
+    return path::PathToUtf8(value);
 }
 
 json positionJson(std::size_t line, std::size_t character) {
@@ -76,8 +77,11 @@ std::vector<std::pair<std::string, std::string>> minimalEnvironment() {
     std::vector<std::pair<std::string, std::string>> result;
     const std::vector<std::string> keys = minimalEnvironmentKeys();
     for (const auto& entry : captureCurrentEnvironment()) {
-        if (std::find(keys.begin(), keys.end(), entry.first) != keys.end()) {
-            result.push_back(entry);
+        for (const std::string& key : keys) {
+            if (str::EqualsI(entry.first, key)) {
+                result.push_back(entry);
+                break;
+            }
         }
     }
     return result;
@@ -110,6 +114,10 @@ struct LspClient::Impl {
     std::unique_ptr<ProcessRunner::AsyncJob> job;
 
     mutable std::mutex writeMutex;
+    // ProcessRunner may deliver stdout chunks from several pool threads; the
+    // FrameDecoder owns a std::string and is not thread safe, so append+decode
+    // must be serialised (ASan container-overflow / data race fix).
+    mutable std::mutex decoderMutex;
     lsp::FrameDecoder decoder;
 
     std::atomic<LspServerState> state{LspServerState::Stopped};
@@ -358,6 +366,11 @@ struct LspClient::Impl {
 
     void onOutput(std::string_view chunk, bool isStderr) {
         if (isStderr) return;
+        // Serialise the complete decode loop: concurrent DeliverChunk callbacks
+        // used to mutate the same std::string from multiple pool threads.
+        // handleMessage only posts callbacks / writes stdin (writeMutex), so it
+        // cannot re-enter onOutput or take decoderMutex again.
+        std::lock_guard<std::mutex> lock(decoderMutex);
         decoder.append(chunk);
         std::string body;
         while (decoder.next(body)) {
@@ -526,8 +539,16 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
 void LspClient::stop() {
     impl_->stopping.store(true);
     if (impl_->job) {
+        // Ask the server to exit on stdin EOF, then immediately terminate the
+        // whole Job Object tree. Never wait for a natural exit (LuaLS spawns a
+        // Lua interpreter child; a busy server would otherwise survive stop).
+        impl_->job->closeStdin();
         impl_->job->cancel();
-        impl_->job.reset();
+        impl_->job.reset();  // joins reader threads before touching the decoder
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->decoderMutex);
+        impl_->decoder.reset();
     }
     impl_->failPending();
     {
