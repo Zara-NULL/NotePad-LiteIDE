@@ -1,10 +1,10 @@
 # NotePad-LiteIDE v1.0.1 首期审查整改报告
 
-文档编号：`FIX-NPIDE-001` · 基线：`v1.0.0` → 交付版本 `v1.0.1`
+文档编号：`FIX-NPIDE-001` · 基线：`v1.0.0` → `v1.0.1`；二次审查 → `v1.0.2`
 依据：`VULN-NPIDE-001`（04 漏洞报告单）· `ADV-NPIDE-001`（05 修改意见）· `RTASK-NPIDE-001`（06 修改任务表）· `CR-NPIDE-001`（07 修改需求单）
 
 本报告逐条记录 19 项首期审查问题（8 项安全漏洞 / 6 项 UI 缺陷 / 5 项功能与交付缺口）的整改措施、
-代码位置与可复现证据。最终回归数据见 `docs/ACCEPTANCE.md`。
+代码位置与可复现证据；第 6 节记录二次审查 4 项新发现问题的整改。最终回归数据见 `docs/ACCEPTANCE.md`。
 
 ## 0 整改总览
 
@@ -32,7 +32,7 @@
 
 | 编号 | 缺陷摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
 |---|---|---|---|---|
-| `UI-DEF-01`/`BR-01` | 行号沟槽负高度（行号全不可见） | `EditorViewport.cpp` `drawGutter` 改 `RectF::FromXYWH(...)`；全仓复核 `RectF{...}` 聚合初始化（另 2 处语义正确） | `docs/screenshots/v101-single-file.png`：行号 1–21 完整右对齐 | ✅ |
+| `UI-DEF-01`/`BR-01` | 行号沟槽负高度（行号全不可见） | `EditorViewport.cpp` `drawGutter` 改 `RectF::FromXYWH(...)`；全仓复核 `RectF{...}` 聚合初始化（另 2 处语义正确） | `docs/screenshots/v102-single-file.png`：行号 1–21 完整右对齐 | ✅ |
 | `UI-DEF-02`/`BR-02` | 原生/自绘双层标题栏 + 品牌名截断 | `MainWindow.cpp`：挂载 chrome 后 `SetWindowPos(SWP_FRAMECHANGED)`；`kProductLabelWidth` 改为 `fonts_.measureWidth()` 动态计算 + 自适应隐藏 | 截图仅单层标题栏、`NotePad-LiteIDE` 全称完整 | ✅ |
 | `UI-DEF-03`/`BR-03` | HiDPI 弹窗坐标漂移 | `TabBar`/`MainWindow`/`BreadcrumbBar`：DIP×dpi/96 → `ClientToScreen` → `TrackPopupMenu`；`QuickJumpPopup`/`IntelliSensePopup` 用 `MonitorFromPoint`+`rcWork` 钳位 | 125% 实测坐标正确；150%/200% 强制 DPI 截图布局正确 | ✅ |
 | `UI-DEF-04`/`BR-04` | 批量关标签强弃数据 / 无悬停 × / 无拖拽拆窗 | `closeTab(i,false)` 逐一确认（取消即中断）；modified 标签悬停关闭热区画 `×`；`TabBar::onDetachTab` + `MainWindow::detachTabToNewWindow`（草稿交接 + `ProcessRunner::launchDetached`） | 代码级 + 启动级验证（人工 E2E 建议走查） | ✅ |
@@ -45,7 +45,7 @@
 |---|---|---|---|---|
 | `DEV-01`/`BR-07` | 双产物同源失真 / 预设与路径硬编码 / PE 报告失真 | `CMakeLists.txt` 新增 `NPIDE_STANDALONE_EMBED_ONLY`；`CMakePresets.json` 提供 `release-standalone`/`release-portable`/`release-tests`/`asan` 且生成器不再锁死；`tools/build.sh`、`tools/package.ps1` 用 `vswhere` 动态定位 generator/cmake/dumpbin；PE 报告白名单 + `/loadconfig` 校验 | 双产物 SHA256 不同（`dist/PACKAGING-SUMMARY.txt`）；standalone 无 `themes/` 目录仍可运行；PE 非系统依赖为空、Security Cookie/Guard CF 表 PASS | ✅ |
 | `DEV-02`/`BR-08` | 空载工作集 > 30 MB | 启动后空闲 3.5s 一次性 `SetProcessWorkingSetSize(-1,-1)`（活动时顺延/最小化再修剪）+ 全链路按需懒加载（FontManager/TextFormat/文件树/TSQuery 懒编译） | Release 连续 3 次：启动 66.9/67.9/70.8ms，空闲 WS 15.9/17.1/17.2MB，私有 29.3/29.9/30.6MB | ✅ |
-| `DEV-03`/`BR-09` | Batch 语法缺失 / `-isystem` 截断 | vendor `tree-sitter-batch v0.11.1`（MIT，SHA256 锁定，`cmake/Dependencies.lock`）+ `LanguageRegistry/TsEngine/HighlightMapper/DocumentAnalyzer/BreadcrumbTracker` 接入；`-isystem` 偏移修正（支持 `-isystem/path` 与 `-isystem=/path`） | `.bat` 高亮/标签面包屑/未闭合引号诊断（`intel_batch` 6 用例/56 断言）；`v101-batch.png`；四形式 `-isystem` 单测 | ✅ |
+| `DEV-03`/`BR-09` | Batch 语法缺失 / `-isystem` 截断 | vendor `tree-sitter-batch v0.11.1`（MIT，SHA256 锁定，`cmake/Dependencies.lock`）+ `LanguageRegistry/TsEngine/HighlightMapper/DocumentAnalyzer/BreadcrumbTracker` 接入；`-isystem` 偏移修正（支持 `-isystem/path` 与 `-isystem=/path`） | `.bat` 高亮/标签面包屑/未闭合引号诊断（`intel_batch` 6 用例/56 断言）；`v102-workspace.png`；四形式 `-isystem` 单测 | ✅ |
 | `DEV-04`/`BR-10` | 缺 Fuzz / SV-03/11/12 未自动化 / 实机验证 | 新增 `tests/fuzz/fuzz_core_driver.cpp`（PieceTable/TextCodec/SearchEngine/TsEngine/quoteWindowsArgument 确定性变异，ASan 下 141,171 轮）；新增 `sv_03_dll_hijack.cpp`、`sv_11_sv12_audit.cpp`；新增 `--ime-self-test`、`--self-test-single-instance`、`NPIDE_DEBUG_DPI` 验证通道；真实 LuaLS 3.19.2 联调 | ASan 0 报告；SV-03 marker=0 / SV-11 diff=0 / SV-12 0 网络 DLL；IME `delta={0,0}`；150%/200% 截图；LuaLS Ready 181–237ms、诊断 3–8 条、cleanup 3–4ms/残留 0 | ✅ |
 | `DEV-05`/`BR-11` | `_logs/`/`_cache/` 残留 | 新增 `tools/clean_workspace.ps1`（build*/_logs/_cache/测试残留一键净化）；打包脚本从干净源码树导出 | 交付前净化执行记录；`dist/` 齐备 | ✅ |
 
@@ -59,15 +59,15 @@
 | Release | **100% tests passed, 0 failed out of 8**；启动 66.9–70.8 ms / 空闲工作集 15.9–17.2 MB / 私有 25.0–30.6 MB |
 | ASan (RelWithDebInfo) | **100% tests passed, 0 failed out of 8**；`npide_fuzz_smoke`（141,171 轮）与真实 LuaLS 用例 **0 条 AddressSanitizer 报告** |
 
-回归日志：`docs/evidence/final3_ctest_{debug,release,asan}.log`、`docs/evidence/verification-console.log`。
+回归日志：`docs/evidence/v102_ctest_{debug,release,asan}.log`、`docs/evidence/v102_ctest_release.log`。
 
 > 说明：`npide_test_intel` 的 40 ms 首帧解析门禁与真实 LuaLS 用例对宿主负载敏感（本机长时间满
 > 负载编译后会热降频，CPU 时间从 nominal 31.25 ms 上升并触发门禁/服务器响应超时）；安静环境下 Release
 > 实测 C++/Lua/JSON 首帧 32.24/33.16/8.78 ms（CPU 31.25 ms），真实 LuaLS Ready 181–292 ms、
 > 诊断 3–8 条、cleanup 2.8–4.5 ms、进程残留 0。建议发布门禁在无并行编译环境执行。
 
-视觉/IME/性能证据：`docs/screenshots/v101-single-file.png`、`v101-batch.png`、`v101-workspace.png`、
-`v101-dpi150.png`、`v101-dpi200.png`；`_logs/verification-summary.txt`、`docs/BENCHMARK.md`；
+视觉/IME/性能证据：`docs/screenshots/v102-single-file.png`、`v102-workspace.png`、`v102-workspace.png`、
+`v102-dpi200.png`、`v102-dpi200.png`；`_logs/verification-summary.txt`、`docs/BENCHMARK.md`；
 IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 轮、stop_max≈0.36–0.78 ms、uaf=0。
 双产物哈希与 PE 审计：`dist/PACKAGING-SUMMARY.txt`、`dist/PE-HARDENING-REPORT-*.txt`、`dist/SHA256SUMS.txt`。
 
@@ -79,3 +79,13 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 3. `clangd` 未安装在宿主机；C/C++ LSP 语义由 mock + 本地 Tree-sitter 覆盖，Lua 侧已完成真实服务器联调。
 4. `CREATE_BREAKAWAY_FROM_JOB` 回退分支在本机（无外层 Job）未运行时触发，属代码级 + 编译级验证。
 5. 发布二进制未做 Authenticode 签名（`RSK-09`：可本地复现构建/自行签名）。
+
+
+## 6 二次审查整改（`UI-NEW-01`/`UI-NEW-02`/`VULN-NEW-01`/`DOC-NEW-01` → `v1.0.2`）
+
+| 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `UI-NEW-01`/`BR-12` | 资源管理器文件树行文本负高度矩形，名称全部不可见（P0） | `FileTreePanel.cpp` 的 `label` 改为 `RectF::FromXYWH(...)`；`UiTypes.hpp` 增加 `RectF::FromLTRB()` 与聚合初始化语义注释；长文件名省略号裁剪；`src/ui` 全量复核聚合初始化 | `docs/screenshots/v102-workspace.png`：文件树全部名称完整可见 | ✅ |
+| `UI-NEW-02`/`BR-13` | 状态栏左段图标与文字叠压、右段工具链硬截断无省略号（P1） | `StatusBar.cpp`：`drawLeft` 文本起点右移 `extraWidth + 4 DIP`、宽度同步收窄；`D2DContext` 新增 `drawTextEllipsis`（`CreateEllipsisTrimmingSign` + `DWRITE_TRIMMING_GRANULARITY_CHARACTER`）；右段显式优先级（运行/编译固定、工具链最少 96 DIP 且 `…` 裁剪）；另修复诊断发布后状态栏计数不刷新 | 125%：`MSVC 19.51.36260 x64 (VS 2…`；200%：`MSV…`；盾牌/圆点零叠压 | ✅ |
+| `VULN-NEW-01`/`SR-09` | `SingleInstance::stopServer` 的 `CancelIoEx` 与工作线程关句柄存在句柄号复用竞态（低危 CWE-362） | `SingleInstance.cpp` 的 `PipeContext` 增加 `std::mutex pipeMutex` + `PublishActivePipe/ReleaseActivePipe` 助手；工作线程 `activePipe` 置位/清零 + `ClosePipeHandles` 全程持锁，`stopServer` 持锁读取并 `CancelIoEx` | `--self-test-single-instance` 3 次 ×20 轮：stop_max 0.67–0.94 ms、uaf=0；ASan 回归全绿 | ✅ |
+| `DOC-NEW-01`/`BR-14` | 截图目录遗留 v1.0.0 含缺陷旧图 `ui-smoke-01.png`（P2） | 删除旧图；以修复后版本重新采集 `v102-workspace.png`、`v102-single-file.png`、`v102-dpi200.png` 并逐张核查 | `docs/screenshots/` 仅存 `v102-*` 三张洁净图 + v1.0.1 历史图归档说明 | ✅ |

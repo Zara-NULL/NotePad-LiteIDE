@@ -24,6 +24,11 @@ struct PointF {
 inline PointF operator+(const PointF& a, const PointF& b) { return {a.x + b.x, a.y + b.y}; }
 inline PointF operator-(const PointF& a, const PointF& b) { return {a.x - b.x, a.y - b.y}; }
 
+// IMPORTANT: RectF is an {left, top, right, bottom} rectangle, NOT
+// {x, y, width, height}. Always prefer one of the named factories below when
+// constructing a rectangle from mixed semantics; a bare `RectF{a, b, c, d}`
+// aggregate initialiser silently accepts width/height in the last two slots and
+// produces a negative-height rectangle (UI-NEW-01 regression class).
 struct RectF {
     float left = 0.0f;
     float top = 0.0f;
@@ -31,6 +36,11 @@ struct RectF {
     float bottom = 0.0f;
 
     static RectF FromSize(float width, float height) { return {0.0f, 0.0f, width, height}; }
+    // Explicit left/top/right/bottom factory: documents the field order and
+    // makes accidental width/height arguments obvious at the call site.
+    static RectF FromLTRB(float left, float top, float right, float bottom) {
+        return {left, top, right, bottom};
+    }
     static RectF FromXYWH(float x, float y, float w, float h) { return {x, y, x + w, y + h}; }
 
     float width() const { return right - left; }

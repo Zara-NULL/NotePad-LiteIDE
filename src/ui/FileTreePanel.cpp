@@ -265,11 +265,16 @@ void FileTreePanel::paint(D2DContext& context) {
         }
         icons_->draw(context, icon, iconBox,
                      node.directory ? theme.panelForeground : theme.panelMutedForeground);
-        const RectF label{bounds_.left + indent + 32.0f, top,
-                          std::max(8.0f, bounds_.width() - indent - 40.0f), rowH};
-        context.drawText(node.name, fonts_->uiSmall(), label, theme.panelForeground,
-                         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
-                         true);
+        // UI-NEW-01: RectF is {left, top, right, bottom}; the old aggregate
+        // initialiser passed (width, rowHeight) as (right, bottom), which
+        // produced a negative-height rectangle and hid every tree label.
+        const RectF label = RectF::FromXYWH(
+            bounds_.left + indent + 32.0f, top,
+            std::max(8.0f, bounds_.width() - indent - 40.0f), rowH);
+        // Long names / deep nesting are clipped with a trailing ellipsis.
+        context.drawTextEllipsis(node.name, fonts_->uiSmall(), label, theme.panelForeground,
+                                 DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
     // Scrollbar.
     const float viewHeight = bounds_.bottom - header.bottom;

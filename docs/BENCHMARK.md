@@ -1,6 +1,6 @@
 # NotePad-LiteIDE 性能基准记录
 
-文档编号：`BENCH-NPIDE-001` · 日期：2026-11-23 · 版本：`v1.0.1`（首期审查整改后复测）
+文档编号：`BENCH-NPIDE-001` · 日期：2026-11-23 · 版本：`v1.0.2`（首期+二次审查整改后）
 宿主机：Windows 11 `10.0.26200` / Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / 32 GB
 构建：`windows-x64-release`（`/MT /O2 /GL /LTCG`，VS 2026 MSVC 14.51）
 

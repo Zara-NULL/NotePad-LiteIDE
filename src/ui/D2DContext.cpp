@@ -264,6 +264,7 @@ void D2DContext::releaseCompositionResources() {
 
 void D2DContext::releaseTarget() {
     brushCache_.clear();
+    ellipsisSignCache_.clear();
     gradientCache_.clear();
     releaseCompositionResources();
     hwndTarget_.Reset();
@@ -549,6 +550,61 @@ void D2DContext::drawText(std::string_view utf8, IDWriteTextFormat* format, cons
                           D2D1_COLOR_F color, DWRITE_TEXT_ALIGNMENT align,
                           DWRITE_PARAGRAPH_ALIGNMENT valign, bool wrap, bool clip) {
     drawText(Utf8ToWideText(utf8), format, rect, color, align, valign, wrap, clip);
+}
+
+IDWriteInlineObject* D2DContext::ellipsisSignFor(IDWriteTextFormat* format) {
+    if (!dwrite_ || format == nullptr) return nullptr;
+    const auto found = ellipsisSignCache_.find(format);
+    if (found != ellipsisSignCache_.end()) return found->second.Get();
+    if (ellipsisSignCache_.size() > 32) ellipsisSignCache_.clear();
+    ::Microsoft::WRL::ComPtr<IDWriteInlineObject> sign;
+    if (FAILED(dwrite_->CreateEllipsisTrimmingSign(format, sign.GetAddressOf()))) {
+        return nullptr;
+    }
+    auto [inserted, ok] = ellipsisSignCache_.emplace(format, sign);
+    (void)ok;
+    return inserted->second.Get();
+}
+
+void D2DContext::drawTextEllipsis(std::wstring_view text, IDWriteTextFormat* format,
+                                  const RectF& rect, D2D1_COLOR_F color,
+                                  DWRITE_TEXT_ALIGNMENT align,
+                                  DWRITE_PARAGRAPH_ALIGNMENT valign) {
+    if (!target_ || !dwrite_ || format == nullptr || text.empty() || rect.empty()) return;
+    IDWriteInlineObject* sign = ellipsisSignFor(format);
+    const std::wstring owned(text);
+    ::Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    // The layout box must match the target rectangle: a 1e6-tall layout with
+    // PARAGRAPH_ALIGNMENT_CENTER would centre the text far outside the clip box
+    // (that is why the first ellipsis implementation rendered nothing).
+    if (FAILED(dwrite_->CreateTextLayout(owned.c_str(), static_cast<UINT32>(owned.size()), format,
+                                         std::max(1.0f, rect.width()),
+                                         std::max(1.0f, rect.height()),
+                                         layout.GetAddressOf()))) {
+        drawText(text, format, rect, color, align, valign, false, true);
+        return;
+    }
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    layout->SetTextAlignment(align);
+    layout->SetParagraphAlignment(valign);
+    if (sign != nullptr) {
+        const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        if (FAILED(layout->SetTrimming(&trimming, sign))) {
+            drawText(text, format, rect, color, align, valign, false, true);
+            return;
+        }
+    }
+    pushClip(rect);
+    target_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush(color),
+                            D2D1_DRAW_TEXT_OPTIONS_NONE);
+    popClip();
+}
+
+void D2DContext::drawTextEllipsis(std::string_view utf8, IDWriteTextFormat* format,
+                                  const RectF& rect, D2D1_COLOR_F color,
+                                  DWRITE_TEXT_ALIGNMENT align,
+                                  DWRITE_PARAGRAPH_ALIGNMENT valign) {
+    drawTextEllipsis(Utf8ToWideText(utf8), format, rect, color, align, valign);
 }
 
 void D2DContext::pushClip(const RectF& rect) {

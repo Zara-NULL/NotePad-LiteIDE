@@ -103,6 +103,17 @@ public:
                   DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                   bool wrap = false, bool clip = true);
     void drawTextLayout(IDWriteTextLayout* layout, PointF origin, D2D1_COLOR_F color);
+    // Draws a single line clipped with a trailing ellipsis (…) when the text is
+    // wider than `rect`. Used for file-tree names and the status-bar toolchain
+    // capsule (UI-NEW-02). The trimming sign is cached per text format.
+    void drawTextEllipsis(
+        std::wstring_view text, IDWriteTextFormat* format, const RectF& rect,
+        D2D1_COLOR_F color, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    void drawTextEllipsis(
+        std::string_view utf8, IDWriteTextFormat* format, const RectF& rect,
+        D2D1_COLOR_F color, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     // Creates a layout with the given max width; caller owns the reference.
     HRESULT createTextLayout(std::wstring_view text, IDWriteTextFormat* format, float maxWidth,
@@ -119,6 +130,7 @@ public:
     // ---- brush cache -------------------------------------------------------
     ID2D1SolidColorBrush* brush(D2D1_COLOR_F color);
     ID2D1SolidColorBrush* brush(std::uint32_t rgb) { return brush(ColorHex(rgb)); }
+    IDWriteInlineObject* ellipsisSignFor(IDWriteTextFormat* format);
 
     static std::wstring Utf8ToWideText(std::string_view utf8);
 
@@ -154,6 +166,8 @@ private:
         brushCache_;
     std::unordered_map<std::uint64_t, ::Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush>>
         gradientCache_;
+    std::unordered_map<IDWriteTextFormat*, ::Microsoft::WRL::ComPtr<IDWriteInlineObject>>
+        ellipsisSignCache_;
 };
 
 }  // namespace npide::ui

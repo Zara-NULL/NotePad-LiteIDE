@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,10 @@ struct PipeContext {
     std::wstring pipeName;
     void (*callback)(const std::vector<std::string>&) = nullptr;
     std::atomic<HANDLE> activePipe{nullptr};
+    // VULN-NEW-01: serialises publishing/releasing the active pipe handle with
+    // the main thread's CancelIoEx so a handle can never be cancelled after it
+    // was closed (and potentially reused by the OS).
+    std::mutex pipeMutex;
 };
 
 namespace {
@@ -43,6 +48,25 @@ PSECURITY_DESCRIPTOR CreateOwnerOnlySecurityDescriptor() {
         return nullptr;
     }
     return descriptor;
+}
+
+void ClosePipeHandles(HANDLE* pipe, HANDLE* event);
+
+// Caller must NOT already hold context->pipeMutex (helpers lock internally).
+void PublishActivePipe(PipeContext* context, HANDLE pipe) {
+    if (context == nullptr) return;
+    std::lock_guard<std::mutex> lock(context->pipeMutex);
+    context->activePipe.store(pipe);
+}
+
+void ReleaseActivePipe(PipeContext* context, HANDLE* pipe, HANDLE* event) {
+    if (context == nullptr) {
+        if (pipe != nullptr && event != nullptr) ClosePipeHandles(pipe, event);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(context->pipeMutex);
+    context->activePipe.store(nullptr);
+    if (pipe != nullptr && event != nullptr) ClosePipeHandles(pipe, event);
 }
 
 void ClosePipeHandles(HANDLE* pipe, HANDLE* event) {
@@ -121,11 +145,10 @@ DWORD WINAPI PipeServerThread(LPVOID parameter) {
             ::Sleep(100);
             continue;
         }
-        context->activePipe.store(pipe);
+        PublishActivePipe(context.get(), pipe);
         HANDLE event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (event == nullptr) {
-            context->activePipe.store(nullptr);
-            ClosePipeHandles(&pipe, &event);
+            ReleaseActivePipe(context.get(), &pipe, &event);
             ::Sleep(50);
             continue;
         }
@@ -138,24 +161,20 @@ DWORD WINAPI PipeServerThread(LPVOID parameter) {
                 WaitOverlappedOrStop(pipe, &overlapped, context->stopEvent, nullptr);
             if (result == 0) {
                 stopping = true;
-                context->activePipe.store(nullptr);
-                ClosePipeHandles(&pipe, &event);
+                ReleaseActivePipe(context.get(), &pipe, &event);
                 break;
             }
             if (result < 0) {
-                context->activePipe.store(nullptr);
-                ClosePipeHandles(&pipe, &event);
+                ReleaseActivePipe(context.get(), &pipe, &event);
                 continue;
             }
         } else if (!connected && connectError != ERROR_PIPE_CONNECTED) {
-            context->activePipe.store(nullptr);
-            ClosePipeHandles(&pipe, &event);
+            ReleaseActivePipe(context.get(), &pipe, &event);
             continue;
         }
         if (::WaitForSingleObject(context->stopEvent, 0) == WAIT_OBJECT_0) {
             ::DisconnectNamedPipe(pipe);
-            context->activePipe.store(nullptr);
-            ClosePipeHandles(&pipe, &event);
+            ReleaseActivePipe(context.get(), &pipe, &event);
             break;
         }
         // Asynchronous read of the forwarded payload.
@@ -171,31 +190,30 @@ DWORD WINAPI PipeServerThread(LPVOID parameter) {
                 WaitOverlappedOrStop(pipe, &overlapped, context->stopEvent, &bytesRead);
             if (result == 0) {
                 stopping = true;
-                context->activePipe.store(nullptr);
-                ClosePipeHandles(&pipe, &event);
+                ReleaseActivePipe(context.get(), &pipe, &event);
                 break;
             }
             if (result < 0) {
-                context->activePipe.store(nullptr);
-                ClosePipeHandles(&pipe, &event);
+                ReleaseActivePipe(context.get(), &pipe, &event);
                 continue;
             }
         } else {
-            context->activePipe.store(nullptr);
-            ClosePipeHandles(&pipe, &event);
+            ReleaseActivePipe(context.get(), &pipe, &event);
             continue;
         }
-        context->activePipe.store(nullptr);
         ::FlushFileBuffers(pipe);
         ::DisconnectNamedPipe(pipe);
-        ClosePipeHandles(&pipe, &event);
+        ReleaseActivePipe(context.get(), &pipe, &event);
         if (bytesRead == 0 || bytesRead > buffer.size()) continue;
         const std::string payload(buffer.data(), bytesRead);
         const std::vector<std::string> paths = ParsePathPayload(payload);
         if (paths.empty()) continue;
         if (context->callback != nullptr) context->callback(paths);
     }
-    context->activePipe.store(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(context->pipeMutex);
+        context->activePipe.store(nullptr);
+    }
     if (descriptor != nullptr) ::LocalFree(descriptor);
     return 0;
 }
@@ -290,8 +308,14 @@ std::uint64_t SingleInstance::stopServer() {
     ::QueryPerformanceCounter(&start);
     if (stopEvent_ != nullptr) ::SetEvent(stopEvent_);
     if (context_) {
+        // VULN-NEW-01: CancelIoEx is only issued while holding the same mutex
+        // the worker uses to clear/close the handle. CancelIoEx is asynchronous
+        // and never blocks, so holding the lock here is deadlock-free.
+        std::lock_guard<std::mutex> pipeLock(context_->pipeMutex);
         HANDLE active = context_->activePipe.load();
-        if (active != nullptr && active != INVALID_HANDLE_VALUE) ::CancelIoEx(active, nullptr);
+        if (active != nullptr && active != INVALID_HANDLE_VALUE) {
+            ::CancelIoEx(active, nullptr);
+        }
     }
     if (pipeThread_ != nullptr) {
         // The worker observes the stop event / cancelled I/O within a few ms;

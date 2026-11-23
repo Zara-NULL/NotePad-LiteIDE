@@ -52,6 +52,7 @@ namespace {
 constexpr wchar_t kWindowClass[] = L"NoteIDE.MainWindow";
 constexpr UINT kMessageQueuedTasks = WM_APP + 1;
 constexpr UINT kMessageBuildEvents = WM_APP + 2;
+constexpr UINT kMessageDiagnosticsChanged = WM_APP + 3;
 
 constexpr UINT_PTR kTimerCaret = 1;
 constexpr UINT_PTR kTimerDraft = 2;
@@ -115,6 +116,7 @@ MainWindow::~MainWindow() {
         benchmarkTimer_ = 0;
         idleTrimScheduled_ = false;
     }
+    if (liveWindow_) liveWindow_->store(nullptr);
     editor_.setDocument(nullptr, nullptr);
 }
 
@@ -174,6 +176,19 @@ bool MainWindow::createWindow() {
                               CW_USEDEFAULT, CW_USEDEFAULT, initialWidthPx, initialHeightPx,
                               nullptr, nullptr, instance_, this);
     if (hwnd_ == nullptr) return false;
+    // UI-NEW: async diagnostic producers (tree-sitter/LSP/build) must refresh
+    // the status bar and tab badges. The bus can notify from a worker thread, so
+    // only post a message; a token guards against posting to a dead window.
+    liveWindow_ = std::make_shared<std::atomic<HWND>>(hwnd_);
+    if (services_->diagnostics) {
+        std::weak_ptr<std::atomic<HWND>> weakWindow = liveWindow_;
+        services_->diagnostics->addListener([weakWindow](std::string_view) {
+            const auto window = weakWindow.lock();
+            if (!window) return;
+            const HWND target = window->load();
+            if (target != nullptr) ::PostMessageW(target, kMessageDiagnosticsChanged, 0, 0);
+        });
+    }
     dpi_ = ::GetDpiForWindow(hwnd_);
     bool debugDpiValid = false;
     {
@@ -720,8 +735,14 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (!closeAllTabsForExit()) return 0;
             ::DestroyWindow(hwnd);
             return 0;
+        case kMessageDiagnosticsChanged:
+            updateStatusBar();
+            updateTabStrip();
+            invalidateAll();
+            return 0;
         case WM_DESTROY:
             quitting_ = true;
+            if (liveWindow_) liveWindow_->store(nullptr);
             shutdown();
             ::PostQuitMessage(exitCode_);
             return 0;

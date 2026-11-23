@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -378,6 +379,9 @@ private:
     bool breadcrumbPending_ = false;
     UINT_PTR idleTrimTimer_ = 0;
     UINT_PTR benchmarkTimer_ = 0;
+    // Lifetime token for the DiagnosticBus listener (the bus outlives the window
+    // and has no removeListener API).
+    std::shared_ptr<std::atomic<HWND>> liveWindow_;
     ULONGLONG lastActivityTick_ = 0;
     bool idleTrimScheduled_ = false;
     double benchmarkWsInitialMb_ = 0.0;

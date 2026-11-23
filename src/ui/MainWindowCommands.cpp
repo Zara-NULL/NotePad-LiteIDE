@@ -1365,6 +1365,8 @@ void MainWindow::publishSyntaxDiagnostics() {
     if (tab == nullptr || tab->analyzer == nullptr) return;
     tab->analyzer->publishSyntaxDiagnostics();
     updateTabStrip();
+    // Refresh the status-bar diagnostics counter immediately (UI-NEW-02).
+    updateStatusBar();
 }
 
 void MainWindow::publishBuildDiagnostics(std::vector<ProblemRow> problems) {

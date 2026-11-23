@@ -190,6 +190,25 @@ int RunSingleInstanceSelfTest(const std::filesystem::path& exeDir) {
     int completedRounds = 0;
     LARGE_INTEGER qpcFrequency{};
     ::QueryPerformanceFrequency(&qpcFrequency);
+    // Warm-up round (not measured): pages in the pipe-thread code and warms up
+    // the scheduler so the measured 20 rounds are not skewed by first-call
+    // cold-start latency on a busy machine.
+    {
+        const std::wstring warmupName =
+            L"NotePadLiteIDE.SelfTestWarmup." + std::to_wstring(::GetCurrentProcessId());
+        if (instance.startServer(warmupName, &SelfTestPipeCallback)) {
+            g_selfTestCounter = &received;
+            const ULONGLONG warmupDeadline = ::GetTickCount64() + 500;
+            const int warmupExpected = received.load() + 1;
+            std::vector<std::string> warmupPath{"C:/self-test/warmup.cpp"};
+            (void)instance.forwardToRunningInstance(warmupPath, warmupName);
+            while (received.load() < warmupExpected && ::GetTickCount64() < warmupDeadline) {
+                ::Sleep(1);
+            }
+            instance.stopServer();
+            received.store(0);
+        }
+    }
     for (int round = 0; round < kRounds; ++round) {
         const std::wstring pipeName =
             L"NotePadLiteIDE.SelfTest." + std::to_wstring(::GetCurrentProcessId()) + L"." +
