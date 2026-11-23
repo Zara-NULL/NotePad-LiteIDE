@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+// Minimal JSON-RPC 2.0 / LSP client over anonymous stdio pipes (FR-08/13/18/19).
+// Security: trusted L1/L2 executable only, Job Object, crash circuit breaker
+// (SB-I05 / RSK-05), and it never listens on a network port.
+#pragma once
+
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "core/ThreadPool.hpp"
+#include "intelligence/LspTypes.hpp"
+
+namespace npide {
+
+struct LspServerConfig {
+    std::string languageToken;                // "cpp", "lua", ...
+    std::filesystem::path executable;         // absolute, must be L1/L2
+    std::vector<std::string> arguments;
+    std::string rootUri;                      // file:///...
+    std::string initializationOptionsJson;    // JSON object as text (FR-19)
+    std::string workspaceConfigurationJson;   // settings object
+    std::size_t memoryLimitMb = 1536;
+    bool trustedWorkspace = false;
+};
+
+class LspClient {
+public:
+    using DiagnosticsCallback = std::function<void(const std::string& uri,
+                                                   std::vector<LspDiagnostic>)>;
+    using CompletionCallback = std::function<void(std::vector<LspCompletionEntry>)>;
+    using LocationsCallback = std::function<void(std::vector<LspLocation>)>;
+    using HoverCallback = std::function<void(LspHover)>;
+    using SignatureCallback = std::function<void(SignatureHelp)>;
+    using CodeActionsCallback = std::function<void(std::vector<LspCodeAction>)>;
+    using SemanticTokensCallback = std::function<void(std::vector<LspSemanticToken>)>;
+    using StateCallback = std::function<void(LspServerState, const std::string& message)>;
+
+    explicit LspClient(ThreadPool& pool);
+    ~LspClient();
+
+    LspClient(const LspClient&) = delete;
+    LspClient& operator=(const LspClient&) = delete;
+
+    bool start(const LspServerConfig& config, std::string* error);
+    void stop();
+
+    LspServerState state() const;
+    std::string statusText() const;
+    bool ready() const;
+
+    void setDiagnosticsCallback(DiagnosticsCallback callback);
+    void setStateCallback(StateCallback callback);
+
+    // ---- document sync ---------------------------------------------------
+    void didOpen(const std::string& uri, const std::string& languageId,
+                 std::string_view text, int version);
+    void didChange(const std::string& uri, std::string_view text, int version);
+    void didClose(const std::string& uri);
+    void didSave(const std::string& uri);
+
+    // ---- requests --------------------------------------------------------
+    void requestCompletion(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                           CompletionCallback callback);
+    void requestDefinition(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                           LocationsCallback callback);
+    void requestHover(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                      HoverCallback callback);
+    void requestSignatureHelp(const std::string& uri, std::size_t line,
+                              std::size_t utf16Char, SignatureCallback callback);
+    void requestCodeActions(const std::string& uri, const LspRange& range,
+                            const std::vector<LspDiagnostic>& diagnostics,
+                            CodeActionsCallback callback);
+    void requestSemanticTokens(const std::string& uri, SemanticTokensCallback callback);
+
+    // Raw request helper (advanced features / tests).
+    using RawResponseCallback = std::function<void(const std::string& jsonResult, bool ok)>;
+    void request(const std::string& method, const std::string& paramsJson,
+                 RawResponseCallback callback);
+
+    int crashCount() const;
+    bool circuitOpen() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace npide

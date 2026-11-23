@@ -1,0 +1,137 @@
+cmake_minimum_required(VERSION 3.24)
+
+# Third-party projects vendored under third_party/ may declare older minimums.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+project(NotePadLiteIDE
+    VERSION 1.0.0
+    DESCRIPTION "NotePad-LiteIDE - lightweight native IDE for Windows"
+    LANGUAGES C CXX RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+
+if(NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+    # NFR-07: static CRT (/MT) so no VC++ Redistributable is required.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+option(NPIDE_BUILD_TESTS "Build unit / security / bench test targets" ON)
+option(NPIDE_ENABLE_ASAN "Enable AddressSanitizer (test configurations)" OFF)
+option(NPIDE_ENABLE_LTO "Enable /GL + /LTCG for Release targets" ON)
+option(NPIDE_GRAMMAR_P1 "Build the optional P1 grammar set" OFF)
+
+set(NPIDE_SRC "${PROJECT_SOURCE_DIR}/src")
+set(NPIDE_RES "${PROJECT_SOURCE_DIR}/resources")
+
+include(cmake/CompilerOptions.cmake)
+include(cmake/AppSources.cmake)
+include(cmake/Dependencies.cmake)
+
+# Every module gets:
+#   ${name}_obj : OBJECT library  -> `cmake --build ... --target ${name}_obj`
+#                 compiles ONLY that module (fast parallel iteration).
+#   ${name}     : STATIC library exported to dependent modules.
+function(npide_module name dir)
+    file(GLOB_RECURSE srcs CONFIGURE_DEPENDS "${dir}/*.cpp" "${dir}/*.hpp")
+    add_library(${name}_obj OBJECT ${srcs})
+    npide_apply_defaults(${name}_obj)
+    npide_apply_security_flags(${name}_obj)
+    target_include_directories(${name}_obj PUBLIC "${NPIDE_SRC}")
+    add_library(${name} STATIC $<TARGET_OBJECTS:${name}_obj>)
+    target_include_directories(${name} PUBLIC "${NPIDE_SRC}")
+endfunction()
+
+# ---------------------------------------------------------------- core layer
+npide_module(npide_core "${NPIDE_SRC}/core")
+target_link_libraries(npide_core_obj PUBLIC npide_json)
+target_link_libraries(npide_core PUBLIC npide_json)
+
+# ------------------------------------------------------------ security layer
+npide_module(npide_security "${NPIDE_SRC}/security")
+target_link_libraries(npide_security_obj PUBLIC npide_core PRIVATE advapi32 shell32 ole32)
+target_link_libraries(npide_security PUBLIC npide_core PRIVATE advapi32 shell32 ole32)
+
+# ------------------------------------------------------------ platform layer
+npide_module(npide_platform "${NPIDE_SRC}/platform")
+target_link_libraries(npide_platform_obj PUBLIC npide_core npide_security
+    PRIVATE advapi32 shell32 ole32 user32 imm32 shlwapi)
+target_link_libraries(npide_platform PUBLIC npide_core npide_security
+    PRIVATE advapi32 shell32 ole32 user32 imm32 shlwapi)
+
+# -------------------------------------------------------------- editor layer
+npide_module(npide_editor "${NPIDE_SRC}/editor")
+target_link_libraries(npide_editor_obj PUBLIC npide_core npide_platform PRIVATE npide_pcre2)
+target_link_libraries(npide_editor PUBLIC npide_core npide_platform PRIVATE npide_pcre2)
+
+# --------------------------------------------------------- intelligence layer
+npide_module(npide_intel "${NPIDE_SRC}/intelligence")
+target_link_libraries(npide_intel_obj
+    PUBLIC npide_core npide_editor npide_security npide_platform npide_grammars
+    PRIVATE npide_json npide_pcre2)
+target_link_libraries(npide_intel
+    PUBLIC npide_core npide_editor npide_security npide_platform npide_grammars
+    PRIVATE npide_json npide_pcre2)
+
+# Embedded tree-sitter queries (single-exe build stays self contained).
+include(cmake/GenerateQueries.cmake)
+npide_generate_queries("${NPIDE_GRAMMAR_DIR}" "${CMAKE_BINARY_DIR}/generated")
+target_sources(npide_intel_obj PRIVATE "${CMAKE_BINARY_DIR}/generated/npide_generated_queries.cpp")
+target_include_directories(npide_intel_obj PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_include_directories(npide_intel PRIVATE "${CMAKE_BINARY_DIR}/generated")
+
+# ----------------------------------------------------------- toolchain layer
+npide_module(npide_toolchain "${NPIDE_SRC}/toolchain")
+target_link_libraries(npide_toolchain_obj
+    PUBLIC npide_core npide_security npide_platform
+    PRIVATE npide_json advapi32 ole32 shell32)
+target_link_libraries(npide_toolchain
+    PUBLIC npide_core npide_security npide_platform
+    PRIVATE npide_json advapi32 ole32 shell32)
+
+# ------------------------------------------------------------------- UI layer
+npide_module(npide_ui "${NPIDE_SRC}/ui")
+target_link_libraries(npide_ui_obj
+    PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform
+    PRIVATE d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)
+target_link_libraries(npide_ui
+    PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform
+    PRIVATE d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)
+
+# ------------------------------------------------------------ application exe
+set(NPIDE_GENERATED_RES "${CMAKE_BINARY_DIR}/generated_res")
+configure_file("${NPIDE_RES}/app.rc.in" "${NPIDE_GENERATED_RES}/app.rc" @ONLY)
+add_custom_command(
+    OUTPUT "${NPIDE_GENERATED_RES}/app.ico"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${NPIDE_RES}/app.ico" "${NPIDE_GENERATED_RES}/app.ico"
+    DEPENDS "${NPIDE_RES}/app.ico" VERBATIM)
+add_custom_target(npide_icon DEPENDS "${NPIDE_GENERATED_RES}/app.ico")
+
+npide_glob_app_src(NPIDE_APP_SRC)
+add_executable(NotePadLiteIDE WIN32 ${NPIDE_APP_SRC} "${NPIDE_GENERATED_RES}/app.rc")
+npide_apply_defaults(NotePadLiteIDE)
+npide_apply_security_flags(NotePadLiteIDE)
+target_include_directories(NotePadLiteIDE PRIVATE "${CMAKE_BINARY_DIR}/generated_res")
+target_link_libraries(NotePadLiteIDE PRIVATE npide_ui)
+set_target_properties(NotePadLiteIDE PROPERTIES
+    VS_DEBUGGER_WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+add_dependencies(NotePadLiteIDE npide_icon)
+
+# ------------------------------------------------------------------- tests
+if(NPIDE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+include(cmake/BoundaryCheck.cmake)
+
+message(STATUS "")
+message(STATUS "NotePad-LiteIDE ${PROJECT_VERSION}")
+message(STATUS "  generator         : ${CMAKE_GENERATOR}")
+message(STATUS "  tests             : ${NPIDE_BUILD_TESTS}")
+message(STATUS "  ASan              : ${NPIDE_ENABLE_ASAN}")
+message(STATUS "  LTO Release       : ${NPIDE_ENABLE_LTO}")
+message(STATUS "  source dir        : ${PROJECT_SOURCE_DIR}")
+message(STATUS "")

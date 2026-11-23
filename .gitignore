@@ -1,0 +1,14 @@
+# Build output
+/build/
+/out/
+/_cache/
+/.vs/
+*.user
+*.VC.db
+*.pdb
+*.ilk
+*.obj
+*.log
+
+# Local session data (portable mode)
+/userdata/

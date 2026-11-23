@@ -1,0 +1,21 @@
+{
+  // JSONC: 注释与尾逗号均为合法输入（FR-07 / Q-02）
+  "compiler": {
+    "msvc": [
+      {
+        "name": "MSVC x64",
+        "includePath": ["C:/Program Files/Microsoft Visual Studio/2026/VC/Tools/MSVC/14.51/include"],
+        "defines": ["_WIN32", "_MSC_VER=1951"],
+      },
+    ],
+    "lua": {
+      "version": "5.4",
+      "path": ["C:/lua/?.lua"],
+    },
+  },
+  "editor": {
+    "font": "Cascadia Mono",
+    "size": 12,
+    "wordWrap": false
+  },
+}

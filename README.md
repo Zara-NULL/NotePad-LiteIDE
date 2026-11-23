@@ -1,0 +1,183 @@
+# NotePad-LiteIDE（NoteIDE）
+
+> Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
+> 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
+
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.0.0`
+- 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
+- 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
+- **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
+
+---
+
+## 1 核心特性
+
+| 支柱 | 能力 |
+|---|---|
+| **Notepad 行为基线** | 多标签、毫秒级冷启动、多编码/换行符无损探测、100 MB 大文件秒开、未保存草稿会话恢复、DWM Mica、PerMonitorV2 HiDPI、完整中文 IME 组字 |
+| **代码高亮与面包屑** | Tree-sitter 增量语法高亮（C / C++ / Lua / JSON+C / Markdown / CMake / PowerShell 内置，另含轻量词法降级语言）、彩虹括号、折叠、双段面包屑（路径 + AST 符号作用域）与弹出快跳 |
+| **自动纠错与补全** | Tree-sitter `ERROR`/`MISSING` 实时语法诊断、L0 安全微纠错（智能括号闭合/缩进）、L1 Quick Fix（缺分号/缺 `end`/JSON 修复，全部可单步撤销）、本地 `< 30 ms` 补全 + Snippet、LSP 语义补全合并 |
+| **上下文关联** | 受控项目根嗅探（≤ 5 层、Symlink 环路熔断）、`#include`/`require` 自动关联主机标准库与 SDK、后台轻量符号索引（`F12` 定义/引用/大纲/全局符号） |
+| **编译器嗅探与构建** | 多源并发探测 MSVC（`vswhere`+SDK）、Clang/LLVM、MinGW-w64/GCC、Lua 工具链、CMake/Ninja/MSBuild 及多语言运行时；工具链快照缓存 + 内存环境块直注（跳过 `vcvars`）、零 Shell `CreateProcessW` + Job Object 隔离、并行编译、错误行点击跳转、F7 编译 / F5 编译运行 |
+| **渐进式双态** | 单文件极简 Notepad 态 ⇄ 工作区轻量 IDE 态平滑展开，状态栏与侧栏按需出现 |
+| **安全与隐私** | 100% 离线零遥测、`asInvoker` 标准用户、工作区零信任（Workspace Trust）、编译器三级路径信任（L1/L2/L3）、零全局环境变量与注册表写入 |
+
+---
+
+## 2 构建（离线、可复现）
+
+### 2.1 环境要求
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| Windows | 10 1903+ / 11 x64 | 当前 CI 基线 Windows 11 `10.0.26200` |
+| Visual Studio | 2026（MSVC 14.51+，含 Windows SDK 10.0.26100） | 亦兼容 VS 2022（MSVC 14.3x） |
+| CMake | ≥ 3.24（VS 内置 4.3.1 已实测） | `CMakePresets.json` 锁定 |
+| 其它 | 无 | 全部依赖已 vendor 于 `third_party/`，**断网可构建** |
+
+### 2.2 一键构建与测试
+
+```bash
+# 在仓库根目录（Windows Git Bash 示例；CMake 使用 VS 自带的即可）
+tools/build.sh debug       # Debug 配置 + 全量单测
+tools/build.sh release     # Release（/MT /O2 /GL /LTCG）
+tools/build.sh asan        # ASan 模糊测试配置
+```
+
+等价的显式命令：
+
+```bash
+cmake --preset windows-x64-debug
+cmake --build build/debug --config Debug --parallel
+ctest --test-dir build/debug -C Debug --output-on-failure
+```
+
+产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
+
+### 2.3 双形态打包（Q-05）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/package.ps1
+```
+
+输出 `dist/`：
+
+- `NotePad-LiteIDE-1.0.0-standalone/` — 严格单 `.exe`，静态 CRT，随拷随用；
+- `NotePad-LiteIDE-1.0.0-portable/` — 精简便携绿包（含 `portable.flag`、`themes/`），数据写入同级 `userdata/`；
+- `SHA256SUMS.txt`、`PE-HARDENING-REPORT.txt`。
+
+### 2.4 目录结构
+
+```text
+NotePad-LiteIDE/
+├── CMakeLists.txt / CMakePresets.json
+├── cmake/                  # 依赖锁定、语法查询嵌入、安全编译策略、架构边界检查
+├── third_party/            # 离线 vendor（tree-sitter + 8 语法、json、Catch2、PCRE2）
+├── resources/              # app.manifest（asInvoker/PerMonitorV2）、app.rc、原创图标、主题
+├── src/
+│   ├── core/               # 零 UI 依赖：UTF 编解码、PieceTable、编码探测、配置、会话
+│   ├── editor/             # 文档模型、撤销事务、视图几何、查找替换
+│   ├── intelligence/       # Tree-sitter、诊断、微纠错/QuickFix、补全、上下文、符号索引、LSP
+│   ├── toolchain/          # 多源嗅探、快照缓存、环境直注、零 Shell 构建、输出解析
+│   ├── security/           # Workspace Trust、L1/L2/L3 信任、路径护栏、脱敏日志、熔断阈值
+│   ├── platform/           # Win32 封装：原子写盘、文件监听、JobObject 进程、IMM32、DPI
+│   ├── ui/                 # 仅此处允许 D2D/DWrite/DWM：主窗、标签、视口、面包屑、面板
+│   └── app/                # wWinMain、命令行、单实例 IPC、服务装配
+└── tests/                  # unit / security(SV 对抗) / fuzz / bench
+```
+
+> **架构铁律（NFR-09）**：`core/editor/intelligence/toolchain/security` 物理禁止引用 `ui/`、`d2d1.h`、`dwrite.h` 或窗口句柄创建代码；该规则由 `cmake/BoundaryCheck.cmake` 在 configure 阶段强制校验，单元测试工程不链接 Direct2D。
+
+---
+
+## 3 使用说明
+
+### 3.1 命令行
+
+```text
+NotePadLiteIDE.exe [选项] [文件|目录|文件:行:列 ...]
+
+  file.cpp:42:10     打开文件并定位到第 42 行第 10 列（1-based）
+  <目录>             以工作区模式打开文件夹
+  -n, --new-window   强制新窗口
+  --profile <name>   使用指定工具链预设
+  --safe-mode        安全模式：不嗅探工具链、不启动 LSP、不索引
+  --portable         强制便携模式（数据写入 exe 同级 userdata/）
+  --smoke <ms>       [自检] 建窗渲染指定毫秒后退出
+  --benchmark        [自检] 无窗口性能基准，输出启动/内存指标
+  -v, --version      版本信息
+  -h, --help         帮助
+```
+
+### 3.2 快捷键
+
+| 快捷键 | 功能 | 快捷键 | 功能 |
+|---|---|---|---|
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | 新建 / 打开 / 保存 | `F7` | 编译当前文件 |
+| `Ctrl+Shift+S` | 另存为 | `F5` | 编译并运行 |
+| `Ctrl+W` / `Ctrl+Tab` | 关闭标签 / 切换标签 | `Ctrl+.` | Quick Fix（灯泡） |
+| `Ctrl+F` / `Ctrl+H` | 查找 / 替换 | `F12` | 跳转定义 |
+| `Ctrl+G` | 跳转行 | `Shift+F12` | 查找所有引用 |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 | `Ctrl+Shift+O` | 当前文件大纲 |
+| `Ctrl+滚轮` / `Ctrl++` / `Ctrl+-` | 缩放 | `Ctrl+T` | 工作区符号快搜 |
+| `Ctrl+Shift+F` | 工作区全局搜索 | `F11` | 专注模式（隐藏辅助栏） |
+| `Ctrl+B` | 展开/收起侧栏 | `Ctrl+Shift+S` | 工具链面板 |
+
+### 3.3 双态布局
+
+- **单文件 Notepad 态**：打开单个文本/源码文件时只呈现 标签栏 + 轻量菜单 +（代码文件可选）面包屑 + 编辑区 + 状态栏；无侧栏、无面板。
+- **工作区 IDE 态**：打开文件夹或执行全局搜索/构建时，平滑展开左侧虚拟化文件树与底部 输出/问题/搜索结果 面板；`F11` 随时回到专注外观。
+
+### 3.4 编码与换行
+
+状态栏显示实际编码（UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030 / ANSI）与 EOL（CRLF/LF/CR）。保存严格保留原文件编码、BOM 与每行原有换行符，仅通过“以编码重新加载 / 转换保存”显式转换。写盘使用同目录临时文件 + `MoveFileExW` 原子替换，保留只读属性与 NTFS 权限。
+
+### 3.5 工作区信任（Workspace Trust）
+
+首次打开外部目录时进入**受限态**：允许编辑、高亮、本地诊断与面包屑；**不**自动执行构建任务、不加载工作区自定义脚本/配置、不启动工作区关联 LSP。顶部横幅点击“信任此文件夹”后进入完整模式，信任记录保存于配置目录，可按目录撤销。
+
+### 3.6 编译器自动嗅探与 F7 直编
+
+启动后后台并发探测主机工具链（约 1.5 s 内），状态栏胶囊显示默认工具链。首次使用时生成工具链环境快照并缓存；之后每次编译直接从缓存构造内存环境块（`PATH/INCLUDE/LIB` 等），**不再调用 `vcvars64.bat`**，单次 MSVC 拉起较传统方式节省 1.5 s 以上。F7 无需任何工程文件即可编译当前单文件，F5 编译并运行，输出面板中的错误行可直接点击跳转源码行列。
+
+---
+
+## 4 安全边界与隐私（摘要）
+
+完整条款见 `03-工程任务安全边界说明.md`（`SEC-NPIDE-001`）。
+
+- **洁净室红线**：不反编译/反汇编微软二进制，不复用其图标/位图/代码/本地化字符串。
+- **系统零侵入**：`asInvoker` 标准用户；不替换系统 `notepad.exe`、不写 IFEO；不写 `HKCU\Environment` / `HKLM` 环境变量，不广播 `WM_SETTINGCHANGE("Environment")`。
+- **零 Shell**：编译器/探针/LSP 一律 `CreateProcessW`（显式 `lpApplicationName` + 严格参数转义）并挂 Job Object，全树可秒杀；绝不 `cmd /c`、`powershell -Command`、`ShellExecute`。
+- **工作区零信任**：未信任目录不执行任何工作区脚本/构建配置；上下文嗅探仅静态白名单读取。
+- **编译器路径三级信任**：L1 官方/系统目录、L2 受控用户包管理器、L3（工作区/TEMP/Downloads/Desktop/UNC/可移动盘）**永不自动探测**，仅允许用户手动添加并经二次确认。
+- **边界与熔断**：向上项目根探测 ≤ 5 层；NTFS Junction/Symlink 环路用文件唯一 ID 熔断；`> 20 MB` 文件、`> 100 KB` 单行、`> 256` 层 AST 嵌套自动降级保护。
+- **隐私**：100% 离线，无任何遥测/自动更新/云端补全；日志默认脱敏（Token/密码/代理凭据），绝不记录源码正文。
+- **进程树清理**：停止编译/关闭工作区时 `< 500 ms` 连根清剿 `cl.exe`/`link.exe`/`ninja.exe` 子进程树。
+
+---
+
+## 5 测试与验收
+
+```text
+tests/unit/        Catch2 单元测试（core/editor/intelligence/toolchain/security）
+tests/security/    安全对抗矩阵 SV-01 ~ SV-14（伪造编译器、注入文件名、Junction 环路、环境零污染…）
+tests/fuzz/        解析器/编码/大文件抗 DoS 压测（ASan 构建）
+tests/bench/       启动/内存/100MB 大文件/高亮/补全/构建直注对比 vcvars 基准
+```
+
+```bash
+ctest --test-dir build/debug -C Debug --output-on-failure   # 全量
+ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
+```
+
+验收矩阵（`AC-01`~`AC-16`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
+
+---
+
+## 6 已知限制（v1.0）
+
+- P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
+- LSP 采用“自动发现主机已装服务器”策略（`Q-03`），不捆绑任何重型 LSP 二进制；未安装 `clangd` / `lua-language-server` 时自动降级为纯本地 Tree-sitter 能力。
+- 代码调试器、插件市场、云端同步按需求单“明确不做”范围不提供。
