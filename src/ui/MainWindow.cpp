@@ -353,7 +353,9 @@ void MainWindow::initializeSubsystems() {
         [this](int index) { onBreadcrumbSymbolClicked(index); }, [this]() { showQuickOpenPopup(); }});
     fileTree_.initialize(&fonts_, &theme_, &icons_);
     fileTree_.setDelegate(FileTreePanel::Delegate{
-        [this](const std::filesystem::path& path) { openFile(path, std::nullopt); },
+        [this](const std::filesystem::path& path) {
+            openFile(path, std::nullopt, FileOpenSource::TreeView);
+        },
         [this](const std::filesystem::path&) {}, [this]() { refreshFileTree(); }, [this]() {
             sidebarVisible_ = false;
             relayoutAndPaint();
@@ -369,10 +371,19 @@ void MainWindow::initializeSubsystems() {
     quickJump_.setDelegate(QuickJumpPopup::Delegate{
         [this](const PopupItem& item) {
             if (!item.file.empty()) {
-                openFile(item.file, item.position);
-                editor_.revealOffset(
-                    editor_.document() ? editor_.document()->buffer().offsetAt(item.position) : 0,
-                    false);
+                std::error_code directoryError;
+                const bool isDirectory =
+                    item.isDirectory || std::filesystem::is_directory(item.file, directoryError);
+                if (isDirectory) {
+                    // UI-R4-02: never route directories through openFile().
+                    openFolder(item.file);
+                } else {
+                    openFile(item.file, item.position, FileOpenSource::Internal);
+                    editor_.revealOffset(editor_.document()
+                                             ? editor_.document()->buffer().offsetAt(item.position)
+                                             : 0,
+                                         false);
+                }
             }
             invalidateAll();
         },
@@ -395,12 +406,14 @@ void MainWindow::initializeSubsystems() {
         [this](const std::string& id) {
             activeToolchainId_ = id;
             if (services_->buildManager != nullptr) services_->buildManager->setActiveToolchainId(id);
+            services_->settings.toolchainActiveId = id;
             saveSettings();
             refreshToolchainCapsule();
+            setTransientMessage("已切换活动工具链");
         },
         [this]() { refreshToolchain(true); },
         [this](const std::filesystem::path& executable) {
-            if (services_->prober == nullptr || services_->buildManager == nullptr) return;
+            if (services_->buildManager == nullptr) return;
             ToolchainInfo info;
             info.kind = ToolchainKind::Gcc;
             info.family = CompilerFamily::Gcc;
@@ -422,27 +435,74 @@ void MainWindow::initializeSubsystems() {
             info.root = executable.parent_path().parent_path();
             info.tools[info.kind] = executable;
             info.installSource = "manual";
-            info.id = "manual-" + name + "-" + std::to_string(::GetTickCount64());
-            ToolchainSnapshot snapshotCopy;
-            if (toolchainSnapshot_) snapshotCopy = *toolchainSnapshot_;
-            snapshotCopy.toolchains.push_back(info);
-            auto merged = std::make_shared<ToolchainSnapshot>(snapshotCopy);
-            toolchainSnapshot_ = merged;
-            services_->buildManager->setSnapshot(merged);
-            if (!activeToolchainId_.empty() && activeToolchainId_ != info.id) {
-                // keep current active selection
-            } else {
-                activeToolchainId_ = info.id;
-                services_->buildManager->setActiveToolchainId(info.id);
+            std::string error;
+            if (!services_->buildManager->addManualToolchain(info, &error)) {
+                setTransientMessage("手动工具链添加失败: " + error);
+                return;
             }
-            toolchainDialog_.updateSnapshot(merged);
+            // Merge the newly approved manual entries into the visible snapshot
+            // without losing the automatically detected toolchains.
+            const std::shared_ptr<const ToolchainSnapshot> managerSnapshot =
+                services_->buildManager->snapshot();
+            ToolchainSnapshot merged;
+            if (toolchainSnapshot_ != nullptr) merged = *toolchainSnapshot_;
+            if (managerSnapshot != nullptr) {
+                for (const auto& candidate : managerSnapshot->toolchains) {
+                    if (!candidate.manuallyApproved) continue;
+                    bool alreadyPresent = false;
+                    for (const auto& existing : merged.toolchains) {
+                        if (existing.id == candidate.id) {
+                            alreadyPresent = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyPresent) merged.toolchains.push_back(candidate);
+                }
+            }
+            auto mergedSnapshot = std::make_shared<ToolchainSnapshot>(std::move(merged));
+            toolchainSnapshot_ = mergedSnapshot;
+            services_->buildManager->setSnapshot(mergedSnapshot);
+            // Select the manual toolchain that was just added.
+            const ToolchainInfo* added = nullptr;
+            for (const auto& candidate : mergedSnapshot->toolchains) {
+                if (!candidate.manuallyApproved) continue;
+                for (const auto& [kind, toolPath] : candidate.tools) {
+                    (void)kind;
+                    if (path::EqualI(npide::path::PathToUtf8(toolPath),
+                                     npide::path::PathToUtf8(executable))) {
+                        added = &candidate;
+                        break;
+                    }
+                }
+                if (added != nullptr) break;
+            }
+            if (added != nullptr) {
+                activeToolchainId_ = added->id;
+                services_->buildManager->setActiveToolchainId(activeToolchainId_);
+                services_->settings.toolchainActiveId = activeToolchainId_;
+            }
+            // Persist the approved manual path list for the next session.
+            const std::string manualPath = npide::path::PathToUtf8(executable);
+            bool persisted = false;
+            for (const auto& entry : services_->settings.manualToolchainPaths) {
+                if (path::EqualI(entry, manualPath)) {
+                    persisted = true;
+                    break;
+                }
+            }
+            if (!persisted) services_->settings.manualToolchainPaths.push_back(manualPath);
+            saveSettings();
+            toolchainDialog_.updateSnapshot(mergedSnapshot);
             refreshToolchainCapsule();
-            setTransientMessage("已添加手动工具链（L3）");
+            setTransientMessage("已添加手动工具链（L3），可直接 F7 编译");
+            relayoutAndPaint();
         },
         [this](bool debugPreset, const std::string& flags) {
-            (void)debugPreset;
+            buildDebugPreset_ = debugPreset;
             customBuildFlags_ = flags;
+            if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(flags);
         },
+        [this](const std::string& flags) { customBuildFlags_ = flags; },
         [this]() { relayoutAndPaint(); }});
     // ---- editor viewport context ------------------------------------------
     EditorViewportContext editorContext;
@@ -492,7 +552,7 @@ void MainWindow::initializeSubsystems() {
             openFolder(target.path);
             openedSomething = true;
         } else {
-            openFile(target.path, target.position);
+            openFile(target.path, target.position, FileOpenSource::CommandLine);
             openedSomething = true;
         }
     }
@@ -530,6 +590,14 @@ void MainWindow::initializeSubsystems() {
     }
     if (options_.imeSelfTest) {
         queueUiTask([this]() { runImeSelfTest(); });
+    }
+    if (options_.openSettings) {
+        // Scripted/screenshot mode: open userdata/config.json once ready.
+        queueUiTask([this]() { commands_.execute(Command::OpenSettings); });
+    }
+    if (options_.portable) {
+        setTransientMessage("已启用 --portable 便携模式，数据目录: " +
+                            npide::path::PathToUtf8(services_->paths.baseDir));
     }
     if (options_.smokeTest) beginSmoke();
     if (options_.benchmarkMode) ::ShowWindow(hwnd_, SW_SHOWNORMAL);
@@ -715,7 +783,7 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 if (std::filesystem::is_directory(file, ec)) {
                     openFolder(file);
                 } else {
-                    openFile(file, std::nullopt);
+                    openFile(file, std::nullopt, FileOpenSource::Forwarded);
                 }
             }
             return 0;
@@ -1673,6 +1741,9 @@ void MainWindow::runImeSelfTest() {
 
 void MainWindow::saveSettings() {
     if (services_ == nullptr || services_->config == nullptr) return;
+    // FUNC-R4-02: the user saved a syntactically invalid config.json; keep the
+    // old settings and do not clobber the user's in-editor attempt.
+    if (configReloadFailed_) return;
     services_->settings.SaveTo(*services_->config);
     std::string error;
     services_->config->saveIfDirty(&error);
@@ -1680,6 +1751,9 @@ void MainWindow::saveSettings() {
 
 void MainWindow::saveWindowPlacement() {
     if (hwnd_ == nullptr || services_->config == nullptr) return;
+    // Never write through a ConfigStore whose on-disk JSON failed to parse:
+    // that would clobber the user's in-editor fix attempt (FUNC-R4-02).
+    if (configReloadFailed_) return;
     WINDOWPLACEMENT placement{};
     placement.length = sizeof(placement);
     if (::GetWindowPlacement(hwnd_, &placement)) {

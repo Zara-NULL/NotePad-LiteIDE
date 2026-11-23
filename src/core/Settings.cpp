@@ -38,6 +38,77 @@ void SetDoubleIfChanged(ConfigStore& config, std::string_view key, double value)
     }
 }
 
+std::string ReadToolchainActiveId(const ConfigStore& config) {
+    const nlohmann::json& root = config.root();
+    if (!root.is_object()) {
+        return {};
+    }
+    const auto toolchainIt = root.find("toolchain");
+    if (toolchainIt == root.end() || !toolchainIt->is_object()) {
+        return {};
+    }
+    const auto idIt = toolchainIt->find("activeId");
+    if (idIt == toolchainIt->end() || !idIt->is_string()) {
+        return {};  // malformed type (number/object/null): ignore instead of stringifying
+    }
+    return idIt->get<std::string>();
+}
+std::vector<std::string> ReadManualToolchainPaths(const ConfigStore& config) {
+    std::vector<std::string> paths;
+    const nlohmann::json& root = config.root();
+    if (!root.is_object()) {
+        return paths;
+    }
+    const auto toolchainIt = root.find("toolchain");
+    if (toolchainIt == root.end() || !toolchainIt->is_object()) {
+        return paths;
+    }
+    const auto listIt = toolchainIt->find("manualPaths");
+    if (listIt == toolchainIt->end() || !listIt->is_array()) {
+        return paths;
+    }
+    for (const nlohmann::json& entry : *listIt) {
+        if (!entry.is_string()) {
+            continue;  // malformed array element: skip instead of throwing
+        }
+        const std::string value = entry.get<std::string>();
+        if (!value.empty()) {
+            paths.push_back(value);
+        }
+    }
+    return paths;
+}
+
+bool ToolchainManualPathsKeyExists(const ConfigStore& config) {
+    const nlohmann::json& root = config.root();
+    if (!root.is_object()) {
+        return false;
+    }
+    const auto toolchainIt = root.find("toolchain");
+    if (toolchainIt == root.end() || !toolchainIt->is_object()) {
+        return false;
+    }
+    return toolchainIt->find("manualPaths") != toolchainIt->end();
+}
+void WriteManualToolchainPaths(ConfigStore& config,
+                               const std::vector<std::string>& paths) {
+    nlohmann::json& root = config.root();
+    if (!root.is_object()) {
+        root = nlohmann::json::object();
+    }
+    nlohmann::json& toolchain = root["toolchain"];
+    if (!toolchain.is_object()) {
+        toolchain = nlohmann::json::object();
+    }
+    nlohmann::json list = nlohmann::json::array();
+    for (const std::string& path : paths) {
+        if (!path.empty()) {
+            list.push_back(path);
+        }
+    }
+    toolchain["manualPaths"] = std::move(list);
+    config.markDirty();
+}
 void SetStringIfChanged(ConfigStore& config, std::string_view key, std::string_view value) {
     static constexpr std::string_view kMissingSentinel = "\x01npide-missing\x01";
     const std::string_view missing =
@@ -78,6 +149,8 @@ AppSettings AppSettings::FromConfig(const ConfigStore& config) {
 
     settings.theme = ThemeModeFromName(config.getString("appearance.theme", "system"));
     settings.codeTheme = config.getString("appearance.codeTheme", settings.codeTheme);
+    settings.toolchainActiveId = ReadToolchainActiveId(config);
+    settings.manualToolchainPaths = ReadManualToolchainPaths(config);
 
     settings.editor.fontFamily = config.getString("editor.fontFamily", defaults.fontFamily);
     settings.editor.fallbackFontFamily =
@@ -168,6 +241,27 @@ void AppSettings::SaveTo(ConfigStore& config) const {
     SetStringIfChanged(config, "app.defaultEncoding", defaultEncoding);
     SetStringIfChanged(config, "app.defaultLineEnding", defaultLineEnding);
     SetIntIfChanged(config, "app.recentFilesMax", recentFilesMax);
+    SetStringIfChanged(config, "toolchain.activeId", toolchainActiveId);
+    if (!ToolchainManualPathsKeyExists(config) ||
+        ReadManualToolchainPaths(config) != manualToolchainPaths) {
+        WriteManualToolchainPaths(config, manualToolchainPaths);
+    }
 }
 
+bool AppSettings::materializeConfig(ConfigStore& config, std::string* error) {
+    if (error != nullptr) {
+        error->clear();
+    }
+    if (config.configFileExists()) {
+        return true;  // never overwrite an existing user config on cold start
+    }
+    const AppSettings defaults = AppSettings::FromConfig(config);
+    defaults.SaveTo(config);
+    nlohmann::json& root = config.root();
+    if (root.is_object() && !root.contains("recentFiles")) {
+        root["recentFiles"] = nlohmann::json::array();
+        config.markDirty();
+    }
+    return config.save(error);
+}
 }  // namespace npide

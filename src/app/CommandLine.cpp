@@ -105,6 +105,22 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.showVersion = true;
             continue;
         }
+        if (argument == "--print-version") {
+            options.printVersion = true;
+            continue;
+        }
+        if (argument == "--print-help") {
+            options.printHelp = true;
+            continue;
+        }
+        if (argument == "--open-settings") {
+            options.openSettings = true;
+            continue;
+        }
+        if (argument == "--self-test-config-lifecycle") {
+            options.selfTestConfigLifecycle = true;
+            continue;
+        }
         if (argument == "--smoke") {
             options.smokeTest = true;
             if (hasNext) {
@@ -179,7 +195,7 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
 
 std::string CommandLine::usage() {
     return std::string(
-        "NotePad-LiteIDE 1.0.0 - 轻量化集成开发环境\n"
+        "NotePad-LiteIDE " NPIDE_VERSION_STRING " - 轻量化集成开发环境\n"
         "\n"
         "用法: NotePadLiteIDE.exe [选项] [文件或目录 ...]\n"
         "\n"
@@ -194,10 +210,14 @@ std::string CommandLine::usage() {
         "      --safe-mode       安全模式：不自动探测工具链、不启动 LSP\n"
         "      --profile <名称>  指定工具链预设名称\n"
         "      --portable        优先使用便携模式（同目录 userdata/）\n"
+        "      --open-settings   启动后自动打开 userdata/config.json（调试/截图）\n"
         "      --smoke [毫秒]    冒烟自检：创建窗口渲染若干帧后自动退出（默认 1500）\n"
         "      --benchmark       无交互基准：测量启动到首帧耗时与工作集后打印并退出\n"
         "  -h, --help            显示本帮助\n"
-        "  -v, --version         显示版本信息\n"
+        "  -v, --version         显示版本信息（弹窗）\n"
+        "      --print-version   把版本信息写到 stdout 后退出（脚本友好）\n"
+        "      --print-help      把帮助写到 stdout 后退出（脚本友好）\n"
+        "      --self-test-config-lifecycle  配置生命周期自检（单行 JSON）\n"
         "\n"
         "快捷键: Ctrl+N/O/S/W/F/H/G, F7 编译, F5 编译运行, F12 定义,\n"
         "        Ctrl+Shift+O 大纲, Ctrl+Shift+F 全局搜索, Ctrl+. 快速修复, F11 专注模式\n");

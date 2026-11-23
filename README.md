@@ -3,9 +3,9 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.0.2`（首期+二次审查整改版）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.0.3`（配置闭环/工具链与交互加固版）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
@@ -79,8 +79,8 @@ ctest --test-dir build/debug -C Debug --output-on-failure
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
 
-最终一轮测试结果（2026-11-23，v1.0.1）：Debug / Release / ASan 三配置 **8 个测试目标全部通过**，
-合计 **313 个测试用例、约 170 万条断言**（PieceTable 随机一致性对照占 96.7 万条），含 14.1 万轮
+最终一轮测试结果（2026-11-23，v1.0.3）：Debug / Release / ASan 三配置 **8 个测试目标全部通过**，
+合计 **319 个测试用例、约 170 万条断言**（PieceTable 随机一致性对照占 96.7 万条），含 14.1 万轮
 ASan 模糊压测、真实 `lua-language-server` 联调与 7 组端到端/性能基准。Release 构建 `/W4` 零警告。
 
 ### 2.3 双形态打包（Q-05 / `NPIDE_STANDALONE_EMBED_ONLY`）
@@ -217,7 +217,7 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 
 ---
 
-## 6 已知限制（v1.0.1）
+## 6 已知限制（v1.0.3）
 
 - P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
 - **渲染与内存**：产品默认使用 **HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、

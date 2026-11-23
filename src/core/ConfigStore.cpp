@@ -221,11 +221,47 @@ AppPaths AppPaths::resolve(const std::filesystem::path& exeDirectory) {
 }
 
 AppPaths AppPaths::resolveWithFallback(const std::filesystem::path& exeDirectory,
-                                       std::string* usedFallbackReason) {
+                                       std::string* usedFallbackReason, bool forcePortable) {
     if (usedFallbackReason != nullptr) {
         usedFallbackReason->clear();
     }
     const AppPaths standard = AppPaths::resolve(exeDirectory);
+
+    if (forcePortable) {
+        // CLI --portable (BR-19): use exeDir/userdata even when portable.flag is
+        // absent. This takes precedence over the flag / AppData detection.
+        const AppPaths forced = BuildPaths(standard.exeDir, standard.exeDir / L"userdata",
+                                           standard.exeDir / L"userdata", true);
+        std::string forcedError;
+        if (EnsureUsableLayout(forced, &forcedError)) {
+            if (usedFallbackReason != nullptr) {
+                *usedFallbackReason = "cli-forced-portable";
+            }
+            return forced;
+        }
+        // Forced portable is not writable: degrade to %TEMP%, never AppData.
+        std::error_code tempError;
+        const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(tempError);
+        if (!tempError && !tempRoot.empty()) {
+            const std::filesystem::path processDirectory =
+                tempRoot / (std::wstring(kAppDirectoryName) + L"-" +
+                            std::to_wstring(::GetCurrentProcessId()));
+            const AppPaths tempLayout =
+                BuildPaths(standard.exeDir, processDirectory, processDirectory, false);
+            std::string tempLayoutError;
+            if (EnsureUsableLayout(tempLayout, &tempLayoutError)) {
+                if (usedFallbackReason != nullptr) {
+                    *usedFallbackReason = "cli-forced-portable->temp";
+                }
+                return tempLayout;
+            }
+        }
+        if (usedFallbackReason != nullptr) {
+            *usedFallbackReason = "cli-forced-portable->failed";
+        }
+        return standard;
+    }
+
     std::string primaryError;
     if (EnsureUsableLayout(standard, &primaryError)) {
         return standard;
@@ -269,7 +305,6 @@ AppPaths AppPaths::resolveWithFallback(const std::filesystem::path& exeDirectory
     }
     return standard;
 }
-
 bool AppPaths::ensureDirectories(std::string* error) const {
     const std::filesystem::path directories[] = {baseDir,       localDir,    sessionDir,
                                                  draftDir,      cacheDir,    buildCacheDir,
@@ -376,6 +411,78 @@ bool ConfigStore::saveIfDirty(std::string* error) {
     return true;
 }
 
+bool ConfigStore::configFileExists() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::error_code error;
+    return std::filesystem::exists(paths_.configFile, error) && !error;
+}
+
+bool ConfigStore::saveIfMissing(std::string* error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::error_code existsError;
+    if (std::filesystem::exists(paths_.configFile, existsError) && !existsError) {
+        return true;  // never overwrite an existing user configuration
+    }
+    if (!paths_.ensureDirectories(error)) {
+        return false;
+    }
+    if (!WriteConfigFile(paths_.configFile, root_, error)) {
+        return false;
+    }
+    dirty_ = false;
+    return true;
+}
+
+std::vector<std::string> ConfigStore::recentFiles() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> files;
+    int maximum = 15;
+    const nlohmann::json* maxNode = FindNode(root_, "app.recentFilesMax");
+    if (maxNode != nullptr) {
+        if (maxNode->is_number_integer()) {
+            try {
+                const long long value = maxNode->get<long long>();
+                if (value >= 1 && value <= 1000) {
+                    maximum = static_cast<int>(value);
+                }
+            } catch (const std::exception&) {
+            }
+        } else if (maxNode->is_number_float()) {
+            const double value = maxNode->get<double>();
+            if (value >= 1.0 && value <= 1000.0) {
+                maximum = static_cast<int>(value);
+            }
+        }
+    }
+    const nlohmann::json* list = FindNode(root_, "recentFiles");
+    if (list == nullptr || !list->is_array()) {
+        return files;
+    }
+    for (const nlohmann::json& entry : *list) {
+        if (!entry.is_string()) {
+            continue;  // numbers / null / objects are malformed and skipped
+        }
+        const std::string candidate = entry.get<std::string>();
+        if (candidate.empty()) {
+            continue;
+        }
+        bool duplicate = false;
+        for (const std::string& existing : files) {
+            if (existing == candidate) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        files.push_back(candidate);
+        if (static_cast<int>(files.size()) >= maximum) {
+            break;
+        }
+    }
+    return files;
+}
 nlohmann::json& ConfigStore::root() noexcept {
     return root_;
 }

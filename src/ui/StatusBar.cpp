@@ -71,6 +71,16 @@ void StatusBar::paint(D2DContext& context) {
         leftNeed += fonts_->measureWidth(ToWide(diagBuffer), format) + kSegmentPadding * 2.0f +
                     14.0f + 4.0f + kSeparatorGap;
     }
+    if (state_.readOnly) {
+        leftNeed += fonts_->measureWidth(L"只读", format) + kSegmentPadding * 2.0f +
+                    kSeparatorGap;
+    }
+    if (state_.degraded) {
+        // Large-file protection indicator is critical information: keep room
+        // for it instead of letting the right-hand segments starve it.
+        leftNeed += fonts_->measureWidth(L"大文件保护模式", format) + kSegmentPadding * 2.0f +
+                    kSeparatorGap;
+    }
     if (!state_.trusted) {
         leftNeed += 16.0f + fonts_->measureWidth(L"受限模式", format) +
                     kSegmentPadding * 2.0f + kSeparatorGap;
@@ -233,6 +243,17 @@ void StatusBar::paint(D2DContext& context) {
         drawLeft(x, message_, 0.0f, RegionMessage);
     }
     context.popClip();
+}
+
+bool StatusBar::regionRect(int region, RectF* out) const {
+    if (out == nullptr) return false;
+    for (const auto& entry : regions_) {
+        if (entry.id == region) {
+            *out = entry.rect;
+            return true;
+        }
+    }
+    return false;
 }
 
 int StatusBar::regionAt(PointF point) const {

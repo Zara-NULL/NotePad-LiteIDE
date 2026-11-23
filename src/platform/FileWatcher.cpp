@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/Encoding.hpp"
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 
 namespace npide {
@@ -80,6 +81,7 @@ struct WatchState {
     std::thread thread;
     std::string directoryPath;
     std::string fileFilter;  // empty -> report every entry in the directory
+    std::string watchedFile; // absolute UTF-8 path registered by watchFile()
     bool recursive = false;
     bool fileOnly = false;
     FileWatcher::Callback callback;
@@ -278,6 +280,32 @@ struct FileWatcher::Impl {
         watches.push_back(std::move(watch));
         return true;
     }
+
+    bool UnwatchFile(const std::filesystem::path& file) {
+        std::error_code absoluteError;
+        std::filesystem::path absoluteFile = std::filesystem::absolute(file, absoluteError);
+        if (absoluteError) {
+            absoluteFile = file;
+        }
+        const std::string target = path::PathToUtf8(absoluteFile);
+        std::vector<WatchPtr> removed;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto iterator = watches.begin(); iterator != watches.end();) {
+                const bool matches = (*iterator)->fileOnly && !(*iterator)->watchedFile.empty() &&
+                                     path::IsSamePath((*iterator)->watchedFile, target);
+                if (matches) {
+                    removed.push_back(std::move(*iterator));
+                    iterator = watches.erase(iterator);
+                } else {
+                    ++iterator;
+                }
+            }
+        }
+        // Destroying a WatchState signals its stop event and joins the thread
+        // outside the lock: no handle leak and no self-deadlock.
+        return !removed.empty();
+    }
 };
 
 FileWatcher::FileWatcher(ThreadPool& pool) : impl_(std::make_unique<Impl>(pool)) {}
@@ -290,7 +318,12 @@ bool FileWatcher::watchFile(const std::filesystem::path& file, Callback callback
     if (!callback || file.empty()) {
         return false;
     }
-    std::filesystem::path parent = file.parent_path();
+    std::error_code absoluteError;
+    std::filesystem::path absoluteFile = std::filesystem::absolute(file, absoluteError);
+    if (absoluteError) {
+        absoluteFile = file;
+    }
+    std::filesystem::path parent = absoluteFile.parent_path();
     if (parent.empty()) {
         parent = std::filesystem::current_path();
     }
@@ -300,7 +333,8 @@ bool FileWatcher::watchFile(const std::filesystem::path& file, Callback callback
     }
     auto watch = std::make_unique<WatchState>();
     watch->directoryPath = WideToUtf8(parent.native());
-    watch->fileFilter = WideToUtf8(file.filename().native());
+    watch->fileFilter = WideToUtf8(absoluteFile.filename().native());
+    watch->watchedFile = path::PathToUtf8(absoluteFile);
     watch->fileOnly = true;
     watch->callback = std::move(callback);
     watch->directory.reset(::CreateFileW(parent.c_str(), FILE_LIST_DIRECTORY,
@@ -339,6 +373,12 @@ bool FileWatcher::watchDirectory(const std::filesystem::path& directory, Callbac
     return impl_->StartWatch(std::move(watch));
 }
 
+bool FileWatcher::unwatchFile(const std::filesystem::path& file) {
+    if (impl_ == nullptr || file.empty()) {
+        return false;
+    }
+    return impl_->UnwatchFile(file);
+}
 void FileWatcher::unwatchAll() {
     if (impl_ == nullptr) {
         return;

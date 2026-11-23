@@ -28,6 +28,10 @@ struct CommandLineOptions {
     bool showHelp = false;              // --help
     bool showVersion = false;           // --version
     bool portable = false;
+    bool printVersion = false;               // --print-version (stdout, exit 0)
+    bool printHelp = false;                  // --print-help (stdout, exit 0)
+    bool openSettings = false;               // --open-settings (debug/screenshot)
+    bool selfTestConfigLifecycle = false;    // --self-test-config-lifecycle
     bool imeSelfTest = false;                // --ime-self-test (headless IME probe)
     bool selfTestSingleInstance = false;     // --self-test-single-instance
     int smokeMilliseconds = 1500;

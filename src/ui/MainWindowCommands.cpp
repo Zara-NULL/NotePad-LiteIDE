@@ -18,6 +18,7 @@
 #include "ui/FileDialogs.hpp"
 
 #include "core/Encoding.hpp"
+#include "core/Log.hpp"
 #include "core/LanguageId.hpp"
 #include "core/PathUtil.hpp"
 #include "core/SessionManager.hpp"
@@ -153,7 +154,9 @@ void MainWindow::bindCommands() {
     });
     c.bind(Command::OpenFile, [this]() {
         std::filesystem::path path;
-        if (ShowOpenFileDialog(hwnd_, &path)) openFile(path, std::nullopt);
+        if (ShowOpenFileDialog(hwnd_, &path)) {
+            openFile(path, std::nullopt, FileOpenSource::FileDialog);
+        }
     });
     c.bind(Command::OpenFolder, [this]() {
         std::filesystem::path path;
@@ -172,13 +175,32 @@ void MainWindow::bindCommands() {
     c.bind(Command::Save, [this]() { saveActive(); });
     c.bind(Command::SaveAs, [this]() { saveActiveAs(); });
     c.bind(Command::SaveAll, [this]() {
-        const int previous = activeTab_;
+        int saved = 0;
+        int skippedReadOnly = 0;
+        int skippedUntitled = 0;
+        const int focus = activeTab_;
         for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
-            activeTab_ = i;
-            TabState* tab = activeTab();
-            if (tab != nullptr && tab->document && tab->document->modified()) saveTab(i);
+            TabState& tab = tabs_[static_cast<std::size_t>(i)];
+            if (!tab.document) continue;
+            if (tab.document->readOnly()) {
+                ++skippedReadOnly;
+                continue;
+            }
+            if (tab.document->isUntitled()) {
+                ++skippedUntitled;
+                continue;
+            }
+            if (saveTab(i)) ++saved;
         }
-        activeTab_ = previous;
+        activeTab_ = focus;  // never move focus as a side effect of Save All
+        std::string summary = "已保存 " + std::to_string(saved) + " 个文件";
+        if (skippedReadOnly > 0) {
+            summary += "，已跳过 " + std::to_string(skippedReadOnly) + " 个只读文件";
+        }
+        if (skippedUntitled > 0) {
+            summary += "，" + std::to_string(skippedUntitled) + " 个未命名文件需先另存为";
+        }
+        setTransientMessage(summary);
         updateEditorForActiveTab();
         relayoutAndPaint();
     });
@@ -397,14 +419,52 @@ void MainWindow::bindCommands() {
         if (!started) setTransientMessage("运行失败: " + error);
     });
     c.bind(Command::StopBuild, [this]() { stopBuild(); });
-    c.bind(Command::BuildDebugPreset, [this]() { customBuildFlags_ = "/Od /Zi /utf-8"; });
-    c.bind(Command::BuildReleasePreset, [this]() { customBuildFlags_ = "/O2 /utf-8"; });
+    c.bind(Command::BuildDebugPreset, [this]() {
+        buildDebugPreset_ = true;
+        customBuildFlags_ = defaultBuildFlags(true);
+        if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(customBuildFlags_);
+        setTransientMessage("已切换 Debug 预设: " + customBuildFlags_);
+        saveSettings();
+    });
+    c.bind(Command::BuildReleasePreset, [this]() {
+        buildDebugPreset_ = false;
+        customBuildFlags_ = defaultBuildFlags(false);
+        if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(customBuildFlags_);
+        setTransientMessage("已切换 Release 预设: " + customBuildFlags_);
+        saveSettings();
+    });
     c.bind(Command::ToolchainPanel, [this]() { openToolchainDialog(); });
     c.bind(Command::RefreshToolchain, [this]() { refreshToolchain(true); });
     c.bind(Command::TrustWorkspace, [this]() { trustWorkspace(); });
     c.bind(Command::OpenSettings, [this]() {
         if (services_->config == nullptr) return;
-        openFile(services_->paths.configFile, std::nullopt);
+        // FUNC-R4-01: never open a config.json that was never materialised —
+        // that produced the user-reported 0x00000002 modal on first run.
+        if (!services_->config->configFileExists()) {
+            std::string materializeError;
+            if (!AppSettings::materializeConfig(*services_->config, &materializeError)) {
+                std::string message = "无法创建设置文件，请检查目录写入权限。";
+                message += static_cast<char>(10);
+                message += "路径: " + npide::path::PathToUtf8(services_->paths.configFile);
+                message += static_cast<char>(10);
+                message += "错误: " + materializeError;
+                ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE",
+                              MB_ICONERROR);
+                return;
+            }
+        }
+        openFile(services_->paths.configFile, std::nullopt, FileOpenSource::Settings);
+        // Degraded standalone layout: tell the user where the settings live.
+        if (!services_->startupFallbackReason.empty() || services_->paths.portable) {
+            const std::string source =
+                "配置目录" + std::string(services_->paths.portable ? "（便携）" : "（已降级）") +
+                ": " + npide::path::PathToUtf8(services_->paths.baseDir);
+            setTransientMessage(source);
+        }
+        if (services_->logger != nullptr) {
+            Log::info("settings", "OpenSettings at " +
+                                      npide::path::PathToUtf8(services_->paths.configFile));
+        }
     });
     c.bind(Command::About, [this]() { showAbout(); });
     c.bind(Command::KeyboardShortcuts, [this]() { showShortcuts(); });
@@ -470,23 +530,21 @@ void MainWindow::buildMenus() {
                       item(Command::CloseFolder), separator(), item(Command::Save),
                       item(Command::SaveAs), item(Command::SaveAll), separator(),
                       item(Command::CloseTab), item(Command::CloseWindow), separator()};
-        // Recent files.
+        // Recent files: ConfigStore::recentFiles() filters numbers/null/objects
+        // and de-duplicates, so a malformed config can never throw here (SR-10).
         if (services_->config != nullptr) {
-            const nlohmann::json& root = services_->config->root();
-            if (root.contains("recentFiles") && root["recentFiles"].is_array()) {
-                const auto& list = root["recentFiles"];
-                const int count = std::min<int>(6, static_cast<int>(list.size()));
-                for (int i = 0; i < count; ++i) {
-                    const std::string path = list[static_cast<std::size_t>(i)].get<std::string>();
-                    std::filesystem::path fsPath(Utf8ToWide(path));
-                    std::wstring label = fsPath.filename().wstring();
-                    if (label.empty()) label = ToWide(path);
-                    file.items.push_back(
-                        custom(static_cast<Command>(static_cast<int>(Command::RecentFile1) + i),
-                               L"最近: " + label));
-                }
-                if (count > 0) file.items.push_back(separator());
+            const std::vector<std::string> recent = services_->config->recentFiles();
+            const int count = std::min<int>(6, static_cast<int>(recent.size()));
+            for (int i = 0; i < count; ++i) {
+                const std::string& path = recent[static_cast<std::size_t>(i)];
+                std::filesystem::path fsPath(Utf8ToWide(path));
+                std::wstring label = fsPath.filename().wstring();
+                if (label.empty()) label = ToWide(path);
+                file.items.push_back(
+                    custom(static_cast<Command>(static_cast<int>(Command::RecentFile1) + i),
+                           L"最近: " + label));
             }
+            if (count > 0) file.items.push_back(separator());
         }
         file.items.push_back(item(Command::ExitApp));
         menus.push_back(std::move(file));
@@ -728,9 +786,7 @@ void MainWindow::onStatusRegionClick(int region) {
                             tab->document->encoding() == kind);
                 ++index;
             }
-            POINT anchor{static_cast<LONG>(statusRect_.top * scale()),
-                         static_cast<LONG>(statusRect_.top * scale())};
-            ::ClientToScreen(hwnd_, &anchor);
+            POINT anchor = statusRegionAnchor(StatusBar::RegionEncoding);
             const int selected = static_cast<int>(::TrackPopupMenu(
                 menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
                 hwnd_, nullptr));
@@ -757,9 +813,7 @@ void MainWindow::onStatusRegionClick(int region) {
                             tab->document->lineEnding() == ending);
                 ++index;
             }
-            POINT anchor{static_cast<LONG>(statusRect_.top * scale()),
-                         static_cast<LONG>(statusRect_.top * scale())};
-            ::ClientToScreen(hwnd_, &anchor);
+            POINT anchor = statusRegionAnchor(StatusBar::RegionLineEnding);
             const int selected = static_cast<int>(::TrackPopupMenu(
                 menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
                 hwnd_, nullptr));
@@ -785,9 +839,7 @@ void MainWindow::onStatusRegionClick(int region) {
                             tab->document->language() == language);
                 ++index;
             }
-            POINT anchor{static_cast<LONG>(statusRect_.top * scale()),
-                         static_cast<LONG>(statusRect_.top * scale())};
-            ::ClientToScreen(hwnd_, &anchor);
+            POINT anchor = statusRegionAnchor(StatusBar::RegionLanguage);
             const int selected = static_cast<int>(::TrackPopupMenu(
                 menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
                 hwnd_, nullptr));
@@ -811,6 +863,7 @@ void MainWindow::onStatusRegionClick(int region) {
 
 void MainWindow::rebuildBreadcrumbs() {
     TabState* tab = activeTab();
+    breadcrumbDirectories_.clear();
     if (tab == nullptr || !tab->document) {
         breadcrumb_.clearSegments();
         return;
@@ -831,29 +884,52 @@ void MainWindow::rebuildBreadcrumbs() {
         std::string rootName = npide::path::PathToUtf8(workspaceRoot_.filename());
         if (rootName.empty()) rootName = npide::path::PathToUtf8(workspaceRoot_);
         pathSegments.push_back(BreadcrumbSegment{rootName, "root", false, index++});
+        breadcrumbDirectories_.push_back(workspaceRoot_);
+        std::filesystem::path cumulative = workspaceRoot_;
+        std::size_t partCount = 0;
+        std::vector<std::filesystem::path> parts;
         for (const auto& part : workspaceRelative) {
             const std::string name = npide::path::PathToUtf8(part);
             if (name.empty()) continue;
-            pathSegments.push_back(BreadcrumbSegment{name, "file", false, index++});
+            parts.push_back(part);
+        }
+        for (const auto& part : parts) {
+            ++partCount;
+            cumulative /= part;
+            pathSegments.push_back(BreadcrumbSegment{npide::path::PathToUtf8(part), "file", false,
+                                                     index++});
+            breadcrumbDirectories_.push_back(partCount == parts.size() ? filePath.parent_path()
+                                                                       : cumulative);
         }
     } else if (!tab->document->isUntitled()) {
-        // Single-file mode: emit the drive/UNC root as ONE segment ("C:\")
-        // instead of the redundant "C:" + "\\" pair (UI-DEF-05 / BR-05).
+        // Single-file mode: emit the drive/UNC root as ONE segment ("C:\\").
         const std::filesystem::path rootPath = filePath.root_path();
         std::string rootLabel = npide::path::PathToUtf8(rootPath);
         if (rootLabel.empty()) rootLabel = npide::path::PathToUtf8(filePath);
         pathSegments.push_back(BreadcrumbSegment{rootLabel, "root", false, index++});
-        std::error_code ec;
+        breadcrumbDirectories_.push_back(rootPath);
         std::filesystem::path relative = filePath.lexically_relative(rootPath);
         if (relative.empty()) relative = filePath.filename();
+        std::vector<std::filesystem::path> parts;
         for (const auto& part : relative) {
             const std::string name = npide::path::PathToUtf8(part);
             if (name.empty() || name == ".") continue;
-            pathSegments.push_back(BreadcrumbSegment{name, "file", false, index++});
+            parts.push_back(part);
+        }
+        std::filesystem::path cumulative = rootPath;
+        std::size_t partCount = 0;
+        for (const auto& part : parts) {
+            ++partCount;
+            cumulative /= part;
+            pathSegments.push_back(BreadcrumbSegment{npide::path::PathToUtf8(part), "file", false,
+                                                     index++});
+            breadcrumbDirectories_.push_back(partCount == parts.size() ? filePath.parent_path()
+                                                                       : cumulative);
         }
     } else {
         pathSegments.push_back(
             BreadcrumbSegment{tab->document->displayName(), "file", false, index++});
+        breadcrumbDirectories_.push_back(std::filesystem::path());
     }
     std::vector<BreadcrumbSegment> symbolSegments;
     if (tab->analyzer != nullptr) {
@@ -873,10 +949,7 @@ void MainWindow::rebuildBreadcrumbs() {
 }
 
 void MainWindow::onBreadcrumbPathClicked(int pathIndex) {
-    if (pathIndex <= 0 && !workspaceRoot_.empty()) {
-        showQuickOpenPopup();
-        return;
-    }
+    if (pathIndex < 0 || pathIndex >= static_cast<int>(breadcrumbDirectories_.size())) return;
     std::vector<PopupItem> items = buildPathPopupItems(pathIndex);
     if (items.empty()) return;
     POINT anchor = breadcrumb_.pathAnchor(hwnd_, pathIndex);
@@ -901,14 +974,11 @@ void MainWindow::onBreadcrumbSymbolClicked(int symbolIndex) {
 }
 
 std::vector<PopupItem> MainWindow::buildPathPopupItems(int pathIndex) {
-    (void)pathIndex;
     std::vector<PopupItem> items;
-    TabState* tab = activeTab();
-    std::filesystem::path directory = !workspaceRoot_.empty() ? workspaceRoot_ : std::filesystem::path();
-    if (tab != nullptr && tab->document && !tab->document->isUntitled()) {
-        directory = tab->document->path().parent_path();
-        if (!workspaceRoot_.empty()) directory = workspaceRoot_;
+    if (pathIndex < 0 || pathIndex >= static_cast<int>(breadcrumbDirectories_.size())) {
+        return items;
     }
+    const std::filesystem::path directory = breadcrumbDirectories_[static_cast<std::size_t>(pathIndex)];
     std::error_code ec;
     if (directory.empty() || !std::filesystem::is_directory(directory, ec)) return items;
     std::vector<std::filesystem::directory_entry> entries;
@@ -1426,7 +1496,7 @@ void MainWindow::startBuild(bool runAfter) {
     BuildTarget target;
     target.sourceFile = tab->document->path();
     target.toolchainId = activeToolchainId_;
-    target.debugBuild = true;
+    target.debugBuild = buildDebugPreset_;
     target.runAfterBuild = false;
     target.extraFlags = splitFlags(customBuildFlags_);
     buildRunAfter_ = runAfter;
@@ -1584,11 +1654,17 @@ void MainWindow::refreshToolchain(bool force) {
     if (!force) {
         const std::shared_ptr<const ToolchainSnapshot> cached = services_->prober->loadCached();
         if (cached) {
-            toolchainSnapshot_ = cached;
+            const auto merged = mergeManualToolchains(cached);
+            toolchainSnapshot_ = merged;
             if (services_->buildManager != nullptr) {
-                services_->buildManager->setSnapshot(cached);
-                if (activeToolchainId_.empty() && !cached->toolchains.empty()) {
-                    for (const auto& info : cached->toolchains) {
+                services_->buildManager->setSnapshot(merged);
+                if (!services_->settings.toolchainActiveId.empty() &&
+                    merged->findById(services_->settings.toolchainActiveId) != nullptr) {
+                    activeToolchainId_ = services_->settings.toolchainActiveId;
+                    services_->buildManager->setActiveToolchainId(activeToolchainId_);
+                }
+                if (activeToolchainId_.empty()) {
+                    for (const auto& info : merged->toolchains) {
                         if (info.trust != TrustLevel::L3Untrusted) {
                             activeToolchainId_ = info.id;
                             services_->buildManager->setActiveToolchainId(info.id);
@@ -1597,7 +1673,10 @@ void MainWindow::refreshToolchain(bool force) {
                     }
                 }
             }
+            if (!profileApplied_ && !options_.profile.empty()) applyToolchainProfile();
+            if (customBuildFlags_.empty()) customBuildFlags_ = defaultBuildFlags(buildDebugPreset_);
             refreshToolchainCapsule();
+            updateStatusBar();
             return;
         }
     }
@@ -1610,7 +1689,7 @@ void MainWindow::refreshToolchain(bool force) {
 
 void MainWindow::onToolchainProbeFinished(const ProbeReport& report) {
     toolchainRefreshing_ = false;
-    auto snapshot = std::make_shared<ToolchainSnapshot>(report.snapshot);
+    auto snapshot = mergeManualToolchains(std::make_shared<const ToolchainSnapshot>(report.snapshot));
     toolchainSnapshot_ = snapshot;
     if (services_->buildManager != nullptr) {
         services_->buildManager->setSnapshot(snapshot);
@@ -1626,6 +1705,21 @@ void MainWindow::onToolchainProbeFinished(const ProbeReport& report) {
     }
     toolchainDialog_.updateSnapshot(snapshot);
     toolchainDialog_.setRefreshing(false);
+    // Restore the toolchain selected in the previous session, then apply
+    // --profile if it was requested on the command line.
+    if (!profileApplied_ && !options_.profile.empty()) {
+        applyToolchainProfile();
+    } else if (activeToolchainId_.empty() && !services_->settings.toolchainActiveId.empty()) {
+        if (snapshot->findById(services_->settings.toolchainActiveId) != nullptr) {
+            activeToolchainId_ = services_->settings.toolchainActiveId;
+            if (services_->buildManager != nullptr) {
+                services_->buildManager->setActiveToolchainId(activeToolchainId_);
+            }
+            refreshToolchainCapsule();
+        } else {
+            setTransientMessage("上次选择的工具链已不存在，已回退到自动选择");
+        }
+    }
     std::string message = "工具链探测完成，用时 " + str::FormatDurationMs(
                                                       static_cast<double>(report.elapsedMs)) +
                           "，共 " + std::to_string(snapshot->toolchains.size()) + " 个";
@@ -1637,6 +1731,8 @@ void MainWindow::onToolchainProbeFinished(const ProbeReport& report) {
 
 void MainWindow::openToolchainDialog() {
     if (toolchainSnapshot_ == nullptr) refreshToolchain(true);
+    if (customBuildFlags_.empty()) customBuildFlags_ = defaultBuildFlags(buildDebugPreset_);
+    toolchainDialog_.setCustomFlags(customBuildFlags_);
     toolchainDialog_.show(hwnd_, toolchainSnapshot_, activeToolchainId_);
     toolchainDialog_.setRefreshing(toolchainRefreshing_);
 }
@@ -1737,7 +1833,7 @@ void MainWindow::openDocumentAt(const std::filesystem::path& file, Position posi
     if (existing >= 0) {
         activateTab(existing);
     } else {
-        openFile(file, position);
+        openFile(file, position, FileOpenSource::Internal);
         return;
     }
     editor_.gotoPosition(position, false);
@@ -1854,11 +1950,143 @@ void MainWindow::onEditorContextMenu(PointF clientPoint, bool fromKeyboard) {
     }
 }
 
+// ---------------------------------------------------------------- settings / layout
+
+void MainWindow::applyHotReloadedSettings() {
+    if (services_ == nullptr || services_->config == nullptr) return;
+    std::string error;
+    if (!services_->config->load(&error)) {
+        // Keep the previous settings and never overwrite the broken file.
+        configReloadFailed_ = true;
+        setTransientMessage("配置 JSON 解析失败，已保留当前设置: " + error);
+        return;
+    }
+    configReloadFailed_ = false;
+    services_->settings = AppSettings::FromConfig(*services_->config);
+    applyTheme();
+    fonts_.updateSettings(services_->settings.editor);
+    editor_.setSettings(services_->settings.editor);
+    breadcrumbVisible_ = services_->settings.showBreadcrumb;
+    sidebarVisible_ = services_->settings.showFileTree;
+    if (sidebarVisible_) ensureFileTreeLoaded();
+    restoreWindowPlacement();
+    updateStatusBar();
+    refreshToolchainCapsule();
+    relayoutAndPaint();
+    setTransientMessage("设置已热重载");
+}
+
+POINT MainWindow::statusRegionAnchor(int region) const {
+    RectF segment;
+    float leftDip = statusRect_.left + 8.0f;
+    if (statusBar_.regionRect(region, &segment)) leftDip = segment.left;
+    POINT anchor{static_cast<LONG>(std::lround(leftDip * scale())),
+                 static_cast<LONG>(std::lround(statusRect_.top * scale()))};
+    ::ClientToScreen(hwnd_, &anchor);
+    // Keep the menu inside the monitor work area (UI-R4-01).
+    const HMONITOR monitor = ::MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (monitor != nullptr && ::GetMonitorInfoW(monitor, &info) != FALSE) {
+        const LONG minX = info.rcWork.left + 4;
+        const LONG maxX = std::max<LONG>(minX, info.rcWork.right - 40);
+        anchor.x = std::clamp(anchor.x, minX, maxX);
+        anchor.y = std::clamp(anchor.y, info.rcWork.top + 24, info.rcWork.bottom - 2);
+    }
+    return anchor;
+}
+
+std::string MainWindow::defaultBuildFlags(bool debugPreset) const {
+    CompilerFamily family = CompilerFamily::Msvc;
+    if (toolchainSnapshot_ != nullptr) {
+        const ToolchainInfo* active = nullptr;
+        if (!activeToolchainId_.empty()) active = toolchainSnapshot_->findById(activeToolchainId_);
+        if (active == nullptr && !toolchainSnapshot_->toolchains.empty()) {
+            active = &toolchainSnapshot_->toolchains.front();
+        }
+        if (active != nullptr) family = active->family;
+    }
+    switch (family) {
+        case CompilerFamily::Gcc:
+        case CompilerFamily::Clang:
+            return debugPreset ? "-g -O0" : "-O2 -DNDEBUG";
+        case CompilerFamily::Msvc:
+        case CompilerFamily::None:
+        case CompilerFamily::Lua:
+            break;
+    }
+    return debugPreset ? "/Od /Zi /utf-8" : "/O2 /utf-8 /DNDEBUG";
+}
+
+std::shared_ptr<ToolchainSnapshot> MainWindow::mergeManualToolchains(
+    std::shared_ptr<const ToolchainSnapshot> base) const {
+    auto merged = std::make_shared<ToolchainSnapshot>();
+    if (base != nullptr) *merged = *base;
+    if (services_ != nullptr && services_->buildManager != nullptr) {
+        for (const ToolchainInfo& manual : services_->buildManager->manualToolchains()) {
+            bool present = false;
+            for (const ToolchainInfo& existing : merged->toolchains) {
+                if (existing.id == manual.id) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) merged->toolchains.push_back(manual);
+        }
+    }
+    return merged;
+}
+
+void MainWindow::applyToolchainProfile() {
+    if (profileApplied_ || options_.profile.empty()) return;
+    profileApplied_ = true;
+    if (toolchainSnapshot_ == nullptr || toolchainSnapshot_->toolchains.empty()) {
+        setTransientMessage("--profile 无法生效：尚未探测到任何工具链");
+        return;
+    }
+    const std::string wanted = str::ToLowerAscii(options_.profile);
+    const ToolchainInfo* match = nullptr;
+    for (const auto& info : toolchainSnapshot_->toolchains) {
+        if (str::EqualsI(info.id, options_.profile)) {
+            match = &info;
+            break;
+        }
+    }
+    if (match == nullptr) {
+        for (const auto& info : toolchainSnapshot_->toolchains) {
+            if (str::ContainsI(str::ToLowerAscii(info.name), wanted) ||
+                str::ContainsI(str::ToLowerAscii(ToString(info.kind)), wanted)) {
+                match = &info;
+                break;
+            }
+        }
+    }
+    if (match == nullptr) {
+        std::string available;
+        for (std::size_t i = 0; i < toolchainSnapshot_->toolchains.size() && i < 5; ++i) {
+            if (!available.empty()) available += "、";
+            available += toolchainSnapshot_->toolchains[i].name;
+        }
+        setTransientMessage("未找到 --profile 指定的工具链: " + options_.profile +
+                            "；可用: " + available);
+        return;
+    }
+    activeToolchainId_ = match->id;
+    if (services_->buildManager != nullptr) {
+        services_->buildManager->setActiveToolchainId(activeToolchainId_);
+    }
+    services_->settings.toolchainActiveId = activeToolchainId_;
+    saveSettings();
+    refreshToolchainCapsule();
+    setTransientMessage("已按 --profile 切换到工具链: " + match->name);
+}
+
 // ---------------------------------------------------------------- dialogs
 
 void MainWindow::showAbout() {
     const std::wstring message =
-        L"NotePad-LiteIDE 1.0.0\n"
+        L"NotePad-LiteIDE " + Utf8ToWide(NPIDE_VERSION_STRING) +
+        L"\n"
         L"轻量化集成开发环境 / Lightweight native IDE\n\n"
         L"C++20 · Win32 · Direct2D/DirectWrite · DWM Mica\n"
         L"独立洁净室实现，与 Microsoft 无关，MIT License。\n"

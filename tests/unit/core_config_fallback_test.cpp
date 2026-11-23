@@ -249,3 +249,68 @@ TEST_CASE("ensureDirectories reports the full path and Win32 error code",
         error.find("0x") != std::string::npos || error.find("code") != std::string::npos;
     CHECK(hasWin32Code);
 }
+
+TEST_CASE("resolveWithFallback forcePortable overrides portable.flag detection",
+          "[core][config][fallback][portable]") {
+    const ScratchDirectory scratch;
+    REQUIRE_FALSE(scratch.path().empty());
+    const std::filesystem::path& root = scratch.path();
+
+    EnvironmentVariableGuard appData(L"APPDATA");
+    EnvironmentVariableGuard localAppData(L"LOCALAPPDATA");
+    EnvironmentVariableGuard temp(L"TEMP");
+    EnvironmentVariableGuard tmp(L"TMP");
+    appData.set(root / L"roaming");
+    localAppData.set(root / L"local");
+    temp.set(root / L"temp");
+    tmp.set(root / L"temp");
+    std::error_code error;
+    std::filesystem::create_directories(root / L"exe", error);
+    REQUIRE_FALSE(error);
+
+    // CLI --portable without portable.flag: exeDir/userdata wins.
+    std::string reason = "not-reset";
+    const AppPaths forced = AppPaths::resolveWithFallback(root / L"exe", &reason, true);
+    CHECK(reason == "cli-forced-portable");
+    CHECK(forced.portable);
+    CHECK(forced.baseDir == root / L"exe" / L"userdata");
+    CHECK(forced.localDir == root / L"exe" / L"userdata");
+    ExpectWritableLayout(forced);
+
+    // Same directory without the flag and without forcePortable: AppData layout.
+    std::string standardReason = "not-reset";
+    const AppPaths standard = AppPaths::resolveWithFallback(root / L"exe", &standardReason, false);
+    CHECK(standardReason.empty());
+    CHECK_FALSE(standard.portable);
+    CHECK(standard.baseDir == root / L"roaming" / L"NotePad-LiteIDE");
+    CHECK(standard.localDir == root / L"local" / L"NotePad-LiteIDE");
+
+    // An existing portable.flag keeps driving the non-forced resolution.
+    {
+        std::ofstream flag(root / L"exe" / L"portable.flag", std::ios::binary | std::ios::trunc);
+        flag << "portable";
+    }
+    std::string flagReason = "not-reset";
+    const AppPaths flagged = AppPaths::resolveWithFallback(root / L"exe", &flagReason);
+    CHECK(flagReason.empty());
+    CHECK(flagged.portable);
+    CHECK(flagged.baseDir == root / L"exe" / L"userdata");
+
+    // %TEMP% must already exist for std::filesystem::temp_directory_path().
+    std::filesystem::create_directories(root / L"temp", error);
+    REQUIRE_FALSE(error);
+    // Forced portable on an unusable exeDir degrades to %TEMP%, never AppData.
+    {
+        std::ofstream blocker(root / L"exe2", std::ios::binary | std::ios::trunc);
+        blocker << "regular file cannot act as the executable directory";
+    }
+    std::string forcedFailReason = "not-reset";
+    const AppPaths forcedFail =
+        AppPaths::resolveWithFallback(root / L"exe2", &forcedFailReason, true);
+    CHECK(forcedFailReason == "cli-forced-portable->temp");
+    CHECK_FALSE(forcedFail.portable);
+    const std::filesystem::path expectedTemp =
+        root / L"temp" / (std::wstring(L"NotePad-LiteIDE") + L"-" +
+                          std::to_wstring(::GetCurrentProcessId()));
+    CHECK(forcedFail.baseDir == expectedTemp);
+}

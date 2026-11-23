@@ -23,6 +23,8 @@ public:
         std::function<void()> onRefreshRequested;
         std::function<void(const std::filesystem::path& executable)> onManualAddRequested;
         std::function<void(bool debugPreset, const std::string& flags)> onPresetApplied;
+        // FUNC-R4-04: live write-back of the custom flags edit box.
+        std::function<void(const std::string& flags)> onCustomFlagsChanged;
         std::function<void()> onClosed;
     };
 
@@ -42,6 +44,8 @@ public:
 
     const std::string& selectedToolchainId() const { return selectedId_; }
     std::string customFlags() const;
+    // Echoes the current custom flags into the edit box (opening the dialog).
+    void setCustomFlags(const std::string& flags);
 
     static constexpr wchar_t kWindowClass[] = L"NoteIDE.ToolchainDialog";
 
@@ -52,6 +56,7 @@ private:
     void populateList();
     void layoutControls();
     void applyPreset(bool debugPreset);
+    CompilerFamily activeFamily() const;
     void browseManualToolchain();
 
     HINSTANCE instance_ = nullptr;
@@ -65,6 +70,8 @@ private:
     std::string activeId_;
     std::string selectedId_;
     bool refreshing_ = false;
+    bool updatingFlags_ = false;
+    std::string customFlags_;
     Delegate delegate_;
 };
 

@@ -26,6 +26,7 @@
 #include "core/PathUtil.hpp"
 #include "core/SessionManager.hpp"
 #include "core/Settings.hpp"
+#include "core/StringUtil.hpp"
 #include "core/ThreadPool.hpp"
 #include "editor/SearchEngine.hpp"
 #include "intelligence/CompletionEngine.hpp"
@@ -265,6 +266,143 @@ int RunSingleInstanceSelfTest(const std::filesystem::path& exeDir) {
     return allOk && maxStopUs < 50000 ? 0 : 1;
 }
 
+// Rebuilds the ToolchainInfo for a persisted manually-approved compiler path so
+// it can be re-registered with BuildManager before the UI starts (FUNC-R4-03).
+ToolchainInfo MakeManualToolchain(const std::filesystem::path& executable) {
+    ToolchainInfo info;
+    const std::string name = npide::path::PathToUtf8(executable.filename());
+    info.kind = ToolchainKind::Gcc;
+    info.family = CompilerFamily::Gcc;
+    if (str::EqualsI(name, "cl.exe")) {
+        info.kind = ToolchainKind::Msvc;
+        info.family = CompilerFamily::Msvc;
+    } else if (str::ContainsI(name, "clang")) {
+        info.kind = ToolchainKind::Clang;
+        info.family = CompilerFamily::Clang;
+    } else if (str::StartsWithI(name, "cl")) {
+        info.kind = ToolchainKind::Msvc;
+        info.family = CompilerFamily::Msvc;
+    }
+    info.name = name + " (手动添加)";
+    info.trust = TrustLevel::L3Untrusted;
+    info.trustReason = "用户手动添加，已二次确认";
+    info.binDirectory = executable.parent_path();
+    info.root = executable.parent_path().parent_path();
+    info.tools[info.kind] = executable;
+    info.installSource = "manual";
+    info.valid = true;
+    return info;
+}
+
+void PrintSelfTestJson(const std::string& line) {
+    const char newline = 10;
+    HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output != nullptr && output != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        ::WriteFile(output, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        ::WriteFile(output, &newline, 1, &written, nullptr);
+    }
+}
+
+// RAC-19 self verification: cold-start materialisation, schema completeness,
+// settings round-trip, malformed recentFiles tolerance and --portable path
+// resolution, all inside a throw-away userdata directory next to the exe.
+int RunConfigLifecycleSelfTest(const std::filesystem::path& exeDir) {
+    bool ok = true;
+    bool materialized = false;
+    bool schema = false;
+    bool roundtrip = false;
+    bool recentFiltered = false;
+    bool forcePortable = false;
+    std::string detail;
+    std::filesystem::path sandbox = exeDir / (L"npide-config-selftest-" +
+                                              std::to_wstring(::GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(sandbox, ec);
+    std::filesystem::path fakeExeDir = sandbox / L"exe";
+    if (!std::filesystem::create_directories(fakeExeDir, ec)) {
+        detail = "cannot create selftest sandbox";
+        ok = false;
+    }
+    AppPaths paths;
+    if (ok) {
+        std::string reason;
+        paths = AppPaths::resolveWithFallback(fakeExeDir, &reason, true);
+        const std::string expectedBase = npide::path::PathToUtf8(fakeExeDir / L"userdata");
+        forcePortable = path::EqualI(npide::path::PathToUtf8(paths.baseDir), expectedBase) &&
+                        reason.find("portable") != std::string::npos;
+        if (!paths.ensureDirectories(&detail)) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ConfigStore store(paths);
+        std::string error;
+        const bool existedBefore = store.configFileExists();
+        store.load(&error);
+        materialized = AppSettings::materializeConfig(store, &error) && store.configFileExists();
+        ConfigStore reloaded(paths);
+        if (!reloaded.load(&error)) {
+            detail = error;
+            ok = false;
+        }
+        schema = reloaded.root().contains("appearance") && reloaded.root().contains("editor") &&
+                 reloaded.root().contains("app");
+        if (!existedBefore && materialized && forcePortable && schema) {
+            AppSettings settings = AppSettings::FromConfig(reloaded);
+            settings.theme = ThemeMode::Dark;
+            settings.editor.fontSize = 16.0f;
+            settings.editor.wordWrap = true;
+            settings.showBreadcrumb = true;
+            settings.showFileTree = true;
+            settings.toolchainActiveId = "manual-selftest-id";
+            settings.manualToolchainPaths = {"C:/npide-selftest/cl.exe"};
+            settings.SaveTo(reloaded);
+            reloaded.save(&error);
+            ConfigStore round(paths);
+            if (!round.load(&error)) {
+                detail = error;
+                ok = false;
+            }
+            const AppSettings restored = AppSettings::FromConfig(round);
+            roundtrip = restored.theme == ThemeMode::Dark &&
+                        std::fabs(restored.editor.fontSize - 16.0f) < 0.01f &&
+                        restored.editor.wordWrap && restored.showBreadcrumb &&
+                        restored.showFileTree &&
+                        restored.toolchainActiveId == "manual-selftest-id" &&
+                        restored.manualToolchainPaths.size() == 1 &&
+                        restored.manualToolchainPaths.front() == "C:/npide-selftest/cl.exe";
+            round.root()["recentFiles"] = nlohmann::json::array(
+                {123, nullptr, nlohmann::json{{"x", 1}}, std::string("D:/npide-selftest/a.cpp"),
+                 std::string()});
+            round.markDirty();
+            round.save(&error);
+            ConfigStore recent(paths);
+            if (!recent.load(&error)) {
+                detail = error;
+                ok = false;
+            }
+            const std::vector<std::string> files = recent.recentFiles();
+            recentFiltered = files.size() == 1 && files.front() == "D:/npide-selftest/a.cpp";
+        } else if (!detail.empty()) {
+            ok = false;
+        }
+    }
+    std::filesystem::remove_all(sandbox, ec);
+    ok = ok && materialized && schema && roundtrip && recentFiltered && forcePortable;
+    nlohmann::json result;
+    result["ok"] = ok;
+    result["materialized"] = materialized;
+    result["schema"] = schema;
+    result["roundtrip"] = roundtrip;
+    result["recentFilesFiltered"] = recentFiltered;
+    result["forcePortable"] = forcePortable;
+    result["baseDir"] = npide::path::PathToUtf8(paths.baseDir);
+    if (!detail.empty()) result["detail"] = detail;
+    PrintSelfTestJson(result.dump());
+    return 0;
+}
+
 }  // namespace
 
 int App::run(HINSTANCE instance, const CommandLineOptions& options, int showCommand) {
@@ -279,10 +417,15 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
         ::AttachConsole(ATTACH_PARENT_PROCESS);
         return RunSingleInstanceSelfTest(exeDir);
     }
+    if (options.selfTestConfigLifecycle) {
+        ::AttachConsole(ATTACH_PARENT_PROCESS);
+        return RunConfigLifecycleSelfTest(exeDir);
+    }
 
     // ---- paths / logging / config (Q-04 / SB-O05) --------------------------
     std::string fallbackReason;
-    impl_->paths = std::make_unique<AppPaths>(AppPaths::resolveWithFallback(exeDir, &fallbackReason));
+    impl_->paths = std::make_unique<AppPaths>(
+        AppPaths::resolveWithFallback(exeDir, &fallbackReason, options.portable));
     std::string error;
     if (!impl_->paths->ensureDirectories(&error)) {
         const AppPaths& paths = *impl_->paths;
@@ -311,6 +454,17 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
     impl_->config = std::make_unique<ConfigStore>(*impl_->paths);
     impl_->config->load(&error);
     impl_->settings = AppSettings::FromConfig(*impl_->config);
+    if (!impl_->config->configFileExists()) {
+        std::string materializeError;
+        if (!AppSettings::materializeConfig(*impl_->config, &materializeError)) {
+            // Non-fatal: the settings editor will retry with an explicit
+            // path + Win32 diagnostics when the user asks for it.
+            Log::warn("app", "config materialisation failed: " +
+                                  SanitizedLogger::sanitize(materializeError));
+        } else {
+            impl_->settings = AppSettings::FromConfig(*impl_->config);
+        }
+    }
 
     // ---- single instance -----------------------------------------------------
     impl_->singleInstance = std::make_unique<SingleInstance>();
@@ -353,6 +507,21 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
         impl_->envBuilder, *impl_->pool);
     // BuildManager only borrows the cache/env builder for its lifetime: re-wrap
     // as aliased shared pointers that do not outlive the App (single owner).
+    // FUNC-R4-03: restore manually-approved L3 compilers from the previous
+    // session before the UI probes / renders the toolchain capsule.
+    if (impl_->buildManager != nullptr) {
+        for (const std::string& manualPath : impl_->settings.manualToolchainPaths) {
+            if (manualPath.empty()) continue;
+            const std::filesystem::path executable(Utf8ToWide(manualPath));
+            std::error_code manualError;
+            if (!std::filesystem::is_regular_file(executable, manualError)) continue;
+            std::string addError;
+            (void)impl_->buildManager->addManualToolchain(MakeManualToolchain(executable), &addError);
+        }
+        if (!impl_->settings.toolchainActiveId.empty()) {
+            impl_->buildManager->setActiveToolchainId(impl_->settings.toolchainActiveId);
+        }
+    }
     impl_->dependencyResolver = std::make_unique<ContextDependencyResolver>();
     impl_->symbolIndex = std::make_shared<WorkspaceSymbolIndex>(*impl_->pool);
     impl_->completion = std::make_unique<CompletionEngine>(impl_->symbolIndex);
@@ -399,6 +568,9 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
     if (impl_->symbolIndex) impl_->symbolIndex->stop();
     if (impl_->singleInstance) impl_->singleInstance->stopServer();
     if (impl_->fileWatcher) impl_->fileWatcher->unwatchAll();
+    // Single source of truth: MainWindow::shutdown() wrote the live settings
+    // through services.settings; never overwrite them with the startup snapshot.
+    impl_->settings = services.settings;
     impl_->settings.SaveTo(*impl_->config);
     impl_->config->saveIfDirty(&error);
     if (impl_->pool) impl_->pool->shutdown(true);

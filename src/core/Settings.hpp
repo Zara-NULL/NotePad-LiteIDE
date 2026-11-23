@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace npide {
 
@@ -50,9 +52,19 @@ struct AppSettings {
     std::string defaultEncoding = "UTF-8";
     std::string defaultLineEnding = "auto";
     int recentFilesMax = 15;
+    // Persisted toolchain selection (FUNC-R4-03): "toolchain.activeId" and
+    // "toolchain.manualPaths" (array of user-approved L3 compiler paths).
+    // Appended fields keep the pre-existing member layout/source usage intact.
+    std::string toolchainActiveId;
+    std::vector<std::string> manualToolchainPaths;
 
     static AppSettings FromConfig(const ConfigStore& config);
     void SaveTo(ConfigStore& config) const;
+
+    // Cold-start materialisation (FUNC-R4-01 / T0.1): when configFile is
+    // missing, writes a full-schema default config.json; an existing file is
+    // never overwritten. Returns false only when the write fails.
+    static bool materializeConfig(ConfigStore& config, std::string* error);
 };
 
 }  // namespace npide

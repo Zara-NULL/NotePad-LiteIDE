@@ -242,3 +242,71 @@ TEST_CASE("FileWatcher rejects a missing parent directory", "[platform][watcher]
     CHECK_FALSE(watcher.active());
     CHECK(watcher.watchCount() == 0);
 }
+
+TEST_CASE("unwatchFile stops one file watch and keeps the others alive",
+          "[platform][watcher][unwatch]") {
+    const std::filesystem::path base = MakeTempDirectory("unwatch");
+    REQUIRE_FALSE(base.empty());
+    const std::filesystem::path first = base / L"first.txt";
+    const std::filesystem::path second = base / L"second.txt";
+    {
+        std::ofstream stream(first, std::ios::binary | std::ios::trunc);
+        stream << "one";
+    }
+    {
+        std::ofstream stream(second, std::ios::binary | std::ios::trunc);
+        stream << "two";
+    }
+
+    ThreadPool pool(4, "unwatch");
+    FileWatcher watcher(pool);
+    EventCollector firstEvents;
+    EventCollector secondEvents;
+    REQUIRE(watcher.watchFile(first, [&firstEvents](const FileWatcher::Event& event) {
+        firstEvents.Add(event);
+    }));
+    REQUIRE(watcher.watchFile(second, [&secondEvents](const FileWatcher::Event& event) {
+        secondEvents.Add(event);
+    }));
+    CHECK(watcher.watchCount() == 2);
+
+    AppendFile(first, " first-change");
+    REQUIRE(firstEvents.WaitFor([](const std::vector<FileWatcher::Event>& events) {
+        return !events.empty();
+    }));
+    AppendFile(second, " second-change");
+    REQUIRE(secondEvents.WaitFor([](const std::vector<FileWatcher::Event>& events) {
+        return !events.empty();
+    }));
+
+    // Unregistered paths are a safe no-op.
+    CHECK_FALSE(watcher.unwatchFile(base / L"never-watched.txt"));
+    CHECK_FALSE(watcher.unwatchFile(std::filesystem::path{}));
+    CHECK(watcher.watchCount() == 2);
+
+    REQUIRE(watcher.unwatchFile(first));
+    CHECK(watcher.watchCount() == 1);
+    CHECK_FALSE(watcher.unwatchFile(first));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const std::size_t firstCount = firstEvents.Snapshot().size();
+    AppendFile(first, " after-unwatch");
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    CHECK(firstEvents.Snapshot().size() == firstCount);
+
+    // The remaining watch still delivers events.
+    const std::size_t secondCount = secondEvents.Snapshot().size();
+    AppendFile(second, " still-watched");
+    REQUIRE(secondEvents.WaitFor([secondCount](const std::vector<FileWatcher::Event>& events) {
+        return events.size() > secondCount;
+    }));
+
+    REQUIRE(watcher.unwatchFile(second));
+    CHECK(watcher.watchCount() == 0);
+    CHECK_FALSE(watcher.active());
+    watcher.unwatchAll();
+    watcher.unwatchAll();  // idempotent after everything has been unregistered
+    CHECK_FALSE(watcher.active());
+
+    std::error_code removeError;
+    std::filesystem::remove_all(base, removeError);
+}

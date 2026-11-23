@@ -80,6 +80,11 @@ void ToolchainDialog::show(HWND parent, std::shared_ptr<const ToolchainSnapshot>
     if (hwnd_ != nullptr) {
         populateList();
         setRefreshing(refreshing_);
+        if (flagsEdit_ != nullptr && !customFlags_.empty()) {
+            updatingFlags_ = true;
+            ::SetWindowTextW(flagsEdit_, Utf8ToWide(customFlags_).c_str());
+            updatingFlags_ = false;
+        }
         ::ShowWindow(hwnd_, SW_SHOWNORMAL);
         ::SetForegroundWindow(hwnd_);
         return;
@@ -144,6 +149,11 @@ void ToolchainDialog::createControls() {
                                    scale(740), scale(26), hwnd_,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdFlags)), instance_,
                                    nullptr);
+    if (flagsEdit_ != nullptr && !customFlags_.empty()) {
+        updatingFlags_ = true;
+        ::SetWindowTextW(flagsEdit_, Utf8ToWide(customFlags_).c_str());
+        updatingFlags_ = false;
+    }
     ::CreateWindowW(L"BUTTON", L"刷新探测", buttonStyle, scale(14), scale(410), scale(120),
                     scale(32), hwnd_,
                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdRefresh)), instance_, nullptr);
@@ -238,11 +248,44 @@ std::string ToolchainDialog::customFlags() const {
     return Utf16ToUtf8(buffer);
 }
 
+void ToolchainDialog::setCustomFlags(const std::string& flags) {
+    customFlags_ = flags;
+    if (flagsEdit_ == nullptr) return;
+    updatingFlags_ = true;
+    ::SetWindowTextW(flagsEdit_, Utf8ToWide(flags).c_str());
+    updatingFlags_ = false;
+}
+
+CompilerFamily ToolchainDialog::activeFamily() const {
+    if (snapshot_ == nullptr) return CompilerFamily::Msvc;
+    const std::string id = !selectedId_.empty() ? selectedId_ : activeId_;
+    if (!id.empty()) {
+        for (const auto& info : snapshot_->toolchains) {
+            if (info.id == id) return info.family;
+        }
+    }
+    return CompilerFamily::Msvc;
+}
+
 void ToolchainDialog::applyPreset(bool debugPreset) {
     if (flagsEdit_ == nullptr) return;
-    const wchar_t* flags = debugPreset ? L"/Od /Zi /utf-8" : L"/O2 /utf-8";
-    ::SetWindowTextW(flagsEdit_, flags);
-    if (delegate_.onPresetApplied) delegate_.onPresetApplied(debugPreset, Utf16ToUtf8(flags));
+    // FUNC-R4-04: generate flags that are valid for the active compiler family.
+    std::string flags;
+    switch (activeFamily()) {
+        case CompilerFamily::Gcc:
+        case CompilerFamily::Clang:
+            flags = debugPreset ? "-g -O0" : "-O2 -DNDEBUG";
+            break;
+        case CompilerFamily::Msvc:
+        case CompilerFamily::None:
+        case CompilerFamily::Lua:
+        default:
+            flags = debugPreset ? "/Od /Zi /utf-8" : "/O2 /utf-8 /DNDEBUG";
+            break;
+    }
+    setCustomFlags(flags);
+    if (delegate_.onPresetApplied) delegate_.onPresetApplied(debugPreset, flags);
+    if (delegate_.onCustomFlagsChanged) delegate_.onCustomFlagsChanged(flags);
 }
 
 void ToolchainDialog::browseManualToolchain() {
@@ -299,6 +342,12 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
             const int notification = HIWORD(wParam);
+            if (id == kIdFlags && notification == EN_CHANGE) {
+                if (!updatingFlags_ && delegate_.onCustomFlagsChanged) {
+                    delegate_.onCustomFlagsChanged(customFlags());
+                }
+                return 0;
+            }
             if (id == kIdList && notification == LBN_SELCHANGE) {
                 const LRESULT selected = ::SendMessageW(list_, LB_GETCURSEL, 0, 0);
                 if (selected >= 0 && snapshot_ &&

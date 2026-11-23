@@ -58,6 +58,51 @@ AutoFixSettings MakeAutoFixSettings(const EditorSettings& settings) {
     return autoFix;
 }
 
+bool IsLargeDocument(const TextDocument& document) {
+    return document.length() > limits::kLargeFileBytes ||
+           document.lineCount() > limits::kLargeFileLines;
+}
+
+// FUNC-R4-01: GUI callers must receive actionable Win32 advice, never the CLI
+// "quote the path" hint. The CLI hint is only allowed for a command-line target
+// that looks like it was split on spaces.
+std::string DescribeOpenFailure(const std::filesystem::path& absolute,
+                                const std::string& rawError,
+                                MainWindow::FileOpenSource source) {
+    std::error_code ec;
+    std::string advice;
+    const bool exists = std::filesystem::exists(absolute, ec);
+    if (!exists) {
+        advice = "文件不存在（Windows 错误 0x00000002）。请确认路径拼写与当前目录，"
+                 "或使用“打开文件”对话框重新选择。";
+    } else if (std::filesystem::is_directory(absolute, ec)) {
+        advice = "该路径是目录而不是文件。若要打开文件夹，请使用“打开文件夹”命令。";
+    } else {
+        const DWORD attributes = ::GetFileAttributesW(absolute.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            char code[64]{};
+            std::snprintf(code, sizeof(code), "0x%08lX",
+                          static_cast<unsigned long>(::GetLastError()));
+            advice = std::string("无法访问该文件（Windows 错误 ") + code +
+                     "）。请检查读取权限、文件是否被其他程序占用。";
+        } else {
+            advice = "文件存在但无法读取：请检查读取权限、文件是否被占用，或内容是否损坏。";
+        }
+    }
+    std::string message = "打开文件失败: " + rawError;
+    message += kPathHintNewline;
+    message += "路径: " + npide::path::PathToUtf8(absolute);
+    message += kPathHintNewline;
+    message += advice;
+    if (source == MainWindow::FileOpenSource::CommandLine && !exists &&
+        absolute.extension().empty()) {
+        message += kPathHintNewline;
+        message += "提示：该命令行参数可能被空格拆分了；如果路径包含空格，"
+                   "请用双引号包裹整个路径。";
+    }
+    return message;
+}
+
 AnalyzerOptions MakeAnalyzerOptions(bool largeFile) {
     AnalyzerOptions options;
     options.enableTreeSitter = !largeFile;
@@ -98,14 +143,17 @@ void MainWindow::newDocument(const std::string& initialText) {
 }
 
 void MainWindow::openFile(const std::filesystem::path& path,
-                          const std::optional<Position>& position) {
+                          const std::optional<Position>& position, FileOpenSource source) {
     const PathValidation validation = PathSanitizer::validateOpenPath(npide::path::PathToUtf8(path));
     if (!validation.valid) {
         std::string message = "无法打开路径: " + validation.reason;
         message += kPathHintNewline;
         message += "路径: " + npide::path::PathToUtf8(path);
-        message += kPathHintNewline;
-        message += "如果路径包含空格，请用双引号包裹整个路径。";
+        if (source == FileOpenSource::CommandLine) {
+            message += kPathHintNewline;
+            message += "命令行路径被拒绝：请检查是否包含非法字符，"
+                       "并在需要时用双引号包裹整个路径。";
+        }
         ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE", MB_ICONWARNING);
         return;
     }
@@ -119,19 +167,14 @@ void MainWindow::openFile(const std::filesystem::path& path,
     std::string error;
     auto document = TextDocument::load(absolute, &error);
     if (!document) {
-        std::string message = "打开文件失败: " + error;
-        message += kPathHintNewline;
-        message += "路径: " + npide::path::PathToUtf8(absolute);
-        message += kPathHintNewline;
-        message += "如果路径包含空格，请用双引号包裹整个路径。";
+        const std::string message = DescribeOpenFailure(absolute, error, source);
         ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE", MB_ICONERROR);
         return;
     }
     TabState tab;
     tab.document = document;
     tab.autoFix = std::make_unique<AutoFixEngine>(MakeAutoFixSettings(services_->settings.editor));
-    const bool largeFile = document->length() > limits::kLargeFileBytes ||
-                           document->lineCount() > limits::kLargeFileLines;
+    const bool largeFile = IsLargeDocument(*document);
     tab.readOnlyLarge = largeFile;
     tab.analyzer =
         std::make_unique<DocumentAnalyzer>(services_->diagnostics, MakeAnalyzerOptions(largeFile));
@@ -196,6 +239,8 @@ void MainWindow::openFolder(const std::filesystem::path& path) {
         // LSP server discovery/launch is gated on workspace trust (SB-I01).
         services_->lsp->setEnabled(true);
     }
+    // The workspace root may have changed the breadcrumb root segment.
+    rebuildBreadcrumbs();
     updateStatusBar();
     relayoutAndPaint();
 }
@@ -362,6 +407,14 @@ bool MainWindow::saveTab(int index) {
     updateStatusBar();
     setTransientMessage("已保存");
     updateTrustBanner();
+    if (!tab.document->isUntitled() &&
+        npide::path::EqualI(npide::path::PathToUtf8(tab.document->path()),
+                            npide::path::PathToUtf8(services_->paths.configFile))) {
+        // FUNC-R4-02: the user edited and saved the settings file itself —
+        // re-read it and apply every UI setting live.
+        applyHotReloadedSettings();
+        return true;
+    }
     relayoutAndPaint();
     return true;
 }
@@ -415,6 +468,20 @@ bool MainWindow::closeTab(int index, bool force) {
             activeTab_ = previousActive;
             if (!saved) return false;
         }
+    }
+    if (tab.document && !tab.document->isUntitled() && services_->fileWatcher != nullptr) {
+        bool otherTabUsesFile = false;
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+            if (i == index) continue;
+            const TabState& other = tabs_[static_cast<std::size_t>(i)];
+            if (other.document && !other.document->isUntitled() &&
+                path::EqualI(npide::path::PathToUtf8(other.document->path()),
+                             npide::path::PathToUtf8(tab.document->path()))) {
+                otherTabUsesFile = true;
+                break;
+            }
+        }
+        if (!otherTabUsesFile) services_->fileWatcher->unwatchFile(tab.document->path());
     }
     if (tab.document) {
         if (services_->session != nullptr) services_->session->removeDraft(tab.document->draftId());
@@ -547,8 +614,12 @@ void MainWindow::restoreSession() {
                       std::max(12.0f, fonts_.editorLineHeight());
         tab.autoFix =
             std::make_unique<AutoFixEngine>(MakeAutoFixSettings(services_->settings.editor));
+        // SR-11: session restore must obey the same large-file safety boundary
+        // as openFile() instead of forcing a full Tree-sitter analysis.
+        const bool largeFile = IsLargeDocument(*document);
+        tab.readOnlyLarge = largeFile;
         tab.analyzer = std::make_unique<DocumentAnalyzer>(services_->diagnostics,
-                                                          MakeAnalyzerOptions(false));
+                                                          MakeAnalyzerOptions(largeFile));
         tab.analyzer->setDocument(document);
         tab.analyzer->setLanguage(document->language());
         tabs_.push_back(std::move(tab));
@@ -558,6 +629,7 @@ void MainWindow::restoreSession() {
         activeTab_ = std::clamp(state->activeTab, 0, static_cast<int>(tabs_.size()) - 1);
         updateEditorForActiveTab();
         updateTabStrip();
+        rebuildBreadcrumbs();
         // Drop drafts that are no longer referenced once everything is loaded.
         std::vector<std::string> keepIds;
         for (const auto& tab : tabs_) {
@@ -641,7 +713,7 @@ void MainWindow::pollExternalChanges() {
             if (std::filesystem::is_directory(fsPath, forwardedError)) {
                 openFolder(fsPath);
             } else {
-                openFile(fsPath, std::nullopt);
+                openFile(fsPath, std::nullopt, FileOpenSource::Forwarded);
             }
         }
     }
@@ -686,6 +758,8 @@ void MainWindow::pollExternalChanges() {
 
 void MainWindow::updateRecentFiles(const std::filesystem::path& file) {
     if (services_ == nullptr || services_->config == nullptr) return;
+    // Do not overwrite a config.json that currently fails to parse.
+    if (configReloadFailed_) return;
     ConfigStore& config = *services_->config;
     nlohmann::json list = nlohmann::json::array();
     const std::string value = npide::path::PathToUtf8(file);
@@ -707,17 +781,18 @@ void MainWindow::updateRecentFiles(const std::filesystem::path& file) {
 
 void MainWindow::openRecentFile(int index) {
     if (services_ == nullptr || services_->config == nullptr) return;
-    const nlohmann::json& root = services_->config->root();
-    if (!root.contains("recentFiles") || !root["recentFiles"].is_array()) return;
-    const auto& list = root["recentFiles"];
-    if (index < 0 || index >= static_cast<int>(list.size())) return;
-    const std::string path = list[static_cast<std::size_t>(index)].get<std::string>();
+    // SR-10: the ConfigStore parser already filters non-string/empty entries,
+    // so a malformed config.json can never throw here.
+    const std::vector<std::string> recent = services_->config->recentFiles();
+    if (index < 0 || index >= static_cast<int>(recent.size())) return;
+    const std::string& path = recent[static_cast<std::size_t>(index)];
     std::error_code ec;
-    if (!std::filesystem::exists(std::filesystem::path(Utf8ToWide(path)), ec)) {
+    const std::filesystem::path fsPath(Utf8ToWide(path));
+    if (!std::filesystem::exists(fsPath, ec)) {
         setTransientMessage("最近文件不存在: " + path);
         return;
     }
-    openFile(std::filesystem::path(Utf8ToWide(path)), std::nullopt);
+    openFile(fsPath, std::nullopt, FileOpenSource::Recent);
 }
 
 // ---------------------------------------------------------------- misc

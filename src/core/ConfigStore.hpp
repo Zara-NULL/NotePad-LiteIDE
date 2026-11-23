@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -33,8 +34,13 @@ struct AppPaths {
     //   1) exe-dir portable directory, 2) %TEMP%\NotePad-LiteIDE-<pid>.
     // `usedFallbackReason` receives a short machine readable reason when a
     // fallback was used (empty when the primary layout works).
+    // With `forcePortable` (CLI --portable) the exe-dir ./userdata layout is
+    // tried first, regardless of portable.flag (BR-19); on failure the normal
+    // %TEMP% degradation applies and the reason is prefixed
+    // "cli-forced-portable".
     static AppPaths resolveWithFallback(const std::filesystem::path& exeDir,
-                                        std::string* usedFallbackReason);
+                                        std::string* usedFallbackReason,
+                                        bool forcePortable = false);
     bool ensureDirectories(std::string* error) const;
 };
 
@@ -47,6 +53,18 @@ public:
     bool load(std::string* error);
     bool save(std::string* error);
     bool saveIfDirty(std::string* error);
+
+    // True when the config file currently exists on disk.
+    bool configFileExists() const;
+    // Atomically writes the current in-memory document only when the config
+    // file is missing; an existing file is never overwritten. Returns true when
+    // the file exists afterwards (errors only for failed writes).
+    bool saveIfMissing(std::string* error);
+    // Recently opened files from root_["recentFiles"]: only non-empty JSON
+    // strings are accepted (numbers/null/objects are skipped), duplicates are
+    // removed keeping the first occurrence and the result is bounded by
+    // "app.recentFilesMax" (default 15). Order is preserved.
+    std::vector<std::string> recentFiles() const;
 
     nlohmann::json& root() noexcept;
     const nlohmann::json& root() const noexcept;

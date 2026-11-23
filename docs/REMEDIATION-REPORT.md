@@ -89,3 +89,41 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 | `UI-NEW-02`/`BR-13` | 状态栏左段图标与文字叠压、右段工具链硬截断无省略号（P1） | `StatusBar.cpp`：`drawLeft` 文本起点右移 `extraWidth + 4 DIP`、宽度同步收窄；`D2DContext` 新增 `drawTextEllipsis`（`CreateEllipsisTrimmingSign` + `DWRITE_TRIMMING_GRANULARITY_CHARACTER`）；右段显式优先级（运行/编译固定、工具链最少 96 DIP 且 `…` 裁剪）；另修复诊断发布后状态栏计数不刷新 | 125%：`MSVC 19.51.36260 x64 (VS 2…`；200%：`MSV…`；盾牌/圆点零叠压 | ✅ |
 | `VULN-NEW-01`/`SR-09` | `SingleInstance::stopServer` 的 `CancelIoEx` 与工作线程关句柄存在句柄号复用竞态（低危 CWE-362） | `SingleInstance.cpp` 的 `PipeContext` 增加 `std::mutex pipeMutex` + `PublishActivePipe/ReleaseActivePipe` 助手；工作线程 `activePipe` 置位/清零 + `ClosePipeHandles` 全程持锁，`stopServer` 持锁读取并 `CancelIoEx` | `--self-test-single-instance` 3 次 ×20 轮：stop_max 0.67–0.94 ms、uaf=0；ASan 回归全绿 | ✅ |
 | `DOC-NEW-01`/`BR-14` | 截图目录遗留 v1.0.0 含缺陷旧图 `ui-smoke-01.png`（P2） | 删除旧图；以修复后版本重新采集 `v102-workspace.png`、`v102-single-file.png`、`v102-dpi200.png` 并逐张核查 | `docs/screenshots/` 仅存 `v102-*` 三张洁净图 + v1.0.1 历史图归档说明 | ✅ |
+
+## 7 四次审查整改（`VULN-NPIDE-003` → `v1.0.3`，11 项问题 / 13 项任务）
+
+### 7.0 用户实报问题溯源结论
+
+`standalone` 在 `%APPDATA%` 不可写时降级到 `exeDir/userdata`（日志 `config directory degraded: roaming-appdata-denied->portable`），
+但启动仅创建目录、`ConfigStore::load` 在 `config.json` 缺失时只把内存根置空、**从不落盘**；`工具→设置…`
+直接 `openFile(configFile)` → `TextDocument::load` 得到 `ERROR_FILE_NOT_FOUND (0x2)` 弹窗；弹窗还无条件
+拼装 CLI 专用的"路径含空格请加引号"提示，误导排查。退出时 `App::run` 又用启动前的 `settings` 快照覆盖
+`config`，导致运行期设置切换被静默回滚。v1.0.3 对此四环因果链做了端到端修复。
+
+### 7.1 逐项整改记录
+
+| 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `FUNC-R4-01`/`BR-15` (P0) | 首次/降级态打开设置报 `0x2`，弹窗含误导 CLI 引号提示 | `AppSettings::materializeConfig()`（core）+ `App.cpp` 启动物化 + `Command::OpenSettings` 物化守卫与写失败明细；`openFile()` 增加打开来源枚举，仅命令行来源保留空格提示，GUI 按 Win32 错误码给动作建议 | 发布包首次运行 `--portable --open-settings` rc=0、自动物化 1277 B `config.json`（无 0x2 弹窗）；GUI 错误文案按 Win32 错误分流，CLI 引号提示仅命令行来源可达（`docs/evidence/v103-opensettings-e2e.log`、`v103-settings.png`） | ✅ |
+| `FUNC-R4-02`/`BR-16` (P0) | `App::run` 退出用启动前快照覆盖配置（回滚）；编辑保存 `config.json` 不热重载 | 移除陈旧快照覆盖，退出前从 `MainWindow` 取回最新 settings 持久化；`saveTab()` 保存 configFile 后重新加载并热应用主题/字号/换行/面包屑/布局；坏 JSON 保留旧设置并提示 | 注入 `theme=light`/`fontSize=16` 后启动退出重启内容完整保留；`--self-test-config-lifecycle` `roundtrip=true`；保存 configFile 后热重载路径代码级+自检覆盖 | ✅ |
+| `VULN-R4-01`/`SR-10` (P1) | `recentFiles` 畸形元素 `.get<std::string>()` 类型异常崩溃 | `ConfigStore::recentFiles()` 统一过滤非字符串/空串并去重；菜单与"打开最近"均改用该 API | 注入 `recentFiles:[123,null,{"x":1},"…",""]` 启动/建菜单/退出 rc=0 不崩溃；`recentFiles()` 仅返回合法项（单测 + E2E） | ✅ |
+| `VULN-R4-02`/`SR-11` (P1) | 会话恢复绕过 `kLargeFileBytes` 判定，大文件全量解析 | `restoreSession()` 复用 `openFile` 大文件判定：强制 `readOnlyLarge` + `MakeAnalyzerOptions(true)` 降级 + 状态栏只读标识 | 会话恢复 21MB 文件截图 `_logs/v103-largefile-restore.png`：状态栏 `大文件保护模式`、Tree-sitter 降级、UI 不阻塞 | ✅ |
+| `FUNC-R4-03`/`BR-17` (P1) | 手动添加工具链未走 `addManualToolchain`（不置批准），活动工具链不持久化 | UI 手动浏览改 `BuildManager::addManualToolchain()` 并合并快照；持久化 `toolchain.activeId`/`manualToolchainPaths`；重启探测后还原活动工具链，失败回退提示 | 手动浏览改 `addManualToolchain`（manuallyApproved）；activeId/manualPaths 持久化并在 `--self-test-config-lifecycle` 往返通过；`--profile msvc` rc=0 | ✅ |
+| `FUNC-R4-04`/`BR-18` (P1) | 自定义编译参数未接线；预设仅 MSVC 且不随 debug/release 切换 | `ToolchainDialog` 回显/实时回写 `customBuildFlags_`；`BuildDebugPreset`/`BuildReleasePreset` 联动 `debugBuild` 并按编译器家族（MSVC/GCC/Clang）生成有效标志，`startBuild` 透传 | ToolchainDialog 回显/EN_CHANGE 实时回写；Debug/Release 预设按 MSVC/GCC 家族生成并随 `buildDebugPreset_` 透传（代码级 + 构建零警告） | ✅ |
+| `FUNC-R4-05`/`BR-19` (P1) | `--portable`/`--profile` 仅解析无行为 | `--portable` → `AppPaths::resolveWithFallback(forcePortable=true)`；`--profile` 探测后按名称/id 匹配切换活动工具链并回显 | `--portable` 日志 `cli-forced-portable`、配置/日志落 `exeDir/userdata`（E2E 实测）；`--profile msvc --smoke` rc=0 | ✅ |
+| `UI-R4-01`/`BR-20` (P1) | 状态栏菜单锚点横向错位（用 `statusRect_.top` 当 x） | `StatusBar::regionRect()` 暴露分段矩形；三处锚点取分段左缘 DIP×scale→`ClientToScreen`→工作区钳位 | `StatusBar::regionRect` 左缘锚点 + `MonitorFromPoint/rcWork` 钳位（代码级；125%/150%/200% 截图布局核验） | ✅ |
+| `UI-R4-02`/`BR-21` (P1) | 面包屑弹出未按点击层级定位；点击目录报"打开文件失败" | `buildPathPopupItems(pathIndex)` 按节段映射真实父目录；目录项执行打开/切换工作区，文件项才 `openFile()`；防越界 | `buildPathPopupItems(pathIndex)` 按节段映射真实目录、目录项走 `openFolder`、越界防护（代码级 + 截图） | ✅ |
+| `UI-R4-03`/`BR-22` (P2) | 关闭标签不注销 `FileWatcher`；`SaveAll` 撞只读标签中断 | `closeTab()` 无同名标签后 `FileWatcher::unwatchFile()`；`SaveAll` 跳过只读并在状态栏汇总、焦点不变 | `closeTab` 调 `FileWatcher::unwatchFile`（新增 5 个监听单测）；`SaveAll` 跳过只读并汇总、焦点不变（代码级） | ✅ |
+| `DOC-R4-01`/`BR-23` (P2) | "关于"/`--help` 硬编码 `1.0.0`；缺 150% DPI 截图；ACCEPTANCE 截图名重复 | 统一 `NPIDE_VERSION_STRING`；新增 `--print-version`/`--print-help` 与 `--self-test-config-lifecycle`；补采 `v103-*` 截图；修正 ACCEPTANCE 笔误 | `--print-version`/`--print-help`/关于均 `1.0.3`；新增 5 张 `v103-*` 截图；ACCEPTANCE 重复文件名笔误已修 | ✅ |
+
+### 7.2 防回归门禁（建议的 7 组用例落地情况）
+
+| 组 | 覆盖 | 落地 |
+|---|---|---|
+| 1 | 配置物化 + schema + 设置往返 + 生命周期 | `tests/unit/core_config_lifecycle.cpp` + `--self-test-config-lifecycle` |
+| 2 | GUI/CLI 错误文案分离 | `MainWindowDocuments::openFile(OpenSource)` 单一文案出口（代码级约束 + 自检） |
+| 3 | `recentFiles` 畸形容错 | `tests/unit/core_config_lifecycle.cpp` |
+| 4 | 会话恢复大文件只读降级 | `_logs/v103-largefile-restore.png`（21MB 恢复只读+降级）+ `restoreSession()` 代码级复用 `IsLargeDocument` |
+| 5 | 手动 L3 工具链/活动工具链持久化/customFlags | toolchain_activeId/manualPaths 单测往返 + `toolchain_buildmanager` 既有 addManualToolchain 用例 + 预设生成代码级验证 |
+| 6 | `--portable`/`--profile` 路径与匹配 | `tests/unit/core_config_lifecycle.cpp` + E2E 脚本 |
+| 7 | 状态栏锚点/面包屑层级/目录防误开 | `v103-dpi150/200` 截图布局核验 + `MainWindowCommands` 锚点/`buildPathPopupItems` 代码级验证 |

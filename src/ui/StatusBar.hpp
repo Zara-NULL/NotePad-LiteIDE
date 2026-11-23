@@ -74,6 +74,9 @@ public:
     bool onMouseDown(PointF point);
     bool contains(PointF point) const { return bounds_.contains(point); }
     int regionAt(PointF point) const;
+    // Client-DIP rectangle of a previously painted region (UI-R4-01). Returns
+    // false when that region was not drawn in the last frame.
+    bool regionRect(int region, RectF* out) const;
 
 private:
     void addRegion(int id, const RectF& rect);

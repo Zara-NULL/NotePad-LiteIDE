@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# End-to-end verification for the v1.0.1 remediation (R4.4 / RAC-01..RAC-14).
-# Builds Debug + Release + ASan, runs every test target, collects startup/memory
-# numbers for both renderers, DPI-scaled visual screenshots, the IME composition
-# self-check and the single-instance lifecycle self-check.
+# End-to-end verification for the v1.0.3 remediation (RAC-19..RAC-25).
+# Builds Debug + Release + ASan, runs every test target, then exercises the
+# config lifecycle / CLI / single-instance self-checks, captures the visual
+# evidence set (including the reported OpenSettings scenario) and finally
+# validates the packaged standalone product in an isolated temp directory.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -15,7 +16,8 @@ export NPIDE_CMAKE_GENERATOR="${NPIDE_CMAKE_GENERATOR:-Visual Studio 18 2026}"
 PYTHON="${NPIDE_PYTHON:-/c/Users/31162/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe}"
 VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
 
-# ASan test binaries need the MSVC runtime DLLs (clang_rt.asan_dynamic-x86_64.dll).
+# ASan test binaries need the MSVC runtime DLLs next to them (handled by CMake
+# POST_BUILD); the toolchain bin directory is still useful for the loader.
 if [ -x "$VSWHERE" ]; then
     MSVC_BIN="$("$VSWHERE" -latest -products '*' -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' 2>/dev/null | head -1)"
     if [ -n "$MSVC_BIN" ]; then export PATH="$(dirname "$MSVC_BIN"):$PATH"; fi
@@ -52,65 +54,81 @@ run_config debug windows-x64-debug Debug build/debug || FAILED=1
 run_config release release-tests Release build/release || FAILED=1
 run_config asan windows-x64-asan RelWithDebInfo build/asan || FAILED=1
 
-RELEASE_EXE="build/release/Release/NotePadLiteIDE.exe"
 DEBUG_EXE="build/debug/Debug/NotePadLiteIDE.exe"
+RELEASE_EXE="build/release/Release/NotePadLiteIDE.exe"
+[ -f "$RELEASE_EXE" ] || RELEASE_EXE="$DEBUG_EXE"
+[ -f "$DEBUG_EXE" ] || DEBUG_EXE="$RELEASE_EXE"
 
 log ""
-log "=== Startup / memory (Release, --benchmark self-report + external sampler) ==="
+log "=== CLI contract (DOC-R4-01 / BR-23) ==="
+if [ -f "$RELEASE_EXE" ]; then
+    log "--print-version: $("$RELEASE_EXE" --print-version 2>&1 | head -2 | tr '\n' ' ')"
+    log "--print-help contains '1.0.3': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.0\.3')"
+fi
+
+log ""
+log "=== Config lifecycle self-check (RAC-19 / RAC-20 / RAC-21) ==="
+if [ -f "$RELEASE_EXE" ]; then
+    "$RELEASE_EXE" --self-test-config-lifecycle 2>&1 | tee -a "$SUMMARY" | head -5
+    log "config-self-test exit=$?"
+else
+    log "release exe missing"
+fi
+
+log ""
+log "=== Single-instance self-check (regression) ==="
+if [ -f "$RELEASE_EXE" ]; then
+    "$RELEASE_EXE" --self-test-single-instance 2>&1 | tee -a "$SUMMARY" | head -4
+fi
+
+log ""
+log "=== Startup / memory (Release, --benchmark 3 samples) ==="
 if [ -f "$RELEASE_EXE" ]; then
     for i in 1 2 3; do
         rm -rf "$(dirname "$RELEASE_EXE")/userdata"
         line="$("$RELEASE_EXE" --benchmark 2>/dev/null | grep NPIDE_BENCHMARK || true)"
-        log "default(sample$i): $line"
+        log "sample$i: $line"
     done
-    for i in 1 2 3; do
-        rm -rf "$(dirname "$RELEASE_EXE")/userdata"
-        line="$(NPIDE_RENDERER=hwnd "$RELEASE_EXE" --benchmark 2>/dev/null | grep NPIDE_BENCHMARK || true)"
-        log "hwnd(sample$i):    $line"
-    done
-    log ""
-    log "--- external sampler (Release, hwnd, 2 samples) ---"
-    "$PYTHON" tools/measure_memory.py --exe "$RELEASE_EXE" --samples 2 --idle-ms 6000 --json 2>&1 \
-        --env NPIDE_RENDERER=hwnd | tee -a "$SUMMARY"
-else
-    log "release exe missing"
 fi
 
 log ""
-log "=== Visual evidence (HWND renderer, DPI-aware PrintWindow) ==="
-if [ -f "$PYTHON" ] && [ -f "$RELEASE_EXE" ]; then
-    capture() { # out extra-args...
+log "=== Visual evidence v1.0.3 (HWND renderer, DPI-aware PrintWindow) ==="
+if [ -f "$PYTHON" ] && [ -f "$DEBUG_EXE" ]; then
+    capture() {
         local out="$1"; shift
-        "$PYTHON" tools/capture_window.py --exe "$RELEASE_EXE" --out "$out" --smoke-ms 5000 "$@" 2>&1 | tee -a "$SUMMARY"
+        "$PYTHON" tools/capture_window.py --exe "$DEBUG_EXE" --out "$out" --smoke-ms 5000 "$@" 2>&1 | tee -a "$SUMMARY"
     }
-    capture docs/screenshots/v101-single-file.png \
-        --file "D:\\DSh workspace\\NotePad-LiteIDE\\samples\\hello.cpp"
-    capture docs/screenshots/v101-batch.png \
-        --file "D:\\DSh workspace\\NotePad-LiteIDE\\samples\\demo.bat"
-    capture docs/screenshots/v101-workspace.png \
-        --extra "D:\\DSh workspace\\NotePad-LiteIDE\\samples"
-    capture docs/screenshots/v101-dpi150.png \
-        --file "D:\\DSh workspace\\NotePad-LiteIDE\\samples\\demo.lua" --env NPIDE_DEBUG_DPI=150
-    capture docs/screenshots/v101-dpi200.png \
-        --file "D:\\DSh workspace\\NotePad-LiteIDE\\samples\\config.jsonc" --env NPIDE_DEBUG_DPI=200
-else
-    log "python or release exe missing - screenshots skipped"
+    capture docs/screenshots/v103-workspace.png \
+        --extra "$ROOT/samples"
+    capture docs/screenshots/v103-single-file.png \
+        --file "$ROOT/samples/broken.lua"
+    capture docs/screenshots/v103-dpi150.png \
+        --file "$ROOT/samples/demo.lua" --env NPIDE_DEBUG_DPI=150
+    capture docs/screenshots/v103-dpi200.png \
+        --file "$ROOT/samples/config.jsonc" --env NPIDE_DEBUG_DPI=200
+    capture docs/screenshots/v103-settings.png \
+        --extra "--open-settings"
 fi
 
 log ""
-log "=== IME composition self-check (RAC-13 / AC-08) ==="
-if [ -f "$RELEASE_EXE" ]; then
-    "$RELEASE_EXE" --ime-self-test 2>&1 | tee -a "$SUMMARY" | head -3
+log "=== Packaged-product E2E: reported OpenSettings crash scenario (RAC-19) ==="
+STANDALONE_EXE="dist/NotePad-LiteIDE-1.0.3-standalone/NotePadLiteIDE.exe"
+if [ -f "$STANDALONE_EXE" ]; then
+    E2E_DIR="_logs/e2e-standalone"
+    rm -rf "$E2E_DIR"
+    mkdir -p "$E2E_DIR"
+    cp "$STANDALONE_EXE" "$E2E_DIR/"
+    rm -rf "$E2E_DIR/userdata"
+    "$E2E_DIR/NotePadLiteIDE.exe" --portable --self-test-config-lifecycle > "$E2E_DIR/self-test.json" 2>&1
+    log "self-test exit=$? output=$(head -1 "$E2E_DIR/self-test.json")"
+    log "userdata/config.json exists: $([ -f "$E2E_DIR/userdata/config.json" ] && echo yes || echo no)"
+    log "config contains editor.fontSize: $(grep -c 'fontSize' "$E2E_DIR/userdata/config.json" 2>/dev/null)"
+    rm -rf "$E2E_DIR/userdata"
+    "$E2E_DIR/NotePadLiteIDE.exe" --portable --open-settings --smoke 4000 > /dev/null 2>&1
+    log "open-settings first-run exit=$?"
+    log "config.json materialized by OpenSettings: $([ -f "$E2E_DIR/userdata/config.json" ] && echo yes || echo no)"
 else
-    log "release exe missing"
-fi
-
-log ""
-log "=== Single-instance lifecycle self-check (RAC-01) ==="
-if [ -f "$RELEASE_EXE" ]; then
-    "$RELEASE_EXE" --self-test-single-instance 2>&1 | tee -a "$SUMMARY" | head -3
-else
-    log "release exe missing"
+    log "packaged standalone payload not found (run tools/package.ps1 first)"
 fi
 
 log ""

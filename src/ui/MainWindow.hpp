@@ -133,7 +133,22 @@ private:
 
     // ---- document / tab management ---------------------------------------
     void newDocument(const std::string& initialText = {});
-    void openFile(const std::filesystem::path& path, const std::optional<Position>& position);
+    // Origin of an open request: only command-line paths may show the CLI
+    // quoting hint; GUI sources must receive Win32-actionable advice instead
+    // (FUNC-R4-01 / BR-15).
+public:
+    enum class FileOpenSource {
+        CommandLine,
+        FileDialog,
+        TreeView,
+        Recent,
+        Forwarded,
+        Settings,
+        Internal,
+    };
+private:
+    void openFile(const std::filesystem::path& path, const std::optional<Position>& position,
+                  FileOpenSource source = FileOpenSource::Internal);
     void openFolder(const std::filesystem::path& path);
     void activateTab(int index);
     // Returns true when the tab was actually closed (false when the user
@@ -228,6 +243,11 @@ private:
     void refreshToolchain(bool force);
     void openToolchainDialog();
     void onToolchainProbeFinished(const ProbeReport& report);
+    // FUNC-R4-05: match --profile against the probe snapshot and activate it.
+    void applyToolchainProfile();
+    // Merge user-approved manual L3 entries into a probed snapshot.
+    std::shared_ptr<ToolchainSnapshot> mergeManualToolchains(
+        std::shared_ptr<const ToolchainSnapshot> base) const;
 
     // ---- navigation ---------------------------------------------------------------
     void goToDefinition();
@@ -275,6 +295,15 @@ private:
     void ensureFileTreeLoaded();
     static void sampleProcessMemory(double* workingSetMb, double* privateMb);
     void saveSettings();
+    // Re-reads config.json from disk and applies theme/font/word-wrap/
+    // breadcrumb/file-tree/window-layout live (FUNC-R4-02).
+    void applyHotReloadedSettings();
+    // Screen-space anchor for a status-bar region (DIP -> physical px ->
+    // ClientToScreen -> work-area clamp); used by the encoding/EOL/language
+    // popup menus (UI-R4-01).
+    POINT statusRegionAnchor(int region) const;
+    // Default compiler flags for the active toolchain family (FUNC-R4-04).
+    std::string defaultBuildFlags(bool debugPreset) const;
     void updateRecentFiles(const std::filesystem::path& file);
     void openRecentFile(int index);
     std::string displayTitleForTab(int index) const;
@@ -360,6 +389,13 @@ private:
     bool toolchainRefreshing_ = false;
     std::string activeToolchainId_;
     std::string customBuildFlags_;
+    bool buildDebugPreset_ = true;
+    // Set when the user saved an invalid config.json: keep the old settings and
+    // never overwrite the broken file during shutdown (FUNC-R4-02).
+    bool configReloadFailed_ = false;
+    // Directory represented by each breadcrumb path segment (UI-R4-02).
+    std::vector<std::filesystem::path> breadcrumbDirectories_;
+    bool profileApplied_ = false;
     bool lastBuildOk_ = false;
 
     // Async UI task queue (build callbacks / probe / LSP callbacks land here).
