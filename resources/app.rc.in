@@ -2,9 +2,9 @@
 // that absolute paths for the manifest / icon resolve reliably under rc.exe.
 // SPDX-License-Identifier: MIT
 
-1 RT_MANIFEST "@NPIDE_RES_DIR@/app.manifest"
+1 RT_MANIFEST "@NPIDE_RES@/app.manifest"
 
-1 ICON "@NPIDE_RES_DIR@/app.ico"
+1 ICON "@NPIDE_RES@/app.ico"
 
 STRINGTABLE
 BEGIN

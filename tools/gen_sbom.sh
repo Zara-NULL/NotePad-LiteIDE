@@ -11,9 +11,13 @@ mkdir -p docs
 license_of() { # $1 = directory
   local d="$1"
   local f
-  f="$(find "$d" -maxdepth 2 \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'LICENCE*' \) -type f 2>/dev/null | grep -vi 'COPYING-CMAKE' | head -1)"
+  f="$(find "$d" -maxdepth 2 \( -iname 'LICENSE*' -o -iname 'LICENCE*' \) -type f 2>/dev/null | head -1)"
+  if [ -z "$f" ]; then
+    f="$(find "$d" -maxdepth 2 -iname 'COPYING*' -type f 2>/dev/null | grep -vi 'COPYING-CMAKE' | head -1)"
+  fi
   if [ -z "$f" ]; then echo "MISSING"; return; fi
-  if grep -qiE 'Boost Software License' "$f"; then echo "BSL-1.0"
+  if grep -qiE 'PCRE2-exception' "$f"; then echo "BSD-3-Clause WITH PCRE2-exception"
+  elif grep -qiE 'Boost Software License' "$f"; then echo "BSL-1.0"
   elif grep -qiE 'Apache License' "$f"; then echo "Apache-2.0"
   elif grep -qiE 'Redistribution and use in source and binary forms' "$f" && grep -qiE 'Neither the name' "$f"; then echo "BSD-3-Clause"
   elif grep -qiE 'Redistribution and use in source and binary forms' "$f"; then echo "BSD-2-Clause"

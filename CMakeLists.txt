@@ -35,7 +35,13 @@ include(cmake/Dependencies.cmake)
 #                 compiles ONLY that module (fast parallel iteration).
 #   ${name}     : STATIC library exported to dependent modules.
 function(npide_module name dir)
-    file(GLOB_RECURSE srcs CONFIGURE_DEPENDS "${dir}/*.cpp" "${dir}/*.hpp")
+    file(GLOB_RECURSE srcs CONFIGURE_DEPENDS "${dir}/*.cpp")
+    if(NOT srcs)
+        # Keep configure working while a module is being written in parallel.
+        set(dummy "${CMAKE_BINARY_DIR}/generated/empty_${name}.cpp")
+        file(WRITE "${dummy}" "// placeholder translation unit for an in-progress module\n")
+        set(srcs "${dummy}")
+    endif()
     add_library(${name}_obj OBJECT ${srcs})
     npide_apply_defaults(${name}_obj)
     npide_apply_security_flags(${name}_obj)
@@ -69,10 +75,10 @@ target_link_libraries(npide_editor PUBLIC npide_core npide_platform PRIVATE npid
 # --------------------------------------------------------- intelligence layer
 npide_module(npide_intel "${NPIDE_SRC}/intelligence")
 target_link_libraries(npide_intel_obj
-    PUBLIC npide_core npide_editor npide_security npide_platform npide_grammars
+    PUBLIC npide_core npide_editor npide_security npide_platform npide_grammars npide_treesitter
     PRIVATE npide_json npide_pcre2)
 target_link_libraries(npide_intel
-    PUBLIC npide_core npide_editor npide_security npide_platform npide_grammars
+    PUBLIC npide_core npide_editor npide_security npide_platform npide_grammars npide_treesitter
     PRIVATE npide_json npide_pcre2)
 
 # Embedded tree-sitter queries (single-exe build stays self contained).

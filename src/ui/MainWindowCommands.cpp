@@ -1,0 +1,1871 @@
+// SPDX-License-Identifier: MIT
+// Command bindings, menus, build orchestration, breadcrumb/find/completion glue,
+// status bar and dialog helpers for the main window.
+#include "ui/MainWindow.hpp"
+
+#include <commctrl.h>
+#include <commdlg.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <cctype>
+#include <vector>
+
+#include "ui/FileDialogs.hpp"
+
+#include "core/Encoding.hpp"
+#include "core/LanguageId.hpp"
+#include "core/PathUtil.hpp"
+#include "core/SessionManager.hpp"
+#include "core/StringUtil.hpp"
+#include "core/ThreadPool.hpp"
+#include "editor/SearchEngine.hpp"
+#include "editor/TextDocument.hpp"
+#include "editor/TextEditOperations.hpp"
+#include "editor/ViewModel.hpp"
+#include "intelligence/AutoFixEngine.hpp"
+#include "intelligence/CompletionEngine.hpp"
+#include "intelligence/ContextDependencyResolver.hpp"
+#include "intelligence/DiagnosticBus.hpp"
+#include "intelligence/DocumentAnalyzer.hpp"
+#include "intelligence/LanguageRegistry.hpp"
+#include "intelligence/LspManager.hpp"
+#include "intelligence/WorkspaceSymbolIndex.hpp"
+#include "platform/Dpi.hpp"
+#include "platform/ProcessRunner.hpp"
+#include "security/PathSanitizer.hpp"
+#include "security/Limits.hpp"
+#include "security/WorkspaceTrust.hpp"
+#include "toolchain/BuildManager.hpp"
+#include "toolchain/ToolchainCache.hpp"
+#include "toolchain/ToolchainProber.hpp"
+#include "ui/QuickJumpPopup.hpp"
+
+namespace npide::ui {
+namespace {
+
+constexpr UINT kMessageBuildEvents = WM_APP + 2;
+constexpr UINT_PTR kTimerBreadcrumb = 4;
+
+std::string BracketWrap(const std::string& text) { return "[" + text + "]"; }
+
+std::vector<std::string> splitFlags(const std::string& text) {
+    std::vector<std::string> flags;
+    std::string current;
+    for (const char ch : text) {
+        if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
+            if (!current.empty()) {
+                flags.push_back(current);
+                current.clear();
+            }
+        } else {
+            current.push_back(ch);
+        }
+    }
+    if (!current.empty()) flags.push_back(current);
+    return flags;
+}
+
+std::wstring ToWide(std::string_view text) { return Utf8ToWide(text); }
+
+std::filesystem::path PathFromUtf8(const std::string& text) {
+    return std::filesystem::path(Utf8ToWide(text));
+}
+
+void AddMenuItem(HMENU menu, UINT_PTR id, const std::wstring& label, bool checked = false,
+                 bool enabled = true) {
+    UINT flags = MF_STRING;
+    if (checked) flags |= MF_CHECKED;
+    if (!enabled) flags |= MF_GRAYED;
+    ::AppendMenuW(menu, flags, id, label.c_str());
+}
+
+std::string BuildQuickFixPreview(const std::string& snapshot, const QuickFix& fix) {
+    constexpr char kNewline = 10;
+    constexpr char kCarriageReturn = 13;
+    constexpr char kTab = 9;
+    std::string preview;
+    preview += "修复: ";
+    preview += fix.title.empty() ? std::string("(未命名修复)") : fix.title;
+    preview.push_back(kNewline);
+    preview += "以下修改将作为一个可撤销步骤应用：";
+    preview.push_back(kNewline);
+    preview.push_back(kNewline);
+    const auto cleanLine = [](std::string_view text) {
+        std::string cleaned;
+        for (const char ch : text) {
+            if (ch == kCarriageReturn || ch == kNewline || ch == kTab) {
+                cleaned.push_back(' ');
+            } else {
+                cleaned.push_back(ch);
+            }
+            if (cleaned.size() >= 64) break;
+        }
+        return cleaned;
+    };
+    std::size_t editCount = 0;
+    for (const auto& edit : fix.edits) {
+        if (editCount >= 6) {
+            preview += "…（其余修改已省略）";
+            preview.push_back(kNewline);
+            break;
+        }
+        std::size_t lineNumber = 1;
+        const std::size_t offset = std::min(edit.offset, snapshot.size());
+        for (std::size_t i = 0; i < offset; ++i) {
+            if (snapshot[i] == kNewline) ++lineNumber;
+        }
+        const std::size_t length = std::min(edit.length, snapshot.size() - offset);
+        const std::string oldText = cleanLine(std::string_view(snapshot).substr(offset, length));
+        const std::string newText = cleanLine(edit.text);
+        preview += "第 " + std::to_string(lineNumber) + " 行: ";
+        preview += oldText.empty() ? std::string("(插入)") : "- " + oldText;
+        preview += "  →  ";
+        preview += newText.empty() ? std::string("(删除)") : "+ " + newText;
+        preview.push_back(kNewline);
+        ++editCount;
+    }
+    preview += kNewline;
+    preview += "确认后可用一次 Ctrl+Z 完整撤销。";
+    if (preview.size() > 2000) preview.resize(2000);
+    return preview;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- commands
+
+void MainWindow::bindCommands() {
+    CommandController& c = commands_;
+    c.bind(Command::NewFile, [this]() { newDocument(); });
+    c.bind(Command::NewWindow, [this]() {
+        wchar_t exePath[MAX_PATH * 2]{};
+        if (::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath))) == 0) {
+            return;
+        }
+        std::wstring commandLine = std::wstring(L"\"") + exePath + L"\" -n";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        const BOOL ok = ::CreateProcessW(exePath, commandLine.data(), nullptr, nullptr, FALSE, 0,
+                                         nullptr, nullptr, &startup, &process);
+        if (ok) {
+            ::CloseHandle(process.hThread);
+            ::CloseHandle(process.hProcess);
+        }
+    });
+    c.bind(Command::OpenFile, [this]() {
+        std::filesystem::path path;
+        if (ShowOpenFileDialog(hwnd_, &path)) openFile(path, std::nullopt);
+    });
+    c.bind(Command::OpenFolder, [this]() {
+        std::filesystem::path path;
+        if (ShowFolderPicker(hwnd_, &path)) openFolder(path);
+    });
+    c.bind(Command::CloseFolder, [this]() {
+        workspaceRoot_.clear();
+        projectScanned_ = false;
+        sidebarVisible_ = false;
+        fileTree_.clear();
+        updateTrustBanner();
+        updateStatusBar();
+        relayoutAndPaint();
+    });
+    c.bind(Command::Save, [this]() { saveActive(); });
+    c.bind(Command::SaveAs, [this]() { saveActiveAs(); });
+    c.bind(Command::SaveAll, [this]() {
+        const int previous = activeTab_;
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+            activeTab_ = i;
+            TabState* tab = activeTab();
+            if (tab != nullptr && tab->document && tab->document->modified()) saveTab(i);
+        }
+        activeTab_ = previous;
+        updateEditorForActiveTab();
+        relayoutAndPaint();
+    });
+    c.bind(Command::CloseTab, [this]() { closeActiveTab(); });
+    c.bind(Command::CloseWindow, [this]() { ::PostMessageW(hwnd_, WM_CLOSE, 0, 0); });
+    c.bind(Command::ExitApp, [this]() { ::PostMessageW(hwnd_, WM_CLOSE, 0, 0); });
+    c.bind(Command::ReloadFile, [this]() {
+        TabState* tab = activeTab();
+        if (tab == nullptr || !tab->document || tab->document->isUntitled()) return;
+        std::string error;
+        if (tab->document->reload(&error)) {
+            if (tab->analyzer) tab->analyzer->notifyFullReload();
+            editor_.setDocument(tab->document, tab->analyzer.get());
+            setTransientMessage("已重新加载");
+        } else {
+            setTransientMessage("重新加载失败: " + error);
+        }
+        relayoutAndPaint();
+    });
+    c.bind(Command::KeepLocalFile, [this]() {
+        TabState* tab = activeTab();
+        if (tab != nullptr && tab->document) {
+            tab->document->refreshDiskFingerprint();
+            tab->externalChange = false;
+            tab->externalDeleted = false;
+            updateTrustBanner();
+            relayoutAndPaint();
+        }
+    });
+    c.bind(Command::Undo, [this]() {
+        editor_.undo();
+        invalidateEditor();
+    });
+    c.bind(Command::Redo, [this]() {
+        editor_.redo();
+        invalidateEditor();
+    });
+    c.bind(Command::Cut, [this]() {
+        editor_.cutSelection();
+        invalidateEditor();
+    });
+    c.bind(Command::Copy, [this]() { editor_.copySelection(); });
+    c.bind(Command::Paste, [this]() {
+        editor_.pasteClipboard();
+        invalidateEditor();
+    });
+    c.bind(Command::SelectAll, [this]() {
+        editor_.selectAll();
+        invalidateEditor();
+    });
+    c.bind(Command::DuplicateLine, [this]() {
+        editor_.duplicateLine();
+        invalidateEditor();
+    });
+    c.bind(Command::DeleteLine, [this]() {
+        editor_.deleteLine();
+        invalidateEditor();
+    });
+    c.bind(Command::MoveLineUp, [this]() {
+        editor_.moveLine(true);
+        invalidateEditor();
+    });
+    c.bind(Command::MoveLineDown, [this]() {
+        editor_.moveLine(false);
+        invalidateEditor();
+    });
+    c.bind(Command::ToggleComment, [this]() {
+        editor_.toggleComment();
+        invalidateEditor();
+    });
+    c.bind(Command::IndentMore, [this]() {
+        editor_.indentSelection(false);
+        invalidateEditor();
+    });
+    c.bind(Command::IndentLess, [this]() {
+        editor_.indentSelection(true);
+        invalidateEditor();
+    });
+    c.bind(Command::TrimTrailingWhitespace, [this]() {
+        editor_.trimTrailingWhitespace();
+        invalidateEditor();
+    });
+    c.bind(Command::Find, [this]() { showFindBar(false); });
+    c.bind(Command::Replace, [this]() { showFindBar(true); });
+    c.bind(Command::FindNext, [this]() { performFind(true, false); });
+    c.bind(Command::FindPrevious, [this]() { performFind(false, false); });
+    c.bind(Command::GoToLine, [this]() { showGoToLinePrompt(); });
+    c.bind(Command::QuickOpenFile, [this]() { showQuickOpenPopup(); });
+    c.bind(Command::WorkspaceSearch, [this]() {
+        if (findBar_.pattern().empty()) {
+            showFindBar(false);
+            setTransientMessage("输入关键词后再次按 Ctrl+Shift+F 开始全局搜索");
+            return;
+        }
+        if (services_->workspaceSearcher == nullptr) {
+            setTransientMessage("工作区搜索服务不可用");
+            return;
+        }
+        const std::filesystem::path root =
+            !workspaceRoot_.empty() ? workspaceRoot_
+                                    : (activeTab() != nullptr && activeTab()->document &&
+                                               !activeTab()->document->isUntitled()
+                                           ? activeTab()->document->path().parent_path()
+                                           : std::filesystem::path());
+        if (root.empty()) return;
+        buildPanel_.clearSearchResults();
+        buildPanel_.setSearching(true);
+        buildPanel_.setVisible(true);
+        buildPanel_.setTab(BuildPanel::Tab::Search);
+        buildPanelVisible_ = true;
+        workspaceSearching_ = true;
+        const std::string pattern = findBar_.pattern();
+        const SearchOptions& options = findBar_.options();
+        services_->workspaceSearcher->start(
+            root, pattern, options,
+            [this](const WorkspaceSearchResult& result) {
+                queueUiTask([this, result]() {
+                    std::vector<SearchResultRow> rows;
+                    SearchResultRow header;
+                    header.file = result.filePath;
+                    header.fileHeader = true;
+                    rows.push_back(header);
+                    for (const auto& match : result.matches) {
+                        SearchResultRow row;
+                        row.file = result.filePath;
+                        row.line = static_cast<int>(match.position.line) + 1;
+                        row.column = static_cast<int>(match.position.column) + 1;
+                        row.preview = str::ToSingleLine(match.lineText);
+                        rows.push_back(std::move(row));
+                    }
+                    std::vector<SearchResultRow> merged = buildPanel_.searchResults();
+                    merged.insert(merged.end(), rows.begin(), rows.end());
+                    buildPanel_.setSearchResults(std::move(merged));
+                    updateStatusBar();
+                    invalidateAll();
+                });
+            },
+            [this](bool cancelled, std::size_t fileCount) {
+                queueUiTask([this, cancelled, fileCount]() {
+                    workspaceSearching_ = false;
+                    buildPanel_.setSearching(false);
+                    setTransientMessage((cancelled ? "搜索已取消" : "搜索完成") + std::string("，") +
+                                        std::to_string(fileCount) + " 个文件");
+                    invalidateAll();
+                });
+            });
+        setTransientMessage("正在搜索工作区…");
+        relayoutAndPaint();
+    });
+    c.bind(Command::NextTab, [this]() {
+        if (tabs_.empty()) return;
+        activateTab((activeTab_ + 1) % static_cast<int>(tabs_.size()));
+    });
+    c.bind(Command::PreviousTab, [this]() {
+        if (tabs_.empty()) return;
+        activateTab((activeTab_ - 1 + static_cast<int>(tabs_.size())) %
+                    static_cast<int>(tabs_.size()));
+    });
+    c.bind(Command::GoToDefinition, [this]() { goToDefinition(); });
+    c.bind(Command::FindReferences, [this]() { findReferences(); });
+    c.bind(Command::Outline, [this]() { showOutlinePopup(); });
+    c.bind(Command::WorkspaceSymbol, [this]() { showWorkspaceSymbolPopup(); });
+    c.bind(Command::QuickFix, [this]() { showQuickFixMenu(); });
+    c.bind(Command::ToggleWordWrap, [this]() {
+        services_->settings.editor.wordWrap = !services_->settings.editor.wordWrap;
+        editor_.setSettings(services_->settings.editor);
+        saveSettings();
+        relayoutAndPaint();
+    });
+    c.bind(Command::ToggleWhitespace, [this]() {
+        services_->settings.editor.showWhitespace = !services_->settings.editor.showWhitespace;
+        editor_.setSettings(services_->settings.editor);
+        saveSettings();
+        invalidateEditor();
+    });
+    c.bind(Command::ToggleIndentGuides, [this]() {
+        services_->settings.editor.showIndentGuides =
+            !services_->settings.editor.showIndentGuides;
+        editor_.setSettings(services_->settings.editor);
+        saveSettings();
+        invalidateEditor();
+    });
+    c.bind(Command::ToggleBreadcrumb, [this]() { toggleBreadcrumb(); });
+    c.bind(Command::ToggleSidebar, [this]() { toggleSidebar(); });
+    c.bind(Command::TogglePanel, [this]() { toggleBuildPanel(); });
+    c.bind(Command::ToggleFocusMode, [this]() { toggleFocusMode(); });
+    c.bind(Command::ZoomIn, [this]() { zoomBy(1); });
+    c.bind(Command::ZoomOut, [this]() { zoomBy(-1); });
+    c.bind(Command::ZoomReset, [this]() {
+        services_->settings.editor.fontSize = 12.0f;
+        fonts_.updateSettings(services_->settings.editor);
+        editor_.setSettings(services_->settings.editor);
+        saveSettings();
+        relayoutAndPaint();
+    });
+    c.bind(Command::CycleTheme, [this]() { cycleTheme(); });
+    c.bind(Command::ToggleThemeMode, [this]() {
+        setThemeMode(services_->settings.theme == ThemeMode::Dark ? ThemeMode::Light
+                                                                  : ThemeMode::Dark);
+    });
+    c.bind(Command::Build, [this]() { startBuild(false); });
+    c.bind(Command::BuildAndRun, [this]() { startBuild(true); });
+    c.bind(Command::RunLastBuild, [this]() {
+        if (services_->buildManager == nullptr || lastBuiltExecutable_.empty()) {
+            startBuild(true);
+            return;
+        }
+        std::string error;
+        const bool started = services_->buildManager->runExecutable(
+            lastBuiltExecutable_,
+            [this](int exitCode, bool cancelled) {
+                queueBuildEvent(BuildEvent{BuildEvent::Kind::RunFinished, {}, false, exitCode,
+                                           cancelled, false, {}, 0, 0, 0, {}, {}, {}, 0, {}});
+            },
+            &error);
+        if (!started) setTransientMessage("运行失败: " + error);
+    });
+    c.bind(Command::StopBuild, [this]() { stopBuild(); });
+    c.bind(Command::BuildDebugPreset, [this]() { customBuildFlags_ = "/Od /Zi /utf-8"; });
+    c.bind(Command::BuildReleasePreset, [this]() { customBuildFlags_ = "/O2 /utf-8"; });
+    c.bind(Command::ToolchainPanel, [this]() { openToolchainDialog(); });
+    c.bind(Command::RefreshToolchain, [this]() { refreshToolchain(true); });
+    c.bind(Command::TrustWorkspace, [this]() { trustWorkspace(); });
+    c.bind(Command::OpenSettings, [this]() {
+        if (services_->config == nullptr) return;
+        openFile(services_->paths.configFile, std::nullopt);
+    });
+    c.bind(Command::About, [this]() { showAbout(); });
+    c.bind(Command::KeyboardShortcuts, [this]() { showShortcuts(); });
+    for (int i = 0; i < 6; ++i) {
+        c.bind(static_cast<Command>(static_cast<int>(Command::RecentFile1) + i),
+               [this, i]() { openRecentFile(i); });
+    }
+    // Checked state for toggle commands.
+    c.bindChecked(Command::ToggleWordWrap,
+                  [this]() { return services_->settings.editor.wordWrap; });
+    c.bindChecked(Command::ToggleWhitespace,
+                  [this]() { return services_->settings.editor.showWhitespace; });
+    c.bindChecked(Command::ToggleIndentGuides,
+                  [this]() { return services_->settings.editor.showIndentGuides; });
+    c.bindChecked(Command::ToggleBreadcrumb, [this]() { return breadcrumbVisible_; });
+    c.bindChecked(Command::ToggleSidebar, [this]() { return sidebarVisible_; });
+    c.bindChecked(Command::TogglePanel, [this]() { return buildPanelVisible_; });
+    c.bindChecked(Command::ToggleFocusMode, [this]() { return focusMode_; });
+    c.bindEnabled(Command::Save, [this]() {
+        TabState* tab = activeTab();
+        return tab != nullptr && tab->document != nullptr;
+    });
+    c.bindEnabled(Command::Undo, [this]() {
+        TabState* tab = activeTab();
+        return tab != nullptr && tab->document != nullptr && tab->document->canUndo();
+    });
+    c.bindEnabled(Command::Redo, [this]() {
+        TabState* tab = activeTab();
+        return tab != nullptr && tab->document != nullptr && tab->document->canRedo();
+    });
+    c.bindEnabled(Command::Build, [this]() { return activeTab() != nullptr && !building_; });
+    c.bindEnabled(Command::BuildAndRun, [this]() { return activeTab() != nullptr && !building_; });
+    c.bindEnabled(Command::TrustWorkspace, [this]() { return !workspaceTrusted(); });
+}
+
+void MainWindow::buildMenus() {
+    const auto item = [this](Command command) {
+        MenuItemDef def;
+        def.command = command;
+        std::wstring label = CommandController::DisplayName(command);
+        const std::wstring shortcut = commands_.shortcutText(command);
+        if (!shortcut.empty()) label += L"\t" + shortcut;
+        def.label = std::move(label);
+        return def;
+    };
+    const auto separator = []() {
+        MenuItemDef def;
+        def.separator = true;
+        return def;
+    };
+    const auto custom = [](Command command, std::wstring label) {
+        MenuItemDef def;
+        def.command = command;
+        def.label = std::move(label);
+        return def;
+    };
+    std::vector<MenuDefinition> menus;
+    {
+        MenuDefinition file;
+        file.title = L"文件";
+        file.items = {item(Command::NewFile), item(Command::NewWindow), separator(),
+                      item(Command::OpenFile), item(Command::OpenFolder),
+                      item(Command::CloseFolder), separator(), item(Command::Save),
+                      item(Command::SaveAs), item(Command::SaveAll), separator(),
+                      item(Command::CloseTab), item(Command::CloseWindow), separator()};
+        // Recent files.
+        if (services_->config != nullptr) {
+            const nlohmann::json& root = services_->config->root();
+            if (root.contains("recentFiles") && root["recentFiles"].is_array()) {
+                const auto& list = root["recentFiles"];
+                const int count = std::min<int>(6, static_cast<int>(list.size()));
+                for (int i = 0; i < count; ++i) {
+                    const std::string path = list[static_cast<std::size_t>(i)].get<std::string>();
+                    std::filesystem::path fsPath(Utf8ToWide(path));
+                    std::wstring label = fsPath.filename().wstring();
+                    if (label.empty()) label = ToWide(path);
+                    file.items.push_back(
+                        custom(static_cast<Command>(static_cast<int>(Command::RecentFile1) + i),
+                               L"最近: " + label));
+                }
+                if (count > 0) file.items.push_back(separator());
+            }
+        }
+        file.items.push_back(item(Command::ExitApp));
+        menus.push_back(std::move(file));
+    }
+    {
+        MenuDefinition edit;
+        edit.title = L"编辑";
+        edit.items = {item(Command::Undo), item(Command::Redo), separator(), item(Command::Cut),
+                      item(Command::Copy), item(Command::Paste), item(Command::SelectAll),
+                      separator(), item(Command::DuplicateLine), item(Command::DeleteLine),
+                      custom(Command::MoveLineUp, L"上移当前行\tAlt+Up"),
+                      custom(Command::MoveLineDown, L"下移当前行\tAlt+Down"),
+                      item(Command::ToggleComment), item(Command::IndentMore),
+                      item(Command::IndentLess), separator(),
+                      item(Command::TrimTrailingWhitespace)};
+        menus.push_back(std::move(edit));
+    }
+    {
+        MenuDefinition search;
+        search.title = L"搜索";
+        search.items = {item(Command::Find), item(Command::Replace), separator(),
+                        item(Command::FindNext), item(Command::FindPrevious), separator(),
+                        item(Command::GoToLine), item(Command::QuickOpenFile),
+                        item(Command::WorkspaceSearch)};
+        menus.push_back(std::move(search));
+    }
+    {
+        MenuDefinition view;
+        view.title = L"视图";
+        view.items = {item(Command::ToggleSidebar), item(Command::TogglePanel),
+                      item(Command::ToggleBreadcrumb), item(Command::ToggleFocusMode),
+                      separator(), item(Command::ToggleWordWrap), item(Command::ToggleWhitespace),
+                      item(Command::ToggleIndentGuides), separator(), item(Command::ZoomIn),
+                      item(Command::ZoomOut), item(Command::ZoomReset), separator(),
+                      item(Command::CycleTheme), item(Command::ToggleThemeMode)};
+        menus.push_back(std::move(view));
+    }
+    {
+        MenuDefinition navigate;
+        navigate.title = L"导航";
+        navigate.items = {item(Command::GoToDefinition), item(Command::FindReferences),
+                          separator(), item(Command::Outline), item(Command::WorkspaceSymbol),
+                          item(Command::QuickFix), item(Command::NextTab),
+                          item(Command::PreviousTab)};
+        menus.push_back(std::move(navigate));
+    }
+    {
+        MenuDefinition build;
+        build.title = L"构建";
+        build.items = {item(Command::Build), item(Command::BuildAndRun),
+                       item(Command::RunLastBuild), item(Command::StopBuild), separator(),
+                       item(Command::BuildDebugPreset), item(Command::BuildReleasePreset)};
+        menus.push_back(std::move(build));
+    }
+    {
+        MenuDefinition tools;
+        tools.title = L"工具";
+        tools.items = {item(Command::ToolchainPanel), item(Command::RefreshToolchain), separator(),
+                       item(Command::TrustWorkspace), item(Command::OpenSettings)};
+        menus.push_back(std::move(tools));
+    }
+    {
+        MenuDefinition help;
+        help.title = L"帮助";
+        help.items = {item(Command::KeyboardShortcuts), item(Command::About)};
+        menus.push_back(std::move(help));
+    }
+    menuBar_.setMenus(std::move(menus));
+    updateCommandStates();
+}
+
+void MainWindow::openMenuBarMenu(int index) {
+    if (index < 0) return;
+    menuBar_.openMenu(hwnd_, index);
+    menuBar_.setHoveredIndex(-1);
+    invalidateAll();
+}
+
+void MainWindow::executeCommand(Command command) { commands_.execute(command); }
+
+void MainWindow::updateCommandStates() { /* dynamic getters are evaluated on demand */ }
+
+void MainWindow::showCommandPalette() { setTransientMessage("命令面板暂未启用，请使用菜单"); }
+
+// ---------------------------------------------------------------- panels
+
+void MainWindow::toggleSidebar() {
+    sidebarVisible_ = !sidebarVisible_;
+    if (sidebarVisible_ && !workspaceRoot_.empty()) fileTree_.setRoot(workspaceRoot_);
+    services_->settings.showFileTree = sidebarVisible_;
+    saveSettings();
+    relayoutAndPaint();
+}
+
+void MainWindow::toggleBuildPanel() {
+    buildPanelVisible_ = !buildPanelVisible_;
+    relayoutAndPaint();
+}
+
+void MainWindow::toggleFocusMode() {
+    focusMode_ = !focusMode_;
+    relayoutAndPaint();
+}
+
+void MainWindow::toggleBreadcrumb() {
+    services_->settings.showBreadcrumb = !services_->settings.showBreadcrumb;
+    saveSettings();
+    relayoutAndPaint();
+}
+
+void MainWindow::setThemeMode(ThemeMode mode) {
+    services_->settings.theme = mode;
+    theme_.setMode(mode);
+    applyTheme();
+    saveSettings();
+    relayoutAndPaint();
+}
+
+void MainWindow::cycleTheme() {
+    switch (services_->settings.theme) {
+        case ThemeMode::System: setThemeMode(ThemeMode::Light); break;
+        case ThemeMode::Light: setThemeMode(ThemeMode::Dark); break;
+        case ThemeMode::Dark: setThemeMode(ThemeMode::System); break;
+    }
+}
+
+void MainWindow::zoomBy(int steps) {
+    float& size = services_->settings.editor.fontSize;
+    const float next = std::clamp(size + static_cast<float>(steps) * 1.0f, 8.0f, 28.0f);
+    if (std::fabs(next - size) < 0.01f) return;
+    size = next;
+    fonts_.updateSettings(services_->settings.editor);
+    editor_.setSettings(services_->settings.editor);
+    saveSettings();
+    setTransientMessage("字号 " + str::Format("%.0f", static_cast<double>(size)) + " pt");
+    relayoutAndPaint();
+}
+
+void MainWindow::updateStatusBar() {
+    StatusState state;
+    TabState* tab = activeTab();
+    if (tab != nullptr && tab->document) {
+        const Position position = editor_.caret().position;
+        state.line = position.line + 1;
+        const std::string line = tab->document->lineText(position.line);
+        const std::size_t column = std::min(position.column, line.size());
+        state.column = Utf8CodePointCount(std::string_view(line).substr(0, column)) + 1;
+        state.selectionChars = editor_.selectionCharacterCount();
+        state.encoding = EncodingToName(tab->document->encoding());
+        state.lineEnding = ToString(tab->document->lineEnding());
+        state.language = DisplayName(tab->document->language());
+        state.readOnly = tab->document->readOnly();
+        state.degraded = tab->readOnlyLarge;
+        if (services_->diagnostics && !tab->document->isUntitled()) {
+            state.errorCount = services_->diagnostics->errorCount(tab->document->path().string());
+            state.warningCount =
+                services_->diagnostics->warningCount(tab->document->path().string());
+        }
+        state.indent = services_->settings.editor.insertSpaces
+                           ? "空格: " + std::to_string(services_->settings.editor.tabSize)
+                           : "制表符";
+    }
+    state.toolchainLabel = buildToolchainStatusText();
+    state.building = building_;
+    state.canRun = !lastBuiltExecutable_.empty();
+    state.trusted = workspaceTrusted();
+    if (services_->lsp != nullptr && !options_.safeMode) {
+        const std::string lspStatus = services_->lsp->statusText();
+        if (!lspStatus.empty()) state.lspLabel = lspStatus;
+    }
+    statusBar_.setState(std::move(state));
+}
+
+std::string MainWindow::buildToolchainStatusText() {
+    if (toolchainSnapshot_ == nullptr) return "工具链: 未检测";
+    std::string name;
+    const ToolchainInfo* selected = nullptr;
+    if (!activeToolchainId_.empty()) selected = toolchainSnapshot_->findById(activeToolchainId_);
+    if (selected == nullptr && services_->buildManager != nullptr) {
+        TabState* tab = activeTab();
+        if (tab != nullptr && tab->document && !tab->document->isUntitled()) {
+            selected = services_->buildManager->selectToolchain(tab->document->path());
+        }
+    }
+    if (selected == nullptr) {
+        for (const auto& info : toolchainSnapshot_->toolchains) {
+            if (info.trust != TrustLevel::L3Untrusted) {
+                selected = &info;
+                break;
+            }
+        }
+    }
+    if (selected == nullptr) {
+        if (toolchainSnapshot_->toolchains.empty()) return "工具链: 无可用";
+        return "工具链: 仅 L3";
+    }
+    std::string text = selected->name;
+    if (selected->environmentCached) text += " (缓存就绪)";
+    return text;
+}
+
+void MainWindow::refreshToolchainCapsule() {
+    updateStatusBar();
+    invalidateAll();
+}
+
+void MainWindow::onStatusRegionClick(int region) {
+    switch (region) {
+        case StatusBar::RegionDiagnostics:
+            buildPanelVisible_ = true;
+            buildPanel_.setTab(BuildPanel::Tab::Problems);
+            relayoutAndPaint();
+            break;
+        case StatusBar::RegionBuild:
+            startBuild(false);
+            break;
+        case StatusBar::RegionRun:
+            startBuild(true);
+            break;
+        case StatusBar::RegionToolchain:
+            openToolchainDialog();
+            break;
+        case StatusBar::RegionTrust:
+            trustWorkspace();
+            break;
+        case StatusBar::RegionEncoding: {
+            TabState* tab = activeTab();
+            if (tab == nullptr || !tab->document) return;
+            HMENU menu = ::CreatePopupMenu();
+            if (menu == nullptr) return;
+            const EncodingKind kinds[] = {EncodingKind::Utf8, EncodingKind::Utf8Bom,
+                                          EncodingKind::Utf16LE, EncodingKind::Utf16BE,
+                                          EncodingKind::Gb18030, EncodingKind::Ansi};
+            int index = 1;
+            for (const auto kind : kinds) {
+                AddMenuItem(menu, static_cast<UINT_PTR>(index),
+                            ToWide(std::string(ToString(kind)) + "（下次保存转换）"),
+                            tab->document->encoding() == kind);
+                ++index;
+            }
+            POINT anchor{static_cast<LONG>(statusRect_.top * scale()),
+                         static_cast<LONG>(statusRect_.top * scale())};
+            ::ClientToScreen(hwnd_, &anchor);
+            const int selected = static_cast<int>(::TrackPopupMenu(
+                menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
+                hwnd_, nullptr));
+            ::DestroyMenu(menu);
+            if (selected > 0) {
+                tab->document->setEncoding(kinds[selected - 1]);
+                setTransientMessage("编码已设为 " +
+                                    std::string(ToString(tab->document->encoding())));
+                updateStatusBar();
+                invalidateAll();
+            }
+            break;
+        }
+        case StatusBar::RegionLineEnding: {
+            TabState* tab = activeTab();
+            if (tab == nullptr || !tab->document) return;
+            HMENU menu = ::CreatePopupMenu();
+            if (menu == nullptr) return;
+            const LineEnding endings[] = {LineEnding::Crlf, LineEnding::Lf, LineEnding::Cr};
+            int index = 1;
+            for (const auto ending : endings) {
+                AddMenuItem(menu, static_cast<UINT_PTR>(index),
+                            ToWide(std::string(ToString(ending)) + "（下次保存转换）"),
+                            tab->document->lineEnding() == ending);
+                ++index;
+            }
+            POINT anchor{static_cast<LONG>(statusRect_.top * scale()),
+                         static_cast<LONG>(statusRect_.top * scale())};
+            ::ClientToScreen(hwnd_, &anchor);
+            const int selected = static_cast<int>(::TrackPopupMenu(
+                menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
+                hwnd_, nullptr));
+            ::DestroyMenu(menu);
+            if (selected > 0) {
+                tab->document->setLineEnding(endings[selected - 1]);
+                setTransientMessage("行尾已设为 " +
+                                    std::string(ToString(tab->document->lineEnding())));
+                updateStatusBar();
+                invalidateAll();
+            }
+            break;
+        }
+        case StatusBar::RegionLanguage: {
+            TabState* tab = activeTab();
+            if (tab == nullptr || !tab->document) return;
+            HMENU menu = ::CreatePopupMenu();
+            if (menu == nullptr) return;
+            int index = 1;
+            const auto languages = LanguageRegistry::all();
+            for (const auto language : languages) {
+                AddMenuItem(menu, static_cast<UINT_PTR>(index), ToWide(DisplayName(language)),
+                            tab->document->language() == language);
+                ++index;
+            }
+            POINT anchor{static_cast<LONG>(statusRect_.top * scale()),
+                         static_cast<LONG>(statusRect_.top * scale())};
+            ::ClientToScreen(hwnd_, &anchor);
+            const int selected = static_cast<int>(::TrackPopupMenu(
+                menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
+                hwnd_, nullptr));
+            ::DestroyMenu(menu);
+            if (selected > 0 && selected - 1 < static_cast<int>(languages.size())) {
+                const LanguageId language = languages[static_cast<std::size_t>(selected - 1)];
+                tab->document->setLanguage(language);
+                if (tab->analyzer) tab->analyzer->setLanguage(language);
+                updateStatusBar();
+                rebuildBreadcrumbs();
+                invalidateAll();
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// ---------------------------------------------------------------- breadcrumb
+
+void MainWindow::rebuildBreadcrumbs() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) {
+        breadcrumb_.clearSegments();
+        return;
+    }
+    std::vector<BreadcrumbSegment> pathSegments;
+    const std::filesystem::path filePath = tab->document->path();
+    std::filesystem::path relative = filePath;
+    if (!workspaceRoot_.empty() && !tab->document->isUntitled()) {
+        std::error_code ec;
+        const std::filesystem::path candidate = std::filesystem::relative(filePath, workspaceRoot_, ec);
+        if (!ec && !candidate.empty() && candidate.native().find(L"..") == std::wstring::npos) {
+            relative = candidate;
+        }
+    }
+    int index = 0;
+    if (!workspaceRoot_.empty()) {
+        std::string rootName = workspaceRoot_.filename().string();
+        if (rootName.empty()) rootName = workspaceRoot_.string();
+        pathSegments.push_back(BreadcrumbSegment{rootName, "root", false, index++});
+    }
+    if (!tab->document->isUntitled()) {
+        std::filesystem::path accumulator;
+        for (const auto& part : relative) {
+            const std::string name = part.string();
+            if (name.empty()) continue;
+            pathSegments.push_back(BreadcrumbSegment{name, "file", false, index++});
+        }
+    } else {
+        pathSegments.push_back(
+            BreadcrumbSegment{tab->document->displayName(), "file", false, index++});
+    }
+    std::vector<BreadcrumbSegment> symbolSegments;
+    if (tab->analyzer != nullptr) {
+        const Size offset = tab->document->buffer().offsetAt(editor_.caret().position);
+        std::vector<BreadcrumbNode> nodes = tab->analyzer->breadcrumbsAt(offset);
+        int symbolIndex = 0;
+        for (const auto& node : nodes) {
+            BreadcrumbSegment segment;
+            segment.label = node.label;
+            segment.kind = node.kind;
+            segment.isSymbol = true;
+            segment.index = symbolIndex++;
+            symbolSegments.push_back(std::move(segment));
+        }
+    }
+    breadcrumb_.setSegments(std::move(pathSegments), std::move(symbolSegments));
+}
+
+void MainWindow::onBreadcrumbPathClicked(int pathIndex) {
+    if (pathIndex <= 0 && !workspaceRoot_.empty()) {
+        showQuickOpenPopup();
+        return;
+    }
+    std::vector<PopupItem> items = buildPathPopupItems(pathIndex);
+    if (items.empty()) return;
+    POINT anchor = breadcrumb_.pathAnchor(hwnd_, pathIndex);
+    ::ScreenToClient(hwnd_, &anchor);
+    const PointF dipAnchor{static_cast<float>(anchor.x) / scale(),
+                           static_cast<float>(anchor.y) / scale()};
+    quickJump_.show(QuickJumpPopup::Mode::PathJump, std::move(items), dipAnchor,
+                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+    invalidateAll();
+}
+
+void MainWindow::onBreadcrumbSymbolClicked(int symbolIndex) {
+    std::vector<PopupItem> items = buildOutlineItems();
+    if (items.empty()) return;
+    POINT anchor = breadcrumb_.symbolAnchor(hwnd_, symbolIndex);
+    ::ScreenToClient(hwnd_, &anchor);
+    const PointF dipAnchor{static_cast<float>(anchor.x) / scale(),
+                           static_cast<float>(anchor.y) / scale()};
+    quickJump_.show(QuickJumpPopup::Mode::Outline, std::move(items), dipAnchor,
+                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+    invalidateAll();
+}
+
+std::vector<PopupItem> MainWindow::buildPathPopupItems(int pathIndex) {
+    (void)pathIndex;
+    std::vector<PopupItem> items;
+    TabState* tab = activeTab();
+    std::filesystem::path directory = !workspaceRoot_.empty() ? workspaceRoot_ : std::filesystem::path();
+    if (tab != nullptr && tab->document && !tab->document->isUntitled()) {
+        directory = tab->document->path().parent_path();
+        if (!workspaceRoot_.empty()) directory = workspaceRoot_;
+    }
+    std::error_code ec;
+    if (directory.empty() || !std::filesystem::is_directory(directory, ec)) return items;
+    std::vector<std::filesystem::directory_entry> entries;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+        entries.push_back(entry);
+        if (entries.size() > 500) break;
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        std::error_code ecA;
+        std::error_code ecB;
+        const bool dirA = a.is_directory(ecA);
+        const bool dirB = b.is_directory(ecB);
+        if (dirA != dirB) return dirA;
+        return str::ToLowerAscii(a.path().filename().string()) <
+               str::ToLowerAscii(b.path().filename().string());
+    });
+    for (const auto& entry : entries) {
+        PopupItem item;
+        item.label = entry.path().filename().string();
+        item.file = entry.path();
+        std::error_code dirError;
+        item.isDirectory = entry.is_directory(dirError);
+        item.kind = item.isDirectory ? "folder" : "file";
+        item.position = Position{};
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+std::vector<PopupItem> MainWindow::buildOutlineItems() {
+    std::vector<PopupItem> items;
+    TabState* tab = activeTab();
+    if (tab == nullptr) return items;
+    std::filesystem::path file;
+    if (tab->document && !tab->document->isUntitled()) file = tab->document->path();
+    if (tab->analyzer != nullptr) {
+        for (const auto& node : tab->analyzer->outline()) {
+            PopupItem item;
+            item.label = node.label;
+            item.kind = node.kind;
+            item.file = file;
+            item.position = node.range.start;
+            item.detail = "L" + std::to_string(node.range.start.line + 1);
+            items.push_back(std::move(item));
+        }
+    }
+    if (items.empty() && services_->symbolIndex != nullptr && !file.empty()) {
+        for (const auto& symbol : services_->symbolIndex->outlineFor(file.string())) {
+            PopupItem item;
+            item.label = symbol.name;
+            item.kind = symbol.kind;
+            item.file = PathFromUtf8(symbol.file);
+            item.position = symbol.range.start;
+            item.detail = "L" + std::to_string(symbol.range.start.line + 1);
+            items.push_back(std::move(item));
+        }
+    }
+    return items;
+}
+
+void MainWindow::showOutlinePopup() {
+    std::vector<PopupItem> items = buildOutlineItems();
+    if (items.empty()) {
+        setTransientMessage("当前文件没有可用的符号大纲");
+        return;
+    }
+    const PointF anchor{breadcrumbRect_.left + 20.0f,
+                        breadcrumbRect_.empty() ? menuRect_.bottom : breadcrumbRect_.bottom};
+    quickJump_.show(QuickJumpPopup::Mode::Outline, std::move(items), anchor,
+                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+    invalidateAll();
+}
+
+void MainWindow::showQuickOpenPopup() {
+    std::vector<PopupItem> items;
+    const std::filesystem::path root =
+        !workspaceRoot_.empty()
+            ? workspaceRoot_
+            : (activeTab() != nullptr && activeTab()->document && !activeTab()->document->isUntitled()
+                   ? activeTab()->document->path().parent_path()
+                   : std::filesystem::path());
+    if (root.empty()) return;
+    std::error_code ec;
+    std::size_t count = 0;
+    // SB-I03: deduplicate directories by NTFS file identity so a junction /
+    // symlink self-cycle cannot be enumerated until the entry cap.
+    PathSanitizer::CycleGuard cycleGuard;
+    cycleGuard.visit(root);
+    for (std::filesystem::recursive_directory_iterator it(
+             root, std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         it != end && count < 4000; it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        if (it.depth() > 16) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        const std::string name = it->path().filename().string();
+        if (name.empty() || name[0] == '.') {
+            std::error_code dirError;
+            if (it->is_directory(dirError)) it.disable_recursion_pending();
+            continue;
+        }
+        std::error_code linkError;
+        if (it->is_symlink(linkError)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        std::error_code dirError;
+        if (it->is_directory(dirError)) {
+            if (PathSanitizer::isBlacklistedDirectory(name) || !cycleGuard.visit(it->path())) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        PopupItem item;
+        item.label = name;
+        item.file = it->path();
+        item.kind = "file";
+        std::error_code relError;
+        item.detail = std::filesystem::relative(it->path(), root, relError).parent_path().string();
+        items.push_back(std::move(item));
+        ++count;
+    }
+    if (items.empty()) {
+        setTransientMessage("工作区没有可快速打开的文件");
+        return;
+    }
+    const PointF anchor{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f};
+    quickJump_.show(QuickJumpPopup::Mode::QuickOpen, std::move(items), anchor,
+                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+    invalidateAll();
+}
+
+void MainWindow::showWorkspaceSymbolPopup() {
+    if (services_->symbolIndex == nullptr) {
+        setTransientMessage("工作区符号索引尚未就绪");
+        return;
+    }
+    std::vector<PopupItem> items;
+    for (const auto& symbol : services_->symbolIndex->search("", 300)) {
+        PopupItem item;
+        item.label = symbol.name;
+        item.kind = symbol.kind;
+        item.file = PathFromUtf8(symbol.file);
+        item.position = symbol.range.start;
+        item.detail = symbol.container;
+        items.push_back(std::move(item));
+    }
+    if (items.empty()) {
+        setTransientMessage("工作区符号索引为空");
+        return;
+    }
+    const PointF anchor{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f};
+    quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items), anchor,
+                    RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+    invalidateAll();
+}
+
+void MainWindow::showQuickFixMenu() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || tab->autoFix == nullptr) return;
+    const std::vector<Diagnostic> diagnostics = activeDiagnostics();
+    if (diagnostics.empty()) {
+        setTransientMessage("当前没有可用的快速修复");
+        return;
+    }
+    const std::vector<QuickFix> fixes = tab->autoFix->quickFixesFor(
+        tab->document->buffer().text(), tab->document->language(), diagnostics,
+        tab->document->buffer().offsetAt(editor_.caret().position));
+    if (fixes.empty()) {
+        setTransientMessage("当前没有可用的快速修复");
+        return;
+    }
+    HMENU menu = ::CreatePopupMenu();
+    if (menu == nullptr) return;
+    int index = 1;
+    for (const auto& fix : fixes) {
+        AddMenuItem(menu, static_cast<UINT_PTR>(index), ToWide(fix.title) +
+                                                           (fix.requiresPreview ? L"  (需预览)" : L""));
+        ++index;
+    }
+    POINT anchor{static_cast<LONG>(editor_.caretRect().left * scale()),
+                 static_cast<LONG>(editor_.caretRect().bottom * scale())};
+    ::ClientToScreen(hwnd_, &anchor);
+    const int selected = static_cast<int>(::TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, anchor.x, anchor.y, 0, hwnd_, nullptr));
+    ::DestroyMenu(menu);
+    if (selected > 0 && selected - 1 < static_cast<int>(fixes.size())) {
+        const QuickFix& fix = fixes[static_cast<std::size_t>(selected - 1)];
+        // SB-D01 / RED-10: destructive multi-line rewrites require an explicit
+        // difference preview before they touch the buffer.
+        if (fix.requiresPreview) {
+            const std::string preview =
+                BuildQuickFixPreview(tab->document->buffer().text(), fix);
+            const std::wstring title = L"差异预览 — 确认应用此修复？";
+            const int answer = ::MessageBoxW(hwnd_, Utf8ToWide(preview).c_str(), title.c_str(),
+                                             MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2);
+            if (answer != IDOK) return;
+        }
+        tab->document->beginUndoGroup();
+        tab->document->applyEdits(fix.edits, true);
+        tab->document->endUndoGroup();
+        if (tab->document->takeRestoredCaret().has_value()) {
+            // Fix edits carry no caret; keep current caret.
+        }
+        tab->document->notifyStateChanged();
+        if (tab->analyzer) tab->analyzer->notifyFullReload();
+        editor_.invalidateLayout();
+        setTransientMessage("已应用修复: " + fix.title);
+        relayoutAndPaint();
+    }
+}
+
+void MainWindow::showGoToLinePrompt() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const std::optional<int> line = PromptLineNumber(
+        hwnd_, static_cast<int>(editor_.caret().position.line) + 1);
+    if (!line.has_value()) return;
+    const Size targetLine =
+        static_cast<Size>(std::clamp(*line - 1, 0, static_cast<int>(tab->document->lineCount()) - 1));
+    editor_.gotoPosition(Position{targetLine, 0}, false);
+    editor_.ensureCaretVisible();
+    invalidateAll();
+}
+
+// ---------------------------------------------------------------- find
+
+void MainWindow::showFindBar(bool replaceMode) {
+    findVisible_ = true;
+    findReplaceMode_ = replaceMode;
+    findBar_.show(replaceMode);
+    const std::string selected = editor_.selectedText();
+    if (!selected.empty() && selected.size() < 512) {
+        findBar_.setPattern(selected);
+        onFindPatternChanged(findBar_.pattern(), findBar_.options());
+    }
+    services_->settings.showBreadcrumb = services_->settings.showBreadcrumb;
+    findBar_.setBounds(findBar_.preferredBounds(editorRect_));
+    ::SetFocus(hwnd_);
+    invalidateAll();
+}
+
+void MainWindow::hideFindBar() {
+    findVisible_ = false;
+    findBar_.hide();
+    {
+        std::string clearError;
+        findEngine_.setPattern({}, SearchOptions{}, &clearError);
+    }
+    findMatches_.clear();
+    editor_.clearSearchHighlights();
+    invalidateAll();
+}
+
+void MainWindow::onFindPatternChanged(std::string_view pattern, const SearchOptions& options) {
+    findMatches_.clear();
+    findCurrentMatch_ = 0;
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || pattern.empty()) {
+        editor_.clearSearchHighlights();
+        findBar_.setStatus({});
+        invalidateEditor();
+        return;
+    }
+    if (tab->document->length() > limits::kWorkspaceSearchMaxFileBytes) {
+        findBar_.setStatus("文件过大");
+        return;
+    }
+    std::string error;
+    if (!findEngine_.setPattern(pattern, options, &error)) {
+        findBar_.setStatus("正则错误");
+        editor_.clearSearchHighlights();
+        return;
+    }
+    findMatches_ = findEngine_.findAll(tab->document->buffer().text(), limits::kSearchMaxResults);
+    findBar_.setStatus(findMatches_.empty()
+                           ? std::string("0/0")
+                           : "1/" + std::to_string(findMatches_.size()));
+    updateFindHighlights();
+}
+
+void MainWindow::updateFindHighlights() {
+    if (findMatches_.empty()) {
+        editor_.clearSearchHighlights();
+        return;
+    }
+    if (findCurrentMatch_ >= findMatches_.size()) findCurrentMatch_ = 0;
+    editor_.setSearchHighlights(findMatches_, findMatches_[findCurrentMatch_].offset);
+    findBar_.setStatus(std::to_string(findCurrentMatch_ + 1) + "/" +
+                       std::to_string(findMatches_.size()));
+}
+
+void MainWindow::performFind(bool forward, bool fromStart) {
+    if (findMatches_.empty()) {
+        onFindPatternChanged(findBar_.pattern(), findBar_.options());
+        if (findMatches_.empty()) return;
+    }
+    if (fromStart) {
+        findCurrentMatch_ = 0;
+    } else if (forward) {
+        findCurrentMatch_ = (findCurrentMatch_ + 1) % findMatches_.size();
+    } else {
+        findCurrentMatch_ = (findCurrentMatch_ + findMatches_.size() - 1) % findMatches_.size();
+    }
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const SearchMatch& match = findMatches_[findCurrentMatch_];
+    const Size start = tab->document->buffer().offsetAt(match.position);
+    const Size end = start + match.length;
+    const Caret selection{tab->document->buffer().positionAt(end),
+                          tab->document->buffer().positionAt(start)};
+    editor_.setCaret(selection);
+    editor_.ensureCaretVisible();
+    updateFindHighlights();
+    invalidateEditor();
+}
+
+void MainWindow::replaceCurrentMatch() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || findMatches_.empty()) return;
+    const std::string& pattern = findBar_.pattern();
+    if (pattern.empty()) return;
+    std::string error;
+    SearchEngine engine;
+    if (!engine.setPattern(pattern, findBar_.options(), &error)) return;
+    const SearchMatch& match = findMatches_[findCurrentMatch_ % findMatches_.size()];
+    const std::string replacement = findBar_.replacement();
+    tab->document->beginUndoGroup();
+    tab->document->replaceRange(match.offset, match.length, replacement);
+    tab->document->endUndoGroup();
+    onFindPatternChanged(pattern, findBar_.options());
+    if (tab->analyzer) tab->analyzer->notifyFullReload();
+    editor_.invalidateLayout();
+    relayoutAndPaint();
+}
+
+void MainWindow::replaceAllMatches() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const std::string pattern = findBar_.pattern();
+    if (pattern.empty()) return;
+    const std::string snapshot = tab->document->buffer().text();
+    if (snapshot.size() > limits::kWorkspaceSearchMaxFileBytes) {
+        setTransientMessage("文件过大，无法全部替换");
+        return;
+    }
+    std::string error;
+    SearchEngine engine;
+    if (!engine.setPattern(pattern, findBar_.options(), &error)) {
+        setTransientMessage("正则表达式无效: " + error);
+        return;
+    }
+    const std::string replaced =
+        engine.replaceAll(snapshot, findBar_.replacement(),
+                          findBar_.options().preserveCase, &error);
+    if (!error.empty()) {
+        setTransientMessage("替换失败: " + error);
+        return;
+    }
+    if (replaced == snapshot) {
+        setTransientMessage("没有匹配项");
+        return;
+    }
+    tab->document->beginUndoGroup();
+    tab->document->replaceRange(0, snapshot.size(), replaced);
+    tab->document->endUndoGroup();
+    onFindPatternChanged(pattern, findBar_.options());
+    if (tab->analyzer) tab->analyzer->notifyFullReload();
+    editor_.invalidateLayout();
+    setTransientMessage("已全部替换");
+    relayoutAndPaint();
+}
+
+// ---------------------------------------------------------------- completion
+
+void MainWindow::onEditorCompletionRequested(Size offset, bool explicitRequest) {
+    triggerCompletion(offset, explicitRequest);
+}
+
+void MainWindow::triggerCompletion(Size offset, bool explicitRequest) {
+    if (services_->completion == nullptr) return;
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const std::string snapshot = tab->document->buffer().text();
+    if (snapshot.size() > limits::kWorkspaceSearchMaxFileBytes) return;
+    const std::string_view prefix = CompletionEngine::prefixAt(snapshot, offset);
+    if (prefix.empty() && !explicitRequest) {
+        hideCompletion();
+        return;
+    }
+    std::vector<CompletionItem> localItems =
+        services_->completion->complete(snapshot, tab->document->language(), offset,
+                                        limits::kCompletionMaxItems);
+    if (localItems.empty()) {
+        hideCompletion();
+        return;
+    }
+    const std::vector<CompletionItem> localCopy = localItems;
+    if (intelliSense_.visible()) {
+        intelliSense_.setItems(std::move(localItems));
+    } else {
+        intelliSense_.show(std::move(localItems), editor_.caretRect(),
+                           RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+    }
+    // Semantic road: merge LSP candidates asynchronously into the open popup.
+    if (services_->lsp != nullptr && !options_.safeMode && !tab->document->isUntitled() &&
+        lspOpenedFiles_.count(tab->document->path().string()) != 0) {
+        services_->lsp->requestCompletion(
+            tab->document->path(), offset,
+            [this, offset, localCopy](std::vector<CompletionItem> lspItems) {
+                if (lspItems.empty()) return;
+                queueUiTask([this, offset, localCopy, lspItems]() {
+                    if (!intelliSense_.visible()) return;
+                    if (editor_.caretOffset() != offset) return;
+                    std::vector<CompletionItem> merged = CompletionEngine::merge(
+                        localCopy, lspItems, limits::kCompletionMaxItems);
+                    if (!merged.empty()) intelliSense_.setItems(std::move(merged));
+                    invalidateAll();
+                });
+            });
+    }
+    invalidateAll();
+}
+
+void MainWindow::hideCompletion() {
+    if (!intelliSense_.visible()) return;
+    intelliSense_.hide();
+    invalidateAll();
+}
+
+void MainWindow::acceptCompletion(const CompletionItem& item) {
+    editor_.insertCompletion(item.insertText.empty() ? item.label : item.insertText);
+    hideCompletion();
+    invalidateEditor();
+}
+
+// ---------------------------------------------------------------- diagnostics
+
+std::vector<Diagnostic> MainWindow::activeDiagnostics() {
+    if (!services_->diagnostics) return {};
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || tab->document->isUntitled()) return {};
+    return services_->diagnostics->forFile(tab->document->path().string());
+}
+
+void MainWindow::publishSyntaxDiagnostics() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || tab->analyzer == nullptr) return;
+    tab->analyzer->publishSyntaxDiagnostics();
+    updateTabStrip();
+}
+
+void MainWindow::publishBuildDiagnostics(std::vector<ProblemRow> problems) {
+    if (!services_->diagnostics) return;
+    std::map<std::string, std::vector<Diagnostic>> byFile;
+    for (const auto& problem : problems) {
+        if (problem.file.empty()) continue;
+        Diagnostic diagnostic;
+        diagnostic.range.start.line = problem.line > 0 ? static_cast<Size>(problem.line - 1) : 0;
+        diagnostic.range.start.column =
+            problem.column > 0 ? static_cast<Size>(problem.column - 1) : 0;
+        diagnostic.range.end = diagnostic.range.start;
+        diagnostic.range.end.column += 1;
+        diagnostic.severity = problem.severity;
+        diagnostic.message = problem.message;
+        diagnostic.source = "cl.exe";
+        diagnostic.code = problem.code;
+        diagnostic.file = problem.file;
+        byFile[problem.file].push_back(std::move(diagnostic));
+    }
+    for (const auto& [file, list] : byFile) {
+        std::string path = file;
+        std::filesystem::path fsPath(Utf8ToWide(file));
+        if (fsPath.is_relative() && !workspaceRoot_.empty()) {
+            fsPath = workspaceRoot_ / fsPath;
+        }
+        path = npide::path::CanonicalExisting(fsPath.string());
+        services_->diagnostics->replace("cl.exe", path, list);
+    }
+    updateTabStrip();
+}
+
+// ---------------------------------------------------------------- build
+
+void MainWindow::startBuild(bool runAfter) {
+    if (building_) {
+        setTransientMessage("已有编译任务正在运行");
+        return;
+    }
+    if (services_->buildManager == nullptr) {
+        setTransientMessage("构建服务未初始化");
+        return;
+    }
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || tab->document->isUntitled()) {
+        setTransientMessage("请先保存文件后再编译");
+        return;
+    }
+    if (!workspaceRoot_.empty() && !workspaceTrusted()) {
+        const int answer = ::MessageBoxW(
+            hwnd_,
+            L"当前工作区处于受限安全模式，禁止自动执行构建。\n\n是否信任此文件夹并继续编译？",
+            L"工作区信任确认", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+        if (answer != IDYES) return;
+        trustWorkspace();
+    }
+    BuildTarget target;
+    target.sourceFile = tab->document->path();
+    target.toolchainId = activeToolchainId_;
+    target.debugBuild = true;
+    target.runAfterBuild = false;
+    target.extraFlags = splitFlags(customBuildFlags_);
+    buildRunAfter_ = runAfter;
+    building_ = true;
+    buildPanel_.clearProblems();
+    buildPanel_.setTab(BuildPanel::Tab::Output);
+    buildPanel_.setBuilding(true);
+    buildPanel_.setBanner("正在准备构建环境…");
+    buildPanelVisible_ = true;
+    std::string error;
+    const bool started = services_->buildManager->startBuild(
+        target,
+        [this](std::string_view line, bool isStderr) {
+            queueBuildEvent(BuildEvent{BuildEvent::Kind::OutputLine, std::string(line), isStderr,
+                                       0, false, false, {}, 0, 0, 0, {}, {}, {}, 0, {}});
+        },
+        [this](const BuildDiagnostic& diagnostic) {
+            BuildEvent event;
+            event.kind = BuildEvent::Kind::Diagnostic;
+            event.file = diagnostic.file;
+            event.line = diagnostic.line;
+            event.column = diagnostic.column;
+            event.severity = static_cast<int>(diagnostic.severity);
+            event.code = diagnostic.code;
+            event.message = diagnostic.message;
+            queueBuildEvent(std::move(event));
+        },
+        [this](const BuildState& state) {
+            BuildEvent event;
+            event.kind = BuildEvent::Kind::Finished;
+            event.exitCode = state.exitCode;
+            event.cancelled = state.cancelled;
+            event.timedOut = state.timedOut;
+            event.durationMs = state.durationMs;
+            event.banner = state.toolchainBanner;
+            event.text = state.outputExecutable.string();
+            queueBuildEvent(std::move(event));
+        },
+        &error);
+    if (!started) {
+        building_ = false;
+        buildPanel_.setBuilding(false);
+        setTransientMessage("无法开始编译: " + error);
+        relayoutAndPaint();
+        return;
+    }
+    setTransientMessage("正在编译…");
+    relayoutAndPaint();
+}
+
+void MainWindow::stopBuild() {
+    if (services_->buildManager == nullptr || !building_) return;
+    services_->buildManager->stopAfter(300);
+    setTransientMessage("正在停止编译…");
+}
+
+void MainWindow::queueBuildEvent(BuildEvent event) {
+    {
+        std::lock_guard<std::mutex> lock(buildEventMutex_);
+        if (buildEvents_.size() > 4096) buildEvents_.erase(buildEvents_.begin());
+        buildEvents_.push_back(std::move(event));
+    }
+    if (hwnd_ != nullptr) ::PostMessageW(hwnd_, kMessageBuildEvents, 0, 0);
+}
+
+void MainWindow::onBuildEventQueueMessage() {
+    std::vector<BuildEvent> events;
+    {
+        std::lock_guard<std::mutex> lock(buildEventMutex_);
+        events.swap(buildEvents_);
+    }
+    bool layoutDirty = false;
+    for (const auto& event : events) {
+        switch (event.kind) {
+            case BuildEvent::Kind::OutputLine:
+                buildPanel_.appendOutput(event.text, event.isStderr);
+                break;
+            case BuildEvent::Kind::Diagnostic: {
+                ProblemRow row;
+                row.file = event.file;
+                row.line = event.line;
+                row.column = event.column;
+                row.severity = static_cast<Severity>(event.severity);
+                row.code = event.code;
+                row.message = event.message;
+                buildPanel_.addProblem(row);
+                buildPanel_.appendOutput(
+                    event.file + "(" + std::to_string(event.line) + "," +
+                        std::to_string(event.column) + "): " + event.message,
+                    false);
+                if (!buildPanelVisible_) {
+                    buildPanelVisible_ = true;
+                    layoutDirty = true;
+                }
+                break;
+            }
+            case BuildEvent::Kind::Finished: {
+                building_ = false;
+                lastBuildOk_ = event.exitCode == 0 && !event.cancelled;
+                if (!event.text.empty()) lastBuiltExecutable_ = PathFromUtf8(event.text);
+                buildPanel_.setBuilding(false);
+                if (!event.banner.empty()) buildPanel_.setBanner(event.banner);
+                std::vector<ProblemRow> problems = buildPanel_.problems();
+                publishBuildDiagnostics(std::move(problems));
+                buildPanel_.setTab(lastBuildOk_ ? BuildPanel::Tab::Output
+                                                : BuildPanel::Tab::Problems);
+                if (event.cancelled) {
+                    setTransientMessage("编译已停止");
+                } else if (event.timedOut) {
+                    setTransientMessage("编译超时");
+                } else {
+                    setTransientMessage("编译" + std::string(lastBuildOk_ ? "成功" : "失败") +
+                                        "，用时 " + str::FormatDurationMs(
+                                                        static_cast<double>(event.durationMs)));
+                }
+                if (lastBuildOk_ && buildRunAfter_ && services_->buildManager != nullptr) {
+                    buildRunAfter_ = false;
+                    if (!lastBuiltExecutable_.empty()) {
+                        std::string runError;
+                        services_->buildManager->runExecutable(
+                            lastBuiltExecutable_,
+                            [this](int exitCode, bool cancelled) {
+                                if (hwnd_ == nullptr) return;
+                                queueUiTask([this, exitCode, cancelled]() {
+                                    setTransientMessage(
+                                        cancelled ? "程序已终止"
+                                                  : "程序退出，退出码 " + std::to_string(exitCode));
+                                });
+                            },
+                            &runError);
+                        if (!runError.empty()) setTransientMessage("运行失败: " + runError);
+                    }
+                }
+                buildRunAfter_ = false;
+                updateStatusBar();
+                layoutDirty = true;
+                break;
+            }
+            case BuildEvent::Kind::RunFinished:
+                setTransientMessage(event.cancelled ? "程序已终止"
+                                                    : "程序退出，退出码 " +
+                                                          std::to_string(event.exitCode));
+                break;
+        }
+    }
+    if (layoutDirty) {
+        relayoutAndPaint();
+    } else {
+        invalidateAll();
+    }
+}
+
+void MainWindow::refreshToolchain(bool force) {
+    if (services_->prober == nullptr) return;
+    if (!force) {
+        const std::shared_ptr<const ToolchainSnapshot> cached = services_->prober->loadCached();
+        if (cached) {
+            toolchainSnapshot_ = cached;
+            if (services_->buildManager != nullptr) {
+                services_->buildManager->setSnapshot(cached);
+                if (activeToolchainId_.empty() && !cached->toolchains.empty()) {
+                    for (const auto& info : cached->toolchains) {
+                        if (info.trust != TrustLevel::L3Untrusted) {
+                            activeToolchainId_ = info.id;
+                            services_->buildManager->setActiveToolchainId(info.id);
+                            break;
+                        }
+                    }
+                }
+            }
+            refreshToolchainCapsule();
+            return;
+        }
+    }
+    toolchainRefreshing_ = true;
+    updateStatusBar();
+    services_->prober->probeAsync([this](const ProbeReport& report) {
+        queueUiTask([this, report]() { onToolchainProbeFinished(report); });
+    });
+}
+
+void MainWindow::onToolchainProbeFinished(const ProbeReport& report) {
+    toolchainRefreshing_ = false;
+    auto snapshot = std::make_shared<ToolchainSnapshot>(report.snapshot);
+    toolchainSnapshot_ = snapshot;
+    if (services_->buildManager != nullptr) {
+        services_->buildManager->setSnapshot(snapshot);
+        if (activeToolchainId_.empty()) {
+            for (const auto& info : snapshot->toolchains) {
+                if (info.trust != TrustLevel::L3Untrusted) {
+                    activeToolchainId_ = info.id;
+                    services_->buildManager->setActiveToolchainId(info.id);
+                    break;
+                }
+            }
+        }
+    }
+    toolchainDialog_.updateSnapshot(snapshot);
+    toolchainDialog_.setRefreshing(false);
+    std::string message = "工具链探测完成，用时 " + str::FormatDurationMs(
+                                                      static_cast<double>(report.elapsedMs)) +
+                          "，共 " + std::to_string(snapshot->toolchains.size()) + " 个";
+    if (!report.warnings.empty()) message += "（" + std::to_string(report.warnings.size()) + " 条警告）";
+    setTransientMessage(message);
+    updateStatusBar();
+    relayoutAndPaint();
+}
+
+void MainWindow::openToolchainDialog() {
+    if (toolchainSnapshot_ == nullptr) refreshToolchain(true);
+    toolchainDialog_.show(hwnd_, toolchainSnapshot_, activeToolchainId_);
+    toolchainDialog_.setRefreshing(toolchainRefreshing_);
+}
+
+// ---------------------------------------------------------------- navigation
+
+void MainWindow::goToDefinition() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const std::string word = editor_.wordAtCaret();
+    if (word.empty()) {
+        setTransientMessage("光标处没有可跳转的符号");
+        return;
+    }
+    if (services_->symbolIndex != nullptr) {
+        const auto definitions = services_->symbolIndex->findDefinitions(word);
+        if (!definitions.empty()) {
+            const SymbolRecord& record = definitions.front();
+            openDocumentAt(PathFromUtf8(record.file), record.range.start);
+            return;
+        }
+    }
+    if (services_->lsp != nullptr && !options_.safeMode && !tab->document->isUntitled()) {
+        const Size offset = tab->document->buffer().offsetAt(editor_.caret().position);
+        const Position position = tab->document->buffer().positionAt(offset);
+        services_->lsp->requestDefinition(
+            tab->document->path(), offset,
+            [this](std::vector<LspLocation> locations) {
+                queueUiTask([this, locations]() {
+                    if (locations.empty()) {
+                        setTransientMessage("未找到定义");
+                        return;
+                    }
+                    const std::string file = npide::path::UriToPath(locations.front().uri);
+                    openLocation(file, static_cast<int>(locations.front().range.start.line) + 1,
+                                 static_cast<int>(locations.front().range.start.character) + 1);
+                });
+            });
+        (void)position;
+        return;
+    }
+    setTransientMessage("未找到符号定义: " + word);
+}
+
+void MainWindow::findReferences() {
+    const std::string word = editor_.wordAtCaret();
+    if (word.empty()) {
+        setTransientMessage("光标处没有可查找的符号");
+        return;
+    }
+    TabState* tab = activeTab();
+    if (tab != nullptr && tab->document && !tab->document->isUntitled()) {
+        const std::string snapshot = tab->document->buffer().text();
+        SearchEngine engine;
+        SearchOptions options;
+        options.caseSensitive = true;
+        options.wholeWord = true;
+        std::string error;
+        if (engine.setPattern(word, options, &error)) {
+            const auto matches = engine.findAll(snapshot, limits::kSearchMaxResults);
+            if (!matches.empty()) {
+                findMatches_ = matches;
+                findCurrentMatch_ = 0;
+                showFindBar(false);
+                findBar_.setPattern(word);
+                editor_.setSearchHighlights(findMatches_, findMatches_.front().offset);
+                findBar_.setStatus("1/" + std::to_string(findMatches_.size()));
+                setTransientMessage("当前文件内引用: " + std::to_string(findMatches_.size()));
+                return;
+            }
+        }
+    }
+    if (services_->symbolIndex != nullptr) {
+        const auto references = services_->symbolIndex->findReferences(word);
+        if (!references.empty()) {
+            std::vector<PopupItem> items;
+            for (const auto& record : references) {
+                PopupItem item;
+                item.label = record.name;
+                item.detail = record.container;
+                item.file = PathFromUtf8(record.file);
+                item.position = record.range.start;
+                item.kind = record.kind;
+                items.push_back(std::move(item));
+            }
+            quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items),
+                            PointF{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f},
+                            RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+            invalidateAll();
+            return;
+        }
+    }
+    setTransientMessage("未找到引用: " + word);
+}
+
+void MainWindow::openDocumentAt(const std::filesystem::path& file, Position position) {
+    const int existing = findTabForPath(file);
+    if (existing >= 0) {
+        activateTab(existing);
+    } else {
+        openFile(file, position);
+        return;
+    }
+    editor_.gotoPosition(position, false);
+    editor_.ensureCaretVisible();
+    invalidateEditor();
+}
+
+void MainWindow::openLocation(const std::string& file, int line, int column) {
+    if (file.empty()) return;
+    std::filesystem::path path(Utf8ToWide(file));
+    std::error_code ec;
+    if (path.is_relative() && !workspaceRoot_.empty()) path = workspaceRoot_ / path;
+    if (!std::filesystem::exists(path, ec)) {
+        setTransientMessage("找不到文件: " + file);
+        return;
+    }
+    const Position position{static_cast<Size>(std::max(0, line - 1)),
+                            static_cast<Size>(std::max(0, column - 1))};
+    openDocumentAt(path, position);
+}
+
+void MainWindow::navigateBack() {
+    if (navigationHistory_.empty() || navigationIndex_ == 0) return;
+    --navigationIndex_;
+    const auto& entry = navigationHistory_[navigationIndex_];
+    navigating_ = true;
+    openDocumentAt(PathFromUtf8(entry.first), entry.second);
+    navigating_ = false;
+}
+
+void MainWindow::navigateForward() {
+    if (navigationIndex_ + 1 >= navigationHistory_.size()) return;
+    ++navigationIndex_;
+    const auto& entry = navigationHistory_[navigationIndex_];
+    navigating_ = true;
+    openDocumentAt(PathFromUtf8(entry.first), entry.second);
+    navigating_ = false;
+}
+
+// ---------------------------------------------------------------- editor callbacks
+
+void MainWindow::onEditorDocumentEdited() {
+    if (suppressEditorCallbacks_) return;
+    updateTabStrip();
+    updateWindowTitle();
+    scheduleDraftSave();
+    TabState* tab = activeTab();
+    if (tab != nullptr && tab->document) {
+        if (services_->lsp != nullptr && !tab->document->isUntitled()) {
+            services_->lsp->notifyDocumentChanged(tab->document->path());
+        }
+        if (services_->symbolIndex != nullptr && !tab->document->isUntitled()) {
+            const auto snapshot = tab->document->snapshot();
+            if (snapshot) {
+                services_->symbolIndex->updateFile(tab->document->path(), *snapshot,
+                                                   tab->document->language());
+            }
+        }
+        if (tab->analyzer != nullptr) {
+            queueUiTask([this]() { publishSyntaxDiagnostics(); });
+        }
+    }
+    if (breadcrumbTimer_ == 0 && hwnd_ != nullptr) {
+        breadcrumbTimer_ = ::SetTimer(hwnd_, kTimerBreadcrumb, limits::kBreadcrumbDebounceMs, nullptr);
+    }
+}
+
+void MainWindow::onEditorCaretChanged() {
+    if (suppressEditorCallbacks_) return;
+    updateStatusBar();
+    if (breadcrumbTimer_ == 0 && hwnd_ != nullptr) {
+        breadcrumbTimer_ = ::SetTimer(hwnd_, kTimerBreadcrumb, limits::kBreadcrumbDebounceMs, nullptr);
+        breadcrumbPending_ = true;
+    }
+    if (intelliSense_.visible()) hideCompletion();
+}
+
+void MainWindow::onEditorSelectionChanged() { updateStatusBar(); }
+
+void MainWindow::onEditorScrollChanged() { /* paint already covers status */ }
+
+void MainWindow::onEditorContextMenu(PointF clientPoint, bool fromKeyboard) {
+    HMENU menu = ::CreatePopupMenu();
+    if (menu == nullptr) return;
+    AddMenuItem(menu, 1, L"撤销\tCtrl+Z", false, commands_.canExecute(Command::Undo));
+    AddMenuItem(menu, 2, L"重做\tCtrl+Y", false, commands_.canExecute(Command::Redo));
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AddMenuItem(menu, 3, L"剪切\tCtrl+X");
+    AddMenuItem(menu, 4, L"复制\tCtrl+C");
+    AddMenuItem(menu, 5, L"粘贴\tCtrl+V");
+    AddMenuItem(menu, 6, L"全选\tCtrl+A");
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AddMenuItem(menu, 7, L"快速修复…\tCtrl+.");
+    AddMenuItem(menu, 8, L"转到定义\tF12");
+    AddMenuItem(menu, 9, L"在文件夹中查找…\tCtrl+Shift+F");
+    POINT anchor{static_cast<LONG>(clientPoint.x * scale()),
+                 static_cast<LONG>(clientPoint.y * scale())};
+    ::ClientToScreen(hwnd_, &anchor);
+    (void)fromKeyboard;
+    const int selected = static_cast<int>(::TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, anchor.x, anchor.y, 0, hwnd_, nullptr));
+    ::DestroyMenu(menu);
+    switch (selected) {
+        case 1: commands_.execute(Command::Undo); break;
+        case 2: commands_.execute(Command::Redo); break;
+        case 3: commands_.execute(Command::Cut); break;
+        case 4: commands_.execute(Command::Copy); break;
+        case 5: commands_.execute(Command::Paste); break;
+        case 6: commands_.execute(Command::SelectAll); break;
+        case 7: commands_.execute(Command::QuickFix); break;
+        case 8: commands_.execute(Command::GoToDefinition); break;
+        case 9: commands_.execute(Command::WorkspaceSearch); break;
+        default: break;
+    }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+void MainWindow::showAbout() {
+    const std::wstring message =
+        L"NotePad-LiteIDE 1.0.0\n"
+        L"轻量化集成开发环境 / Lightweight native IDE\n\n"
+        L"C++20 · Win32 · Direct2D/DirectWrite · DWM Mica\n"
+        L"独立洁净室实现，与 Microsoft 无关，MIT License。\n"
+        L"第三方组件：tree-sitter (MIT)、nlohmann/json (MIT)、PCRE2 (BSD-3)、Catch2 (BSL-1.0)";
+    ::MessageBoxW(hwnd_, message.c_str(), L"关于 NotePad-LiteIDE", MB_ICONINFORMATION);
+}
+
+void MainWindow::showShortcuts() {
+    std::wstring text = L"常用快捷键：\n\n";
+    for (const auto& entry : commands_.shortcuts()) {
+        if (entry.display.empty()) continue;
+        text += entry.display;
+        text += L"  ";
+        text += CommandController::DisplayName(entry.command);
+        text += L"\n";
+    }
+    text += L"\nCtrl+滚轮 缩放编辑器，F11 专注模式，Ctrl+B 文件树，Ctrl+J 输出面板。";
+    ::MessageBoxW(hwnd_, text.c_str(), L"键盘快捷方式", MB_ICONINFORMATION);
+}
+
+}  // namespace npide::ui

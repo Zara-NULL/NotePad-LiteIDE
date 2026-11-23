@@ -72,6 +72,10 @@ struct ToolchainInfo {
     bool valid = true;
     bool environmentCached = false;       // MSVC env snapshot present
     std::string notes;
+    // FR-28: user explicitly browsed to this toolchain in the toolchain panel
+    // and confirmed the high-risk warning. Only such an L3 toolchain may be
+    // executed; automatic discovery still never probes L3 locations (SB-C01).
+    bool manuallyApproved = false;
 };
 
 struct ToolchainSnapshot {

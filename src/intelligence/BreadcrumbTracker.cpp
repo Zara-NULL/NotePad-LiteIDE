@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: MIT
+// Scope tracking for breadcrumbs / outline / folds and the JSONC structure
+// scanner (W3.3 / FR-20 / FR-21).
+#include "intelligence/BreadcrumbTracker.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "intelligence/TsEngine.hpp"
+
+namespace npide {
+namespace {
+
+constexpr char kCppScopeQuery[] = R"QUERY(
+(namespace_definition name: (_) @name) @scope.namespace
+(class_specifier name: (type_identifier) @name) @scope.class
+(struct_specifier name: (type_identifier) @name) @scope.struct
+(union_specifier name: (type_identifier) @name) @scope.union
+(enum_specifier name: (type_identifier) @name) @scope.enum
+(type_definition declarator: (type_identifier) @name) @scope.type
+(function_definition declarator: (function_declarator declarator: (_) @name)) @scope.function
+)QUERY";
+
+constexpr char kCScopeQuery[] = R"QUERY(
+(struct_specifier name: (type_identifier) @name) @scope.struct
+(union_specifier name: (type_identifier) @name) @scope.union
+(enum_specifier name: (type_identifier) @name) @scope.enum
+(type_definition declarator: (type_identifier) @name) @scope.type
+(function_definition declarator: (function_declarator declarator: (_) @name)) @scope.function
+)QUERY";
+
+constexpr char kLuaScopeQuery[] = R"QUERY(
+(function_declaration name: (_) @name) @scope.function
+(assignment_statement (variable_list . name: (identifier) @name) (expression_list . value: (table_constructor))) @scope.module
+(assignment_statement (variable_list . name: (_) @name) (expression_list . value: (function_definition))) @scope.function
+(table_constructor (field name: (identifier) @name value: (function_definition))) @scope.function
+)QUERY";
+
+constexpr char kCMakeScopeQuery[] = R"QUERY(
+(function_def (argument_list . (argument) @name)) @scope.function
+(macro_def (argument_list . (argument) @name)) @scope.macro
+)QUERY";
+
+constexpr char kPowerShellScopeQuery[] = R"QUERY(
+(function_statement (function_name) @name) @scope.function
+)QUERY";
+
+constexpr char kMarkdownScopeQuery[] = R"QUERY(
+(atx_heading (inline) @name) @scope.heading
+(setext_heading (paragraph) @name) @scope.heading
+)QUERY";
+
+constexpr char kCppFoldQuery[] = R"QUERY(
+(function_definition) @fold
+(class_specifier) @fold
+(struct_specifier) @fold
+(union_specifier) @fold
+(enum_specifier) @fold
+(namespace_definition) @fold
+(compound_statement) @fold
+)QUERY";
+
+constexpr char kCFoldQuery[] = R"QUERY(
+(function_definition) @fold
+(struct_specifier) @fold
+(union_specifier) @fold
+(enum_specifier) @fold
+(compound_statement) @fold
+)QUERY";
+
+constexpr char kLuaFoldQuery[] = R"QUERY(
+(function_declaration) @fold
+(function_definition) @fold
+(do_statement) @fold
+(if_statement) @fold
+(for_statement) @fold
+(while_statement) @fold
+(repeat_statement) @fold
+(table_constructor) @fold
+)QUERY";
+
+std::string_view scopeQueryFor(LanguageId language) {
+    switch (language) {
+        case LanguageId::Cpp:
+            return kCppScopeQuery;
+        case LanguageId::C:
+            return kCScopeQuery;
+        case LanguageId::Lua:
+            return kLuaScopeQuery;
+        case LanguageId::CMake:
+            return kCMakeScopeQuery;
+        case LanguageId::PowerShell:
+            return kPowerShellScopeQuery;
+        case LanguageId::Markdown:
+            return kMarkdownScopeQuery;
+        default:
+            return {};
+    }
+}
+
+std::string_view foldQueryFor(LanguageId language) {
+    switch (language) {
+        case LanguageId::Cpp:
+            return kCppFoldQuery;
+        case LanguageId::C:
+            return kCFoldQuery;
+        case LanguageId::Lua:
+            return kLuaFoldQuery;
+        default:
+            return {};
+    }
+}
+
+bool isSpaceChar(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }
+
+std::string_view trimView(std::string_view text) {
+    while (!text.empty() && isSpaceChar(text.front())) text.remove_prefix(1);
+    while (!text.empty() && isSpaceChar(text.back())) text.remove_suffix(1);
+    return text;
+}
+
+// UTF-8 text covered by a query capture (no copy).
+std::string_view spanText(const TsCaptureSpan& span, std::string_view text) {
+    if (span.startByte >= text.size() || span.endByte > text.size() || span.endByte < span.startByte) return {};
+    return text.substr(span.startByte, span.endByte - span.startByte);
+}
+
+std::string trimmedCopy(std::string_view text) {
+    return std::string(trimView(text));
+}
+
+// Reduces "a::b::method" to "method"; keeps operator names intact.
+std::string shortLabel(std::string_view text) {
+    const std::string_view trimmed = trimView(text);
+    const std::size_t position = trimmed.find_last_of(':');
+    if (position != std::string_view::npos && position + 1 < trimmed.size()) {
+        const std::string_view tail = trimmed.substr(position + 1);
+        const bool onlyColons = tail.find_first_not_of(':') == std::string_view::npos;
+        if (!onlyColons) return std::string(tail);
+    }
+    return std::string(trimmed);
+}
+
+std::uint32_t countNewlinesBefore(std::string_view text, Size offset) {
+    const std::size_t limit = std::min(offset, text.size());
+    std::uint32_t rows = 0;
+    for (std::size_t i = 0; i < limit; ++i) {
+        if (text[i] == '\n') ++rows;
+    }
+    return rows;
+}
+
+Range rangeOf(const BreadcrumbTracker::Scope& scope) {
+    return Range{Position{scope.startRow, scope.startColumn}, Position{scope.endRow, scope.endColumn}};
+}
+
+std::string kindLabelForOutline(std::string_view kind) {
+    return std::string(kind);
+}
+
+// ---------------------------------------------------------------------------
+// JSON / JSONC structure scanner (comments and trailing commas tolerated; a
+// strict mode reports trailing commas). Hand written on purpose: the JSONC
+// superset must never depend on the strict JSON grammar (FR-07 / W4.4).
+// ---------------------------------------------------------------------------
+class JsonScanner {
+public:
+    JsonScanner(std::string_view text, bool strict)
+        : text_(text), strict_(strict) {}
+
+    void run() {
+        skipTrivia();
+        if (pos_ >= text_.size()) return;
+        const char rootChar = text_[pos_];
+        if (rootChar != '{' && rootChar != '[') {
+            reportAt(pos_, pos_ + 1, "JSON 必须以对象或数组开始", "json-structure");
+            return;
+        }
+        const std::int32_t root = addScope("root", rootChar == '{' ? "json-object" : "json-array", pos_,
+                                           0, false, 0, -1);
+        frames_.push_back(Frame{root, rootChar == '['});
+        advance(1);
+        parseContainer();
+    }
+
+    std::vector<BreadcrumbTracker::Scope> scopes;
+    std::vector<Diagnostic> diagnostics;
+    std::vector<FoldRegion> folds;
+
+private:
+    struct Frame {
+        std::int32_t scope = -1;
+        bool isArray = false;
+        std::uint32_t nextIndex = 0;
+        bool expectsValue = false;
+    };
+
+    char peek() const { return pos_ < text_.size() ? text_[pos_] : '\0'; }
+    bool atEnd() const { return pos_ >= text_.size(); }
+
+    void advance(std::size_t count) {
+        for (std::size_t i = 0; i < count && pos_ < text_.size(); ++i) {
+            if (text_[pos_] == '\n') {
+                ++line_;
+                lineStart_ = pos_ + 1;
+            }
+            ++pos_;
+        }
+    }
+
+    void skipTrivia() {
+        while (!atEnd()) {
+            const char c = text_[pos_];
+            if (isSpaceChar(c)) {
+                advance(1);
+                continue;
+            }
+            if (c == '/' && pos_ + 1 < text_.size()) {
+                const char next = text_[pos_ + 1];
+                if (next == '/') {
+                    while (!atEnd() && text_[pos_] != '\n') advance(1);
+                    continue;
+                }
+                if (next == '*') {
+                    advance(2);
+                    while (pos_ + 1 < text_.size() && !(text_[pos_] == '*' && text_[pos_ + 1] == '/')) advance(1);
+                    if (pos_ + 1 < text_.size()) advance(2);
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    void reportAt(std::size_t start, std::size_t end, std::string message, std::string code) {
+        Diagnostic diagnostic;
+        const std::size_t safeStart = std::min(start, text_.size());
+        const std::uint32_t row = static_cast<std::uint32_t>(line_);
+        const std::uint32_t column = static_cast<std::uint32_t>(safeStart >= lineStart_ ? safeStart - lineStart_ : 0);
+        const std::size_t clampedEnd = std::min(end, text_.size());
+        diagnostic.range = Range{Position{row, column},
+                                 Position{row, column + static_cast<std::size_t>(clampedEnd - safeStart)}};
+        diagnostic.severity = Severity::Error;
+        diagnostic.message = std::move(message);
+        diagnostic.source = "tree-sitter";
+        diagnostic.code = std::move(code);
+        diagnostics.push_back(std::move(diagnostic));
+    }
+
+    // Reports at the current scanner position (must be called before advance).
+    void reportCurrent(std::size_t end, std::string message, std::string code) {
+        reportAt(pos_, end, std::move(message), std::move(code));
+    }
+
+    std::int32_t addScope(std::string label, std::string kind, Size start, std::uint32_t level,
+                          bool arrayIndex, std::uint32_t index, std::int32_t parent) {
+        BreadcrumbTracker::Scope scope;
+        scope.label = std::move(label);
+        scope.kind = std::move(kind);
+        scope.startByte = start;
+        scope.endByte = start;
+        scope.startRow = static_cast<std::uint32_t>(line_);
+        scope.startColumn = static_cast<std::uint32_t>(start >= lineStart_ ? start - lineStart_ : 0);
+        scope.endRow = static_cast<std::uint32_t>(line_);
+        scope.endColumn = scope.startColumn;
+        scope.parent = parent;
+        scope.arrayIndex = arrayIndex;
+        scope.index = index;
+        scope.level = level;
+        scopes.push_back(std::move(scope));
+        return static_cast<std::int32_t>(scopes.size() - 1);
+    }
+
+    void closeScope(std::int32_t index, Size end) {
+        if (index < 0 || static_cast<std::size_t>(index) >= scopes.size()) return;
+        BreadcrumbTracker::Scope& scope = scopes[static_cast<std::size_t>(index)];
+        scope.endByte = end;
+        scope.endRow = static_cast<std::uint32_t>(line_);
+        scope.endColumn = static_cast<std::uint32_t>(end >= lineStart_ ? end - lineStart_ : 0);
+        if (scope.endRow > scope.startRow) {
+            folds.push_back(FoldRegion{scope.startRow, scope.endRow});
+        }
+    }
+
+    bool readString(std::string& out) {
+        // pos_ points at the opening quote.
+        const std::size_t quotePos = pos_;
+        advance(1);
+        out.clear();
+        while (!atEnd()) {
+            const char c = text_[pos_];
+            if (c == '"') {
+                advance(1);
+                return true;
+            }
+            if (c == '\\') {
+                if (pos_ + 1 < text_.size()) {
+                    const char escaped = text_[pos_ + 1];
+                    switch (escaped) {
+                        case 'n':
+                            out.push_back('\n');
+                            break;
+                        case 't':
+                            out.push_back('\t');
+                            break;
+                        case 'r':
+                            out.push_back('\r');
+                            break;
+                        case 'b':
+                            out.push_back('\b');
+                            break;
+                        case 'f':
+                            out.push_back('\f');
+                            break;
+                        case 'u': {
+                            // Keep escape text verbatim; path labels stay readable.
+                            out.push_back('\\');
+                            out.push_back('u');
+                            break;
+                        }
+                        default:
+                            out.push_back(escaped);
+                            break;
+                    }
+                    advance(2);
+                    continue;
+                }
+                break;
+            }
+            if (c == '\n') break;  // unterminated
+            out.push_back(c);
+            advance(1);
+        }
+        // Unterminated string: report from the opening quote to end of line.
+        const std::size_t startColumn = quotePos >= lineStart_ ? quotePos - lineStart_ : 0;
+        std::size_t lineEnd = text_.find('\n', quotePos);
+        if (lineEnd == std::string_view::npos) lineEnd = text_.size();
+        Diagnostic diagnostic;
+        diagnostic.range = Range{Position{line_, startColumn}, Position{line_, lineEnd - lineStart_}};
+        diagnostic.severity = Severity::Error;
+        diagnostic.message = "字符串未闭合";
+        diagnostic.source = "tree-sitter";
+        diagnostic.code = "unterminated-string";
+        diagnostics.push_back(std::move(diagnostic));
+        return false;
+    }
+
+    void skipScalar() {
+        while (!atEnd()) {
+            const char c = text_[pos_];
+            if (isSpaceChar(c) || c == ',' || c == '}' || c == ']' || c == '/' || c == '"') break;
+            advance(1);
+        }
+    }
+
+    std::int32_t addValueScope(std::int32_t parent, std::string label, bool arrayIndex,
+                               std::uint32_t index) {
+        if (atEnd()) return -1;
+        const char c = text_[pos_];
+        if (c == '{' || c == '[') {
+            std::string kind = c == '{' ? "json-object" : "json-array";
+            const std::int32_t scopeIndex = addScope(std::move(label), std::move(kind), pos_, 0, arrayIndex,
+                                                     index, parent);
+            frames_.push_back(Frame{scopeIndex, c == '['});
+            advance(1);
+            return scopeIndex;
+        }
+        if (c == '"') {
+            const std::size_t start = pos_;
+            std::string value;
+            const bool closed = readString(value);
+            (void)closed;
+            std::string scalarLabel = std::move(label);
+            if (scalarLabel.empty()) scalarLabel = value;
+            const std::int32_t scopeIndex =
+                addScope(std::move(scalarLabel), "json-value", start, 0, arrayIndex, index, parent);
+            closeScope(scopeIndex, pos_);
+            // The scanner may have stopped at a newline for an unterminated
+            // string; the value scope ends there.
+            return scopeIndex;
+        }
+        const std::size_t start = pos_;
+        skipScalar();
+        std::string scalarLabel = std::move(label);
+        if (scalarLabel.empty()) scalarLabel.assign(text_.substr(start, pos_ - start));
+        const std::int32_t scopeIndex =
+            addScope(std::move(scalarLabel), "json-value", start, 0, arrayIndex, index, parent);
+        closeScope(scopeIndex, pos_);
+        return scopeIndex;
+    }
+
+    void parseContainer() {
+        // Called right after '{' / '[' was consumed; frames_.back() is current.
+        while (!frames_.empty()) {
+            Frame& frame = frames_.back();
+            skipTrivia();
+            if (atEnd()) break;
+            const std::size_t valuePos = pos_;
+            const char c = text_[pos_];
+            if (c == '}' || c == ']') {
+                const Size end = pos_ + 1;
+                advance(1);
+                const std::int32_t closingScope = frame.scope;
+                frames_.pop_back();
+                closeScope(closingScope, end);
+                continue;
+            }
+            if (c == ',') {
+                const std::size_t commaPos = pos_;
+                advance(1);
+                skipTrivia();
+                if (!atEnd() && (text_[pos_] == '}' || text_[pos_] == ']')) {
+                    if (strict_) {
+                        const std::uint32_t column =
+                            static_cast<std::uint32_t>(commaPos >= lineStart_ ? commaPos - lineStart_ : 0);
+                        Diagnostic diagnostic;
+                        diagnostic.range = Range{Position{line_, column}, Position{line_, column + 1}};
+                        diagnostic.severity = Severity::Error;
+                        diagnostic.message = "JSON 不允许尾随逗号";
+                        diagnostic.source = "tree-sitter";
+                        diagnostic.code = "trailing-comma";
+                        diagnostics.push_back(std::move(diagnostic));
+                    }
+                }
+                continue;
+            }
+            if (c == '/' ) {
+                // Trivia handled above; a stray slash means unsupported content.
+                advance(1);
+                continue;
+            }
+            if (c == ':' ) {
+                advance(1);
+                continue;
+            }
+            if (frame.isArray) {
+                const std::uint32_t index = frame.nextIndex++;
+                std::string label = "[" + std::to_string(index) + "]";
+                addValueScope(frame.scope, std::move(label), true, index);
+                continue;
+            }
+            // Object: expect a key string.
+            if (c != '"') {
+                reportCurrent(pos_ + 1, "此处应为字符串键", "json-structure");
+                advance(1);
+                continue;
+            }
+            std::string key;
+            if (!readString(key)) break;
+            skipTrivia();
+            if (atEnd()) break;
+            if (text_[pos_] != ':') {
+                reportCurrent(pos_ + 1, "缺少 ':'", "json-structure");
+                continue;
+            }
+            advance(1);
+            skipTrivia();
+            if (atEnd()) break;
+            addValueScope(frame.scope, std::move(key), false, 0);
+            (void)valuePos;
+        }
+        if (atEnd()) {
+            // Unclosed containers.
+            for (const Frame& frame : frames_) {
+                if (frame.scope < 0) continue;
+                const BreadcrumbTracker::Scope& scope = scopes[static_cast<std::size_t>(frame.scope)];
+                Diagnostic diagnostic;
+                diagnostic.range =
+                    Range{Position{scope.startRow, scope.startColumn}, Position{scope.startRow, scope.startColumn + 1}};
+                diagnostic.severity = Severity::Error;
+                diagnostic.message = "括号未闭合";
+                diagnostic.source = "tree-sitter";
+                diagnostic.code = "unclosed-bracket";
+                diagnostics.push_back(std::move(diagnostic));
+            }
+            frames_.clear();
+        }
+    }
+
+    std::string_view text_;
+    bool strict_ = true;
+    std::size_t pos_ = 0;
+    std::size_t line_ = 0;
+    std::size_t lineStart_ = 0;
+    std::vector<Frame> frames_;
+};
+
+}  // namespace
+
+struct BreadcrumbTracker::Impl {
+    std::vector<Scope> scopes;
+    std::vector<FoldRegion> folds;
+    std::vector<Diagnostic> jsonDiagnostics;
+    bool built = false;
+    bool jsonMode = false;
+    bool jsonStrict = true;
+    bool foldsBuilt = false;
+    LanguageId language = LanguageId::PlainText;
+
+    std::int32_t containingScope(Size byteOffset) const {
+        if (scopes.empty()) return -1;
+        const auto upper = std::upper_bound(
+            scopes.begin(), scopes.end(), byteOffset,
+            [](Size offset, const Scope& scope) { return offset < scope.startByte; });
+        if (upper == scopes.begin()) return -1;
+        std::int32_t index = static_cast<std::int32_t>(std::distance(scopes.begin(), upper)) - 1;
+        std::size_t guard = 0;
+        while (index >= 0 && guard <= scopes.size()) {
+            ++guard;
+            const Scope& scope = scopes[static_cast<std::size_t>(index)];
+            if (scope.startByte <= byteOffset && byteOffset <= scope.endByte) return index;
+            index = scope.parent;
+        }
+        return -1;
+    }
+
+    std::vector<std::int32_t> chainAt(Size byteOffset) const {
+        std::vector<std::int32_t> chain;
+        std::int32_t index = containingScope(byteOffset);
+        std::size_t guard = 0;
+        while (index >= 0 && guard <= scopes.size()) {
+            ++guard;
+            chain.push_back(index);
+            index = scopes[static_cast<std::size_t>(index)].parent;
+        }
+        std::reverse(chain.begin(), chain.end());
+        return chain;
+    }
+
+    std::int32_t markdownHeadingAt(std::string_view text, Size byteOffset) const {
+        if (scopes.empty()) return -1;
+        const std::uint32_t row = countNewlinesBefore(text, byteOffset);
+        std::int32_t best = -1;
+        for (std::size_t i = 0; i < scopes.size(); ++i) {
+            if (scopes[i].startRow <= row) {
+                best = static_cast<std::int32_t>(i);
+            } else {
+                break;
+            }
+        }
+        return best;
+    }
+
+    std::vector<std::int32_t> markdownChainAt(std::string_view text, Size byteOffset) const {
+        std::vector<std::int32_t> chain;
+        std::int32_t index = markdownHeadingAt(text, byteOffset);
+        std::size_t guard = 0;
+        while (index >= 0 && guard <= scopes.size()) {
+            ++guard;
+            chain.push_back(index);
+            index = scopes[static_cast<std::size_t>(index)].parent;
+        }
+        std::reverse(chain.begin(), chain.end());
+        return chain;
+    }
+};
+
+BreadcrumbTracker::BreadcrumbTracker() : impl_(std::make_unique<Impl>()) {}
+
+BreadcrumbTracker::~BreadcrumbTracker() = default;
+
+void BreadcrumbTracker::reset() {
+    impl_->scopes.clear();
+    impl_->folds.clear();
+    impl_->jsonDiagnostics.clear();
+    impl_->built = false;
+    impl_->jsonMode = false;
+    impl_->jsonStrict = true;
+    impl_->foldsBuilt = false;
+    impl_->language = LanguageId::PlainText;
+}
+
+bool BreadcrumbTracker::built() const { return impl_->built; }
+bool BreadcrumbTracker::foldsBuilt() const { return impl_->foldsBuilt; }
+bool BreadcrumbTracker::jsonMode() const { return impl_->jsonMode; }
+LanguageId BreadcrumbTracker::language() const { return impl_->language; }
+const std::vector<BreadcrumbTracker::Scope>& BreadcrumbTracker::scopes() const { return impl_->scopes; }
+const std::vector<FoldRegion>& BreadcrumbTracker::folds() const { return impl_->folds; }
+const std::vector<Diagnostic>& BreadcrumbTracker::jsonDiagnostics() const { return impl_->jsonDiagnostics; }
+
+void BreadcrumbTracker::build(const TsEngine& engine, const TsTree& tree, std::string_view text,
+                              LanguageId language, bool includeFolds) {
+    reset();
+    impl_->language = language;
+    impl_->built = true;
+    if (!tree.valid() || language == LanguageId::PlainText) return;
+
+    const std::string_view scopeQuery = scopeQueryFor(language);
+    if (!scopeQuery.empty()) {
+        const std::string cacheKey = "scopes:" + std::string(TsEngine::grammarToken(language) != nullptr
+                                                                 ? TsEngine::grammarToken(language)
+                                                                 : "none");
+        const std::vector<TsMatchSpan> matches =
+            engine.queryMatches(tree, text, language, cacheKey, scopeQuery, 0, UINT32_MAX);
+        for (const TsMatchSpan& match : matches) {
+            const TsCaptureSpan* scopeSpan = nullptr;
+            const TsCaptureSpan* nameSpan = nullptr;
+            for (const TsCaptureSpan& capture : match.captures) {
+                if (capture.capture == "name") {
+                    nameSpan = &capture;
+                } else if (capture.capture.size() > 6 && capture.capture.substr(0, 6) == "scope.") {
+                    scopeSpan = &capture;
+                }
+            }
+            if (scopeSpan == nullptr) continue;
+            Scope scope;
+            scope.startByte = scopeSpan->startByte;
+            scope.endByte = scopeSpan->endByte;
+            scope.startRow = scopeSpan->startRow;
+            scope.startColumn = scopeSpan->startColumn;
+            scope.endRow = scopeSpan->endRow;
+            scope.endColumn = scopeSpan->endColumn;
+            scope.kind = std::string(scopeSpan->capture.substr(6));
+            if (nameSpan != nullptr) {
+                const std::string_view nameText = trimView(spanText(*nameSpan, text));
+                // C/C++ qualified declarators are reduced to the member name
+                // (the enclosing class namespace is a separate crumb); Lua
+                // table methods keep their "Table:method" form.
+                scope.label = (scope.kind == "namespace" || language == LanguageId::Lua)
+                                  ? std::string(nameText)
+                                  : shortLabel(nameText);
+            }
+            if (scope.label.empty()) {
+                if (scope.kind == "heading") {
+                    // Markdown: derive the text and level from the node bytes.
+                    const std::string_view headingText = text.substr(
+                        scope.startByte, std::min<std::size_t>(scope.endByte - scope.startByte, text.size() - scope.startByte));
+                    const std::string_view firstLine = headingText.substr(0, headingText.find('\n'));
+                    const std::size_t hashCount = firstLine.find_first_not_of('#');
+                    if (hashCount != std::string_view::npos && hashCount > 0 && hashCount <= 6) {
+                        scope.level = static_cast<std::uint32_t>(hashCount);
+                        std::string label = trimmedCopy(firstLine.substr(hashCount));
+                        while (!label.empty() && label.back() == '#') label.pop_back();
+                        scope.label = trimmedCopy(label);
+                    } else {
+                        // Setext heading: level from the underline row.
+                        const std::size_t newlinePos = headingText.find('\n');
+                        scope.label = trimmedCopy(firstLine);
+                        if (newlinePos != std::string_view::npos) {
+                            const std::string_view underline = trimView(headingText.substr(newlinePos + 1));
+                            scope.level = (!underline.empty() && underline.front() == '=') ? 1u : 2u;
+                        } else {
+                            scope.level = 1;
+                        }
+                    }
+                }
+            }
+            if (scope.label.empty()) continue;
+            impl_->scopes.push_back(std::move(scope));
+        }
+    }
+
+    // Folds are built lazily (see buildFolds) so the first analysis frame only
+    // pays for the scope index needed by breadcrumbs/outline.
+
+    // Markdown: headings nest by level (their ranges are not byte-nested).
+    if (language == LanguageId::Markdown) {
+        std::sort(impl_->scopes.begin(), impl_->scopes.end(), [](const Scope& a, const Scope& b) {
+            return a.startRow < b.startRow;
+        });
+        std::vector<std::int32_t> levelStack;
+        for (std::size_t i = 0; i < impl_->scopes.size(); ++i) {
+            Scope& scope = impl_->scopes[i];
+            while (!levelStack.empty() &&
+                   impl_->scopes[static_cast<std::size_t>(levelStack.back())].level >= scope.level) {
+                levelStack.pop_back();
+            }
+            scope.parent = levelStack.empty() ? -1 : levelStack.back();
+            levelStack.push_back(static_cast<std::int32_t>(i));
+        }
+        if (includeFolds) buildFolds(engine, tree, text, language);
+        return;
+    }
+
+    // Sort by start byte (pre-order) and derive nesting from range containment.
+    std::sort(impl_->scopes.begin(), impl_->scopes.end(), [](const Scope& a, const Scope& b) {
+        if (a.startByte != b.startByte) return a.startByte < b.startByte;
+        return a.endByte > b.endByte;
+    });
+    impl_->scopes.erase(std::unique(impl_->scopes.begin(), impl_->scopes.end(),
+                                    [](const Scope& a, const Scope& b) {
+                                        return a.startByte == b.startByte && a.endByte == b.endByte &&
+                                               a.kind == b.kind && a.label == b.label;
+                                    }),
+                        impl_->scopes.end());
+    std::vector<std::int32_t> stack;
+    for (std::size_t i = 0; i < impl_->scopes.size(); ++i) {
+        Scope& scope = impl_->scopes[i];
+        while (!stack.empty()) {
+            const Scope& top = impl_->scopes[static_cast<std::size_t>(stack.back())];
+            if (top.startByte <= scope.startByte && scope.endByte <= top.endByte && top.endByte >= scope.endByte) {
+                break;
+            }
+            stack.pop_back();
+        }
+        scope.parent = stack.empty() ? -1 : stack.back();
+        stack.push_back(static_cast<std::int32_t>(i));
+    }
+
+    // Refine function kinds: members of class/struct/union are methods.
+    for (std::size_t i = 0; i < impl_->scopes.size(); ++i) {
+        Scope& scope = impl_->scopes[i];
+        if (scope.kind != "function") continue;
+        std::int32_t parent = scope.parent;
+        while (parent >= 0) {
+            const Scope& candidate = impl_->scopes[static_cast<std::size_t>(parent)];
+            if (candidate.kind == "class" || candidate.kind == "struct" || candidate.kind == "union") {
+                scope.kind = "method";
+                break;
+            }
+            parent = candidate.parent;
+        }
+    }
+
+    if (language == LanguageId::Lua) {
+        // Functions declared as `function M:init()` are logically nested inside
+        // the table scope `local M = {}` even though the ranges are disjoint.
+        for (std::size_t i = 0; i < impl_->scopes.size(); ++i) {
+            Scope& scope = impl_->scopes[i];
+            if (scope.kind != "function" || scope.parent >= 0) continue;
+            const std::size_t separator = scope.label.find_first_of(".:");
+            if (separator == std::string::npos || separator == 0) continue;
+            const std::string tableName = scope.label.substr(0, separator);
+            for (std::size_t m = 0; m < impl_->scopes.size(); ++m) {
+                if (m == i) continue;
+                if (impl_->scopes[m].kind == "module" && impl_->scopes[m].label == tableName) {
+                    scope.parent = static_cast<std::int32_t>(m);
+                    if (scope.label[separator] == ':') scope.kind = "method";
+                    break;
+                }
+            }
+        }
+    }
+
+    if (includeFolds) buildFolds(engine, tree, text, language);
+}
+
+// Lazily builds the fold index (used when build(..., includeFolds=false) was
+// used for the first analysis frame). Fold queries only need the syntax tree,
+// no scope index, except for Markdown where folds derive from headings.
+void BreadcrumbTracker::buildFolds(const TsEngine& engine, const TsTree& tree, std::string_view text,
+                                   LanguageId language) {
+    if (impl_->foldsBuilt) return;
+    impl_->foldsBuilt = true;
+    if (impl_->jsonMode || !tree.valid() || language == LanguageId::PlainText) return;
+
+    if (language == LanguageId::Markdown) {
+        // A heading folds up to the next heading of the same or higher level.
+        std::uint32_t totalLines = countNewlinesBefore(text, text.size()) + 1;
+        for (std::size_t i = 0; i < impl_->scopes.size(); ++i) {
+            std::uint32_t end = totalLines > 0 ? totalLines - 1 : 0;
+            for (std::size_t j = i + 1; j < impl_->scopes.size(); ++j) {
+                if (impl_->scopes[j].level <= impl_->scopes[i].level) {
+                    end = impl_->scopes[j].startRow > 0 ? impl_->scopes[j].startRow - 1 : 0;
+                    break;
+                }
+            }
+            if (end > impl_->scopes[i].startRow) {
+                impl_->folds.push_back(FoldRegion{impl_->scopes[i].startRow, end});
+            }
+        }
+    } else {
+        // Folds: custom queries for C/C++/Lua, generated folds query otherwise.
+        const std::string_view foldQuery = foldQueryFor(language);
+        if (!foldQuery.empty()) {
+            const std::string cacheKey = "folds:" + std::string(TsEngine::grammarToken(language));
+            const std::vector<TsMatchSpan> matches =
+                engine.queryMatches(tree, text, language, cacheKey, foldQuery, 0, UINT32_MAX);
+            for (const TsMatchSpan& match : matches) {
+                for (const TsCaptureSpan& capture : match.captures) {
+                    if (capture.capture != "fold") continue;
+                    if (capture.endRow > capture.startRow) {
+                        impl_->folds.push_back(FoldRegion{capture.startRow, capture.endRow});
+                    }
+                }
+            }
+        } else if (language == LanguageId::CMake || language == LanguageId::PowerShell) {
+            const std::vector<TsCaptureSpan> captures =
+                engine.capturesAll(tree, text, language, TsQueryKind::Folds);
+            for (const TsCaptureSpan& capture : captures) {
+                if (capture.capture != "fold") continue;
+                if (capture.endRow > capture.startRow) {
+                    impl_->folds.push_back(FoldRegion{capture.startRow, capture.endRow});
+                }
+            }
+        }
+    }
+
+    // De-duplicate and sort fold regions (identical pairs collapse).
+    std::stable_sort(impl_->folds.begin(), impl_->folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine < b.endLine;
+    });
+    impl_->folds.erase(std::unique(impl_->folds.begin(), impl_->folds.end(),
+                                   [](const FoldRegion& a, const FoldRegion& b) {
+                                       return a.startLine == b.startLine && a.endLine == b.endLine;
+                                   }),
+                       impl_->folds.end());
+}
+
+void BreadcrumbTracker::buildJson(std::string_view text, LanguageId language) {
+    reset();
+    impl_->language = language;
+    impl_->jsonMode = true;
+    impl_->jsonStrict = language == LanguageId::Json;
+    impl_->built = true;
+    JsonScanner scanner(text, impl_->jsonStrict);
+    scanner.run();
+    impl_->scopes = std::move(scanner.scopes);
+    impl_->jsonDiagnostics = std::move(scanner.diagnostics);
+    impl_->folds = std::move(scanner.folds);
+    std::sort(impl_->folds.begin(), impl_->folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine < b.endLine;
+    });
+    impl_->foldsBuilt = true;
+    impl_->folds.erase(std::unique(impl_->folds.begin(), impl_->folds.end(),
+                                   [](const FoldRegion& a, const FoldRegion& b) {
+                                       return a.startLine == b.startLine && a.endLine == b.endLine;
+                                   }),
+                       impl_->folds.end());
+}
+
+std::vector<BreadcrumbNode> BreadcrumbTracker::breadcrumbsAt(Size byteOffset,
+                                                             std::string_view text) const {
+    std::vector<BreadcrumbNode> result;
+    if (!impl_->built) return result;
+    std::vector<std::int32_t> chain;
+    if (impl_->language == LanguageId::Markdown) {
+        chain = impl_->markdownChainAt(text, byteOffset);
+    } else {
+        chain = impl_->chainAt(byteOffset);
+    }
+    result.reserve(chain.size());
+    for (const std::int32_t index : chain) {
+        const Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+        BreadcrumbNode node;
+        node.label = scope.label;
+        node.kind = scope.kind;
+        node.range = rangeOf(scope);
+        result.push_back(std::move(node));
+    }
+    return result;
+}
+
+std::vector<OutlineNode> BreadcrumbTracker::outline() const {
+    std::vector<OutlineNode> result;
+    if (!impl_->built) return result;
+    result.reserve(impl_->scopes.size());
+    for (const Scope& scope : impl_->scopes) {
+        OutlineNode node;
+        node.label = scope.label;
+        node.kind = kindLabelForOutline(scope.kind);
+        node.range = rangeOf(scope);
+        std::uint32_t depth = 0;
+        std::int32_t parent = scope.parent;
+        std::size_t guard = 0;
+        while (parent >= 0 && guard <= impl_->scopes.size()) {
+            ++guard;
+            ++depth;
+            parent = impl_->scopes[static_cast<std::size_t>(parent)].parent;
+        }
+        node.depth = depth;
+        result.push_back(std::move(node));
+    }
+    return result;
+}
+
+std::string BreadcrumbTracker::scopePathAt(Size byteOffset, std::string_view text) const {
+    if (!impl_->built) return {};
+    std::vector<std::int32_t> chain;
+    if (impl_->language == LanguageId::Markdown) {
+        chain = impl_->markdownChainAt(text, byteOffset);
+    } else {
+        chain = impl_->chainAt(byteOffset);
+    }
+    const char* separator = "::";
+    if (impl_->language == LanguageId::Lua) separator = ".";
+    if (impl_->language == LanguageId::Markdown) separator = " / ";
+    std::string path;
+    for (const std::int32_t index : chain) {
+        const Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+        if (!path.empty()) path += separator;
+        path += scope.label;
+    }
+    return path;
+}
+
+std::string BreadcrumbTracker::jsonPathAt(Size byteOffset) const {
+    if (!impl_->built || !impl_->jsonMode) return {};
+    const std::vector<std::int32_t> chain = impl_->chainAt(byteOffset);
+    std::string path;
+    for (const std::int32_t index : chain) {
+        const Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+        if (path.empty()) {
+            path = scope.label;
+            continue;
+        }
+        if (scope.arrayIndex) {
+            path += "[";
+            path += std::to_string(scope.index);
+            path += "]";
+        } else {
+            path += ".";
+            path += scope.label;
+        }
+    }
+    return path;
+}
+
+}  // namespace npide

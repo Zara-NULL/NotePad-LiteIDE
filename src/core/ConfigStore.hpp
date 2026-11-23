@@ -28,6 +28,13 @@ struct AppPaths {
     bool portable = false;
 
     static AppPaths resolve(const std::filesystem::path& exeDir);
+    // Like resolve(), but degrades gracefully when the standard locations are
+    // not writable (e.g. the process was started inside a restricted sandbox):
+    //   1) exe-dir portable directory, 2) %TEMP%\NotePad-LiteIDE-<pid>.
+    // `usedFallbackReason` receives a short machine readable reason when a
+    // fallback was used (empty when the primary layout works).
+    static AppPaths resolveWithFallback(const std::filesystem::path& exeDir,
+                                        std::string* usedFallbackReason);
     bool ensureDirectories(std::string* error) const;
 };
 

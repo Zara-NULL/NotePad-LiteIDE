@@ -52,3 +52,13 @@ npide_test_exe(npide_fuzz_smoke
 npide_test_exe(npide_bench
     PATTERNS "${NPIDE_TEST_DIR}/bench/*.cpp"
     LIBS npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain)
+
+# Minimal scripted LSP server used to validate the JSON-RPC client end-to-end
+# without requiring clangd/lua-language-server to be installed on the host.
+if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_lsp_server.cpp")
+    add_executable(npide_mock_lsp_server "${NPIDE_TEST_DIR}/mock/mock_lsp_server.cpp")
+    npide_apply_defaults(npide_mock_lsp_server)
+    npide_apply_security_flags(npide_mock_lsp_server)
+    target_include_directories(npide_mock_lsp_server PRIVATE "${NPIDE_SRC}")
+    add_test(NAME npide_mock_lsp_server COMMAND npide_mock_lsp_server --self-test)
+endif()

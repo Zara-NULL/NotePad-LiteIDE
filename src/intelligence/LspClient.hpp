@@ -14,6 +14,7 @@
 
 #include "core/ThreadPool.hpp"
 #include "intelligence/LspTypes.hpp"
+#include "intelligence/Types.hpp"
 
 namespace npide {
 

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+// NotePad-LiteIDE - user facing settings persisted through ConfigStore.
+#include "core/Settings.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
+
+#include "core/ConfigStore.hpp"
+#include "core/StringUtil.hpp"
+#include "core/Types.hpp"
+
+namespace npide {
+
+namespace {
+
+// These helpers only touch the ConfigStore when the stored value actually
+// differs from the desired one (SaveTo must not dirty an already-clean config).
+void SetIntIfChanged(ConfigStore& config, std::string_view key, int value) {
+    const int missingSentinel =
+        value == std::numeric_limits<int>::max() ? value - 1 : value + 1;
+    if (config.getInt(key, missingSentinel) != value) {
+        config.setInt(key, value);
+    }
+}
+
+void SetBoolIfChanged(ConfigStore& config, std::string_view key, bool value) {
+    if (config.getBool(key, !value) != value) {
+        config.setBool(key, value);
+    }
+}
+
+void SetDoubleIfChanged(ConfigStore& config, std::string_view key, double value) {
+    const double missingSentinel = std::numeric_limits<double>::quiet_NaN();
+    if (!(config.getDouble(key, missingSentinel) == value)) {
+        config.setDouble(key, value);
+    }
+}
+
+void SetStringIfChanged(ConfigStore& config, std::string_view key, std::string_view value) {
+    static constexpr std::string_view kMissingSentinel = "\x01npide-missing\x01";
+    const std::string_view missing =
+        value == kMissingSentinel ? std::string_view{} : kMissingSentinel;
+    if (config.getString(key, missing) != value) {
+        config.setString(key, value);
+    }
+}
+
+}  // namespace
+
+const char* ToString(ThemeMode mode) {
+    switch (mode) {
+        case ThemeMode::System:
+            return "system";
+        case ThemeMode::Light:
+            return "light";
+        case ThemeMode::Dark:
+            return "dark";
+    }
+    return "system";
+}
+
+ThemeMode ThemeModeFromName(std::string_view name) {
+    const std::string lowered = str::ToLowerAscii(str::Trim(name));
+    if (lowered == "light") {
+        return ThemeMode::Light;
+    }
+    if (lowered == "dark") {
+        return ThemeMode::Dark;
+    }
+    return ThemeMode::System;
+}
+
+AppSettings AppSettings::FromConfig(const ConfigStore& config) {
+    AppSettings settings;
+    const EditorSettings& defaults = settings.editor;
+
+    settings.theme = ThemeModeFromName(config.getString("appearance.theme", "system"));
+    settings.codeTheme = config.getString("appearance.codeTheme", settings.codeTheme);
+
+    settings.editor.fontFamily = config.getString("editor.fontFamily", defaults.fontFamily);
+    settings.editor.fallbackFontFamily =
+        config.getString("editor.fallbackFontFamily", defaults.fallbackFontFamily);
+    settings.editor.fontSize = static_cast<float>(
+        config.getDouble("editor.fontSize", static_cast<double>(defaults.fontSize)));
+    settings.editor.wordWrap = config.getBool("editor.wordWrap", defaults.wordWrap);
+    settings.editor.tabSize =
+        Clamp(config.getInt("editor.tabSize", defaults.tabSize), 1, 16);
+    settings.editor.insertSpaces = config.getBool("editor.insertSpaces", defaults.insertSpaces);
+    settings.editor.showLineNumbers =
+        config.getBool("editor.showLineNumbers", defaults.showLineNumbers);
+    settings.editor.showWhitespace =
+        config.getBool("editor.showWhitespace", defaults.showWhitespace);
+    settings.editor.showIndentGuides =
+        config.getBool("editor.showIndentGuides", defaults.showIndentGuides);
+    settings.editor.ligatures = config.getBool("editor.ligatures", defaults.ligatures);
+    settings.editor.rainbowBrackets =
+        config.getBool("editor.rainbowBrackets", defaults.rainbowBrackets);
+    settings.editor.highlightCurrentLine =
+        config.getBool("editor.highlightCurrentLine", defaults.highlightCurrentLine);
+    settings.editor.autoCloseBrackets =
+        config.getBool("editor.autoCloseBrackets", defaults.autoCloseBrackets);
+    settings.editor.smartIndent = config.getBool("editor.smartIndent", defaults.smartIndent);
+    settings.editor.trimTrailingWhitespaceOnSave =
+        config.getBool("editor.trimTrailingWhitespaceOnSave",
+                       defaults.trimTrailingWhitespaceOnSave);
+    settings.editor.highlightMatchingBrackets =
+        config.getBool("editor.highlightMatchingBrackets", defaults.highlightMatchingBrackets);
+    settings.editor.smoothScrolling =
+        config.getBool("editor.smoothScrolling", defaults.smoothScrolling);
+    settings.editor.scrollSensitivity =
+        config.getDouble("editor.scrollSensitivity", defaults.scrollSensitivity);
+
+    settings.restoreSession = config.getBool("app.restoreSession", settings.restoreSession);
+    settings.showBreadcrumb = config.getBool("app.showBreadcrumb", settings.showBreadcrumb);
+    settings.showStatusBar = config.getBool("app.showStatusBar", settings.showStatusBar);
+    settings.showFileTree = config.getBool("app.showFileTree", settings.showFileTree);
+    settings.autoDetectProject =
+        config.getBool("app.autoDetectProject", settings.autoDetectProject);
+    settings.enableLsp = config.getBool("app.enableLsp", settings.enableLsp);
+    settings.enableWorkspaceIndex =
+        config.getBool("app.enableWorkspaceIndex", settings.enableWorkspaceIndex);
+    settings.confirmExitWithUnsaved =
+        config.getBool("app.confirmExitWithUnsaved", settings.confirmExitWithUnsaved);
+    settings.uiScalePercent = Clamp(config.getInt("app.uiScalePercent", 100), 50, 400);
+    settings.defaultEncoding = config.getString("app.defaultEncoding", settings.defaultEncoding);
+    settings.defaultLineEnding =
+        config.getString("app.defaultLineEnding", settings.defaultLineEnding);
+    settings.recentFilesMax = Clamp(config.getInt("app.recentFilesMax", 15), 1, 1000);
+    return settings;
+}
+
+void AppSettings::SaveTo(ConfigStore& config) const {
+    SetStringIfChanged(config, "appearance.theme", ToString(theme));
+    SetStringIfChanged(config, "appearance.codeTheme", codeTheme);
+
+    SetStringIfChanged(config, "editor.fontFamily", editor.fontFamily);
+    SetStringIfChanged(config, "editor.fallbackFontFamily", editor.fallbackFontFamily);
+    SetDoubleIfChanged(config, "editor.fontSize", static_cast<double>(editor.fontSize));
+    SetBoolIfChanged(config, "editor.wordWrap", editor.wordWrap);
+    SetIntIfChanged(config, "editor.tabSize", editor.tabSize);
+    SetBoolIfChanged(config, "editor.insertSpaces", editor.insertSpaces);
+    SetBoolIfChanged(config, "editor.showLineNumbers", editor.showLineNumbers);
+    SetBoolIfChanged(config, "editor.showWhitespace", editor.showWhitespace);
+    SetBoolIfChanged(config, "editor.showIndentGuides", editor.showIndentGuides);
+    SetBoolIfChanged(config, "editor.ligatures", editor.ligatures);
+    SetBoolIfChanged(config, "editor.rainbowBrackets", editor.rainbowBrackets);
+    SetBoolIfChanged(config, "editor.highlightCurrentLine", editor.highlightCurrentLine);
+    SetBoolIfChanged(config, "editor.autoCloseBrackets", editor.autoCloseBrackets);
+    SetBoolIfChanged(config, "editor.smartIndent", editor.smartIndent);
+    SetBoolIfChanged(config, "editor.trimTrailingWhitespaceOnSave",
+                     editor.trimTrailingWhitespaceOnSave);
+    SetBoolIfChanged(config, "editor.highlightMatchingBrackets",
+                     editor.highlightMatchingBrackets);
+    SetBoolIfChanged(config, "editor.smoothScrolling", editor.smoothScrolling);
+    SetDoubleIfChanged(config, "editor.scrollSensitivity", editor.scrollSensitivity);
+
+    SetBoolIfChanged(config, "app.restoreSession", restoreSession);
+    SetBoolIfChanged(config, "app.showBreadcrumb", showBreadcrumb);
+    SetBoolIfChanged(config, "app.showStatusBar", showStatusBar);
+    SetBoolIfChanged(config, "app.showFileTree", showFileTree);
+    SetBoolIfChanged(config, "app.autoDetectProject", autoDetectProject);
+    SetBoolIfChanged(config, "app.enableLsp", enableLsp);
+    SetBoolIfChanged(config, "app.enableWorkspaceIndex", enableWorkspaceIndex);
+    SetBoolIfChanged(config, "app.confirmExitWithUnsaved", confirmExitWithUnsaved);
+    SetIntIfChanged(config, "app.uiScalePercent", uiScalePercent);
+    SetStringIfChanged(config, "app.defaultEncoding", defaultEncoding);
+    SetStringIfChanged(config, "app.defaultLineEnding", defaultLineEnding);
+    SetIntIfChanged(config, "app.recentFilesMax", recentFilesMax);
+}
+
+}  // namespace npide

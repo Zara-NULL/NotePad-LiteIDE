@@ -124,6 +124,11 @@ public:
 private:
     TextDocument();
     struct Impl;
+
+    // Appended during implementation (internal helper, no public contract
+    // change): fans a DocumentChange out to every registered listener.
+    void notifyChange(const DocumentChange& change);
+
     std::unique_ptr<Impl> impl_;
 };
 

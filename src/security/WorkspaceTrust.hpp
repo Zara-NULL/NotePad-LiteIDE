@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "core/ConfigStore.hpp"  // AppPaths member requires the complete type
+
 namespace npide {
 
 struct AppPaths;

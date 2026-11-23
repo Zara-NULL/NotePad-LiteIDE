@@ -68,6 +68,9 @@ public:
     // JSONC helper: removes trailing commas / fixes an unclosed brace.
     std::vector<QuickFix> jsonFixes(std::string_view text,
                                     const std::vector<Diagnostic>& diagnostics) const;
+
+private:
+    AutoFixSettings settings_;
 };
 
 }  // namespace npide

@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MIT
+// Main application window: custom Mica chrome + tab strip + menu bar +
+// breadcrumb + editor viewport + file tree + build panel + status bar, and the
+// command/keyboard router that glues the UI to the editor / intelligence /
+// toolchain services.
+#pragma once
+
+#include <windows.h>
+
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "app/CommandLine.hpp"
+#include "core/Settings.hpp"
+#include "editor/SearchEngine.hpp"
+#include "intelligence/Types.hpp"
+#include "platform/ImeBridge.hpp"
+#include "toolchain/ToolchainTypes.hpp"
+#include "ui/BreadcrumbBar.hpp"
+#include "ui/BuildPanel.hpp"
+#include "ui/CommandController.hpp"
+#include "ui/D2DContext.hpp"
+#include "ui/EditorViewport.hpp"
+#include "ui/FileTreePanel.hpp"
+#include "ui/FindReplaceBar.hpp"
+#include "ui/FontManager.hpp"
+#include "ui/ImageAssets.hpp"
+#include "ui/IntelliSensePopup.hpp"
+#include "ui/MenuBar.hpp"
+#include "ui/QuickJumpPopup.hpp"
+#include "ui/Services.hpp"
+#include "ui/StatusBar.hpp"
+#include "ui/TabBar.hpp"
+#include "ui/ThemeManager.hpp"
+#include "ui/ToolchainDialog.hpp"
+#include "ui/UiTypes.hpp"
+#include "ui/WindowChrome.hpp"
+
+namespace npide {
+struct ProbeReport;
+struct QuickFix;
+class TextDocument;
+class DocumentAnalyzer;
+class AutoFixEngine;
+class DiagnosticBus;
+}  // namespace npide
+
+namespace npide::ui {
+
+class MainWindow {
+public:
+    MainWindow(HINSTANCE instance, const app::CommandLineOptions& options, UiServices* services);
+    ~MainWindow();
+
+    MainWindow(const MainWindow&) = delete;
+    MainWindow& operator=(const MainWindow&) = delete;
+
+    int run(int showCommand);
+    HWND hwnd() const { return hwnd_; }
+
+private:
+    struct TabState {
+        std::shared_ptr<TextDocument> document;
+        std::unique_ptr<DocumentAnalyzer> analyzer;
+        std::unique_ptr<AutoFixEngine> autoFix;
+        Caret caret;
+        float scrollY = 0.0f;
+        bool externalChange = false;
+        bool externalDeleted = false;
+        bool readOnlyLarge = false;
+    };
+
+    struct BuildEvent {
+        enum class Kind { OutputLine, Diagnostic, Finished, RunFinished } kind = Kind::OutputLine;
+        std::string text;
+        bool isStderr = false;
+        int exitCode = 0;
+        bool cancelled = false;
+        bool timedOut = false;
+        std::string file;
+        int line = 0;
+        int column = 0;
+        int severity = 0;
+        std::string code;
+        std::string message;
+        std::string banner;
+        std::uint64_t durationMs = 0;
+        std::vector<ProblemRow> problems;
+    };
+
+    // ---- window plumbing ------------------------------------------------
+    static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    bool registerWindowClass();
+    bool createWindow();
+    void initializeSubsystems();
+    void shutdown();
+    void createAnalyzers();
+
+    // ---- layout / painting -----------------------------------------------
+    void computeLayout();
+    void paint();
+    void invalidateAll();
+    void invalidateEditor();
+    void relayoutAndPaint();
+    void updateWindowTitle();
+    void applyTheme();
+    void restoreWindowPlacement();
+    void saveWindowPlacement();
+
+    // ---- events ------------------------------------------------------------
+    void onSize();
+    void onDpiChanged(UINT dpi, const RECT* suggested);
+    void onKeyDown(WPARAM virtualKey);
+    void onChar(wchar_t character);
+    void onMouseDown(PointF point, MouseButton button, int clickCount);
+    void onMouseMove(PointF point, bool dragging);
+    void onMouseUp(PointF point, MouseButton button);
+    void onMouseWheel(PointF point, float delta);
+    void onTimer(UINT_PTR timerId);
+    void onSettingChange();
+    void onImeStartComposition();
+    void onImeComposition(WPARAM wParam, LPARAM lParam);
+    void onImeEndComposition();
+    void onQueuedTasks();
+    void queueUiTask(std::function<void()> task);
+    void flushUiTasks();
+
+    // ---- document / tab management ---------------------------------------
+    void newDocument(const std::string& initialText = {});
+    void openFile(const std::filesystem::path& path, const std::optional<Position>& position);
+    void openFolder(const std::filesystem::path& path);
+    void activateTab(int index);
+    void closeTab(int index, bool force);
+    void closeActiveTab();
+    void saveActive();
+    void saveActiveAs();
+    bool saveTab(int index);
+    int findTabForPath(const std::filesystem::path& path) const;
+    void updateTabStrip();
+    void storeActiveEditorState();
+    void loadActiveEditorState();
+    bool closeAllTabsForExit();
+    int activeTabIndex() const { return activeTab_; }
+    TabState* activeTab();
+
+    // ---- session / drafts ------------------------------------------------
+    void restoreSession();
+    void saveSessionState();
+    void scheduleDraftSave();
+    void flushDrafts();
+
+    // ---- external changes ------------------------------------------------
+    void pollExternalChanges();
+    void scheduleExternalPoll();
+    void watchActiveDocument();
+
+    // ---- commands / menus --------------------------------------------------
+    void buildMenus();
+    void bindCommands();
+    void updateCommandStates();
+    void executeCommand(Command command);
+    void openMenuBarMenu(int index);
+    void showCommandPalette();
+
+    // ---- panels / view ------------------------------------------------------
+    void toggleSidebar();
+    void toggleBuildPanel();
+    void toggleFocusMode();
+    void toggleBreadcrumb();
+    void setThemeMode(ThemeMode mode);
+    void cycleTheme();
+    void zoomBy(int steps);
+    void updateStatusBar();
+    void onStatusRegionClick(int region);
+    void setTransientMessage(std::string message);
+    void refreshFileTree();
+
+    // ---- workspace trust -----------------------------------------------------
+    void updateTrustBanner();
+    void trustWorkspace();
+    bool workspaceTrusted() const;
+    void scanProjectForFile(const std::filesystem::path& file);
+
+    // ---- breadcrumb -----------------------------------------------------------
+    void rebuildBreadcrumbs();
+    void onBreadcrumbPathClicked(int pathIndex);
+    void onBreadcrumbSymbolClicked(int symbolIndex);
+    void showOutlinePopup();
+    void showQuickOpenPopup();
+    void showWorkspaceSymbolPopup();
+    void showQuickFixMenu();
+    void showGoToLinePrompt();
+    std::vector<PopupItem> buildPathPopupItems(int pathIndex);
+    std::vector<PopupItem> buildOutlineItems();
+
+    // ---- find / replace -------------------------------------------------------
+    void showFindBar(bool replaceMode);
+    void hideFindBar();
+    void onFindPatternChanged(std::string_view pattern, const SearchOptions& options);
+    void performFind(bool forward, bool fromStart);
+    void replaceCurrentMatch();
+    void replaceAllMatches();
+    void updateFindHighlights();
+
+    // ---- completion -------------------------------------------------------------
+    void triggerCompletion(Size offset, bool explicitRequest);
+    void hideCompletion();
+    void acceptCompletion(const CompletionItem& item);
+
+    // ---- diagnostics -------------------------------------------------------------
+    std::vector<Diagnostic> activeDiagnostics();
+    void publishBuildDiagnostics(std::vector<ProblemRow> problems);
+    void publishSyntaxDiagnostics();
+
+    // ---- build -------------------------------------------------------------------
+    void startBuild(bool runAfter);
+    void stopBuild();
+    void onBuildEventQueueMessage();
+    void queueBuildEvent(BuildEvent event);
+    void refreshToolchain(bool force);
+    void openToolchainDialog();
+    void onToolchainProbeFinished(const ProbeReport& report);
+
+    // ---- navigation ---------------------------------------------------------------
+    void goToDefinition();
+    void findReferences();
+    void openLocation(const std::string& file, int line, int column);
+    void openDocumentAt(const std::filesystem::path& file, Position position);
+    void navigateBack();
+    void navigateForward();
+
+    // ---- editor callbacks -----------------------------------------------------------
+    void onEditorDocumentEdited();
+    void onEditorCaretChanged();
+    void onEditorSelectionChanged();
+    void onEditorScrollChanged();
+    void onEditorCompletionRequested(Size offset, bool explicitRequest);
+    void onEditorContextMenu(PointF clientPoint, bool fromKeyboard);
+    void updateEditorForActiveTab();
+    void notifyLspDocumentOpen(TabState& tab);
+
+    // ---- misc ------------------------------------------------------------------------
+    void showAbout();
+    void showShortcuts();
+    void beginSmoke();
+    void finishBenchmark();
+    void saveSettings();
+    void updateRecentFiles(const std::filesystem::path& file);
+    void openRecentFile(int index);
+    std::string displayTitleForTab(int index) const;
+    std::string buildToolchainStatusText();
+    void refreshToolchainCapsule();
+    LRESULT hitTestNc(POINT screenPoint);
+    void handleCaptionClick(PointF point);
+    void drawCaptionButtons(D2DContext& context);
+    void drawTrustBanner(D2DContext& context);
+    void drawExternalChangeBanner(D2DContext& context);
+    void handleTrustBannerClick(PointF point);
+    void handleExternalBannerClick(PointF point);
+    void handleCaptionButton(PointF point);
+    static int MixDpi(int value, UINT dpi);
+    float scale() const;
+
+    // ---- members ---------------------------------------------------------------
+    HINSTANCE instance_ = nullptr;
+    UiServices* services_ = nullptr;
+    app::CommandLineOptions options_;
+    HWND hwnd_ = nullptr;
+    bool quitting_ = false;
+    UINT dpi_ = 96;
+    int exitCode_ = 0;
+
+    WindowChrome chrome_;
+    D2DContext d2d_;
+    FontManager fonts_;
+    ThemeManager theme_;
+    ImageAssets icons_;
+    CommandController commands_;
+
+    TabBar tabBar_;
+    MenuBar menuBar_;
+    EditorViewport editor_;
+    StatusBar statusBar_;
+    BreadcrumbBar breadcrumb_;
+    FileTreePanel fileTree_;
+    BuildPanel buildPanel_;
+    QuickJumpPopup quickJump_;
+    IntelliSensePopup intelliSense_;
+    FindReplaceBar findBar_;
+    ToolchainDialog toolchainDialog_;
+
+    std::vector<TabState> tabs_;
+    int activeTab_ = -1;
+    std::filesystem::path workspaceRoot_;
+    std::string projectBuildSystem_;
+    bool projectScanned_ = false;
+
+    // Layout.
+    RectF titleBarRect_;
+    RectF menuRect_;
+    RectF bannerRect_;
+    RectF breadcrumbRect_;
+    RectF sidebarRect_;
+    RectF editorRect_;
+    RectF buildPanelRect_;
+    RectF statusRect_;
+    RectF captionButtonsRect_;
+    bool sidebarVisible_ = false;
+    bool buildPanelVisible_ = false;
+    bool breadcrumbVisible_ = true;
+    bool focusMode_ = false;
+    bool trustBannerVisible_ = false;
+    bool externalBannerVisible_ = false;
+    std::string externalBannerFile_;
+    bool hasExternalBanner_ = false;
+    bool cursorText_ = false;
+
+    // Find.
+    SearchEngine findEngine_;
+    std::vector<SearchMatch> findMatches_;
+    Size findCurrentMatch_ = 0;
+    bool findVisible_ = false;
+    bool findReplaceMode_ = false;
+
+    // Build.
+    bool building_ = false;
+    bool buildRunAfter_ = false;
+    std::filesystem::path lastBuiltExecutable_;
+    std::shared_ptr<const ToolchainSnapshot> toolchainSnapshot_;
+    bool toolchainRefreshing_ = false;
+    std::string activeToolchainId_;
+    std::string customBuildFlags_;
+    bool lastBuildOk_ = false;
+
+    // Async UI task queue (build callbacks / probe / LSP callbacks land here).
+    std::mutex taskMutex_;
+    std::vector<std::function<void()>> pendingTasks_;
+    std::mutex buildEventMutex_;
+    std::vector<BuildEvent> buildEvents_;
+
+    // Timers.
+    UINT_PTR caretTimer_ = 0;
+    UINT_PTR draftTimer_ = 0;
+    UINT_PTR externalTimer_ = 0;
+    UINT_PTR breadcrumbTimer_ = 0;
+    UINT_PTR smokeTimer_ = 0;
+    UINT_PTR messageTimer_ = 0;
+    bool draftPending_ = false;
+    bool breadcrumbPending_ = false;
+
+    // IME.
+    ImeBridge imeBridge_;
+
+    // Workspace search results.
+    bool workspaceSearching_ = false;
+    // Documents already handed to the LSP server (avoid duplicate didOpen).
+    std::set<std::string> lspOpenedFiles_;
+    std::size_t lspServerCount_ = 0;
+
+    // Navigation history.
+    std::vector<std::pair<std::string, Position>> navigationHistory_;
+    std::size_t navigationIndex_ = 0;
+    bool navigating_ = false;
+
+    // Smoke / benchmark.
+    LONGLONG qpcFrequency_ = 0;
+    LONGLONG qpcStart_ = 0;
+    LONGLONG qpcFirstPaint_ = 0;
+    ULONGLONG smokeDeadline_ = 0;
+    int smokeFrameCount_ = 0;
+    bool benchmarkReporting_ = false;
+    bool firstPaintRecorded_ = false;
+    bool targetsRestoredFromSession_ = false;
+    bool trackingMouse_ = false;
+    bool suppressEditorCallbacks_ = false;
+
+    // Client size in DIPs (pixels / dpi scale).
+    float clientWidthDip_ = 0.0f;
+    float clientHeightDip_ = 0.0f;
+
+    // Hover / pressed state for custom caption buttons (0 = none, 1 = min,
+    // 2 = max/restore, 3 = close) and banner buttons.
+    int hoverCaptionButton_ = 0;
+    RectF trustButtonRect_;
+    RectF reloadButtonRect_;
+    RectF keepButtonRect_;
+    PointF hoverPoint_{};
+};
+
+}  // namespace npide::ui

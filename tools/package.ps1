@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 # Release packaging: strict single-.exe build + portable green package (Q-05).
 # Produces dist/ with SHA256SUMS.txt, PE hardening report and SBOM copy.
 param(
@@ -57,10 +57,19 @@ if ($Dumpbin) {
 } else {
     $audit += "dumpbin.exe not found - audit skipped"
 }
-$ManifestCheck = & $Exe --version 2>&1 | Out-String
+$vi = (Get-Item $Exe).VersionInfo
 $audit += ""
-$audit += "== --version =="
-$audit += $ManifestCheck
+$audit += "== VERSIONINFO (no process launch) =="
+$audit += "FileVersion     : $($vi.FileVersion)"
+$audit += "ProductVersion  : $($vi.ProductVersion)"
+$audit += "CompanyName     : $($vi.CompanyName)"
+$audit += "FileDescription : $($vi.FileDescription)"
+$audit += "LegalCopyright  : $($vi.LegalCopyright)"
+$audit += "OriginalFilename: $($vi.OriginalFilename)"
+try {
+    $sig = Get-AuthenticodeSignature $Exe
+    $audit += "Authenticode    : $($sig.Status) ($($sig.SignerCertificate.Subject))"
+} catch { $audit += "Authenticode    : unavailable" }
 $audit | Set-Content -Path (Join-Path $Dist "PE-HARDENING-REPORT.txt") -Encoding UTF8
 
 # --- hashes + archives ---------------------------------------------------

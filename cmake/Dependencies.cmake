@@ -75,7 +75,6 @@ if(NPIDE_BUILD_TESTS)
     add_library(npide_catch2 STATIC "${NPIDE_TP}/catch2/amalgamated/catch_amalgamated.cpp")
     npide_mark_third_party(npide_catch2)
     target_include_directories(npide_catch2 PUBLIC "${NPIDE_TP}/catch2/amalgamated")
-    target_compile_definitions(npide_catch2 PUBLIC CATCH_CONFIG_DISABLE_EXCEPTIONS=0)
 endif()
 
 # ------------------------------------------------------------------------ PCRE2

@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: MIT
+// Static dependency scanning + virtual LSP project context (FR-17 / FR-19 /
+// SB-I04). Nothing here ever runs a compiler, CMake, Lua or Cargo; only text
+// files from the project root are parsed in-process.
+#include "intelligence/ContextDependencyResolver.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "core/LanguageId.hpp"
+#include "core/StringUtil.hpp"
+#include "intelligence/LanguageRegistry.hpp"
+#include "intelligence/ProjectRootSniffer.hpp"
+#include "security/Limits.hpp"
+
+#pragma warning(push)
+#pragma warning(disable : 4244 4267 4456 4458 4459 4611 4820)
+#include <nlohmann/json.hpp>
+#pragma warning(pop)
+
+namespace npide {
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::size_t kMaxStaticReadBytes = 8ull * 1024 * 1024;
+
+// _dupenv_s keeps the /W4 /sdl build warning free (no C4996 getenv).
+std::optional<std::string> environmentValue(const char* name) {
+    char* buffer = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&buffer, &length, name) != 0 || buffer == nullptr) return std::nullopt;
+    std::string value(buffer);
+    std::free(buffer);
+    if (value.empty()) return std::nullopt;
+    return value;
+}
+
+bool readTextFile(const fs::path& path, std::string* out) {
+    std::error_code error;
+    const auto size = fs::file_size(path, error);
+    if (error || size > kMaxStaticReadBytes) return false;
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return false;
+    out->assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool isRegularFile(const fs::path& path) {
+    std::error_code error;
+    return fs::is_regular_file(path, error);
+}
+
+bool isDirectory(const fs::path& path) {
+    std::error_code error;
+    return fs::is_directory(path, error);
+}
+
+std::string lowerAscii(std::string_view text) {
+    std::string result;
+    result.reserve(text.size());
+    for (char c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        result.push_back(c);
+    }
+    return result;
+}
+
+void addUniquePath(std::vector<fs::path>& paths, const fs::path& path) {
+    if (path.empty()) return;
+    const fs::path normalized = path.lexically_normal();
+    const std::string candidate = lowerAscii(normalized.generic_string());
+    for (const fs::path& existing : paths) {
+        if (lowerAscii(existing.generic_string()) == candidate) return;
+    }
+    paths.push_back(normalized);
+}
+
+// Splits a CMake argument list respecting quoted strings.
+std::vector<std::string> splitCMakeArguments(std::string_view content) {
+    std::vector<std::string> arguments;
+    std::size_t i = 0;
+    while (i < content.size()) {
+        while (i < content.size() && (content[i] == ' ' || content[i] == '\t' || content[i] == '\n' ||
+                                      content[i] == '\r')) {
+            ++i;
+        }
+        if (i >= content.size()) break;
+        std::string token;
+        if (content[i] == '"') {
+            ++i;
+            while (i < content.size() && content[i] != '"') {
+                if (content[i] == '\\' && i + 1 < content.size()) ++i;
+                token.push_back(content[i]);
+                ++i;
+            }
+            if (i < content.size()) ++i;
+        } else {
+            while (i < content.size() && content[i] != ' ' && content[i] != '\t' && content[i] != '\n' &&
+                   content[i] != '\r') {
+                token.push_back(content[i]);
+                ++i;
+            }
+        }
+        if (!token.empty()) arguments.push_back(std::move(token));
+    }
+    return arguments;
+}
+
+std::string replaceAll(std::string text, std::string_view from, std::string_view to) {
+    return str::ReplaceAll(text, from, to);
+}
+
+// Finds `command(` occurrences and returns their argument text.
+std::vector<std::string> extractCMakeCommands(const std::string& content, std::string_view command) {
+    std::vector<std::string> result;
+    const std::string lowered = lowerAscii(content);
+    const std::string needle = std::string(command) + "(";
+    std::size_t search = 0;
+    while (true) {
+        const std::size_t found = lowered.find(needle, search);
+        if (found == std::string::npos) break;
+        const std::size_t open = found + needle.size() - 1;
+        std::size_t depth = 0;
+        std::size_t i = open;
+        bool inQuote = false;
+        for (; i < content.size(); ++i) {
+            const char c = content[i];
+            if (c == '"') {
+                inQuote = !inQuote;
+            } else if (!inQuote) {
+                if (c == '(') {
+                    ++depth;
+                } else if (c == ')') {
+                    --depth;
+                    if (depth == 0) break;
+                }
+            }
+        }
+        if (i >= content.size()) break;
+        result.push_back(content.substr(open + 1, i - open - 1));
+        search = i + 1;
+    }
+    return result;
+}
+
+constexpr const char* kIncludeDirectoriesKeywords[] = {
+    "include_directories", "target_include_directories",
+};
+
+std::string compilerExecutableFor(const std::string& compilerId, LanguageId language) {
+    const std::string lowered = lowerAscii(compilerId);
+    if (lowered.find("clang") != std::string::npos) {
+        return language == LanguageId::C ? "clang.exe" : "clang++.exe";
+    }
+    if (lowered.find("gcc") != std::string::npos || lowered.find("mingw") != std::string::npos) {
+        return language == LanguageId::C ? "gcc.exe" : "g++.exe";
+    }
+    return "cl.exe";
+}
+
+std::vector<std::string> defaultDefines() {
+    std::vector<std::string> defines;
+    defines.push_back("_WIN32");
+    defines.push_back("_MSC_VER=1941");
+    return defines;
+}
+
+}  // namespace
+
+ContextDependencyResolver::ContextDependencyResolver() {
+    // LUA_PATH style search patterns, statically parsed (never executed).
+    if (const std::optional<std::string> luaPath = environmentValue("LUA_PATH"); luaPath.has_value()) {
+        for (std::string_view entry : str::Split(*luaPath, ';')) {
+            std::string_view trimmed = str::Trim(entry);
+            if (trimmed.empty()) continue;
+            luaSearchPaths_.push_back(fs::path(std::string(trimmed)));
+        }
+    }
+    if (luaSearchPaths_.empty()) {
+        luaSearchPaths_.push_back(fs::path("?.lua"));
+        luaSearchPaths_.push_back(fs::path("?/init.lua"));
+    }
+}
+
+void ContextDependencyResolver::setProjectInfo(const ProjectInfo& project) {
+    project_ = project;
+    projectIncludeDirs_.clear();
+    if (project_.found) scanProjectIncludeDirectories(project_.root);
+}
+
+void ContextDependencyResolver::setToolchainContext(std::vector<std::filesystem::path> systemIncludeDirs,
+                                                    std::vector<std::string> defines, std::string cStandard,
+                                                    std::string cppStandard, std::string compilerId) {
+    systemIncludeDirs_ = std::move(systemIncludeDirs);
+    defines_ = std::move(defines);
+    cStandard_ = cStandard.empty() ? "c17" : std::move(cStandard);
+    cppStandard_ = cppStandard.empty() ? "c++20" : std::move(cppStandard);
+    compilerId_ = std::move(compilerId);
+}
+
+void ContextDependencyResolver::setLuaContext(std::vector<std::filesystem::path> luaSearchPaths,
+                                              std::string luaVersion) {
+    if (!luaSearchPaths.empty()) luaSearchPaths_ = std::move(luaSearchPaths);
+    luaVersion_ = std::move(luaVersion);
+}
+
+std::vector<IncludeReference> ContextDependencyResolver::scanIncludes(std::string_view text) const {
+    std::vector<IncludeReference> result;
+    std::size_t offset = 0;
+    Size line = 0;
+    while (offset <= text.size()) {
+        const std::size_t eol = text.find('\n', offset);
+        const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+        const std::string_view lineText = text.substr(offset, end - offset);
+        std::size_t i = 0;
+        while (i < lineText.size() && (lineText[i] == ' ' || lineText[i] == '\t')) ++i;
+        if (i < lineText.size() && lineText[i] == '#') {
+            std::size_t directiveStart = i + 1;
+            while (directiveStart < lineText.size() &&
+                   (lineText[directiveStart] == ' ' || lineText[directiveStart] == '\t')) {
+                ++directiveStart;
+            }
+            if (lineText.substr(directiveStart, 7) == "include") {
+                std::size_t cursor = directiveStart + 7;
+                while (cursor < lineText.size() && (lineText[cursor] == ' ' || lineText[cursor] == '\t')) {
+                    ++cursor;
+                }
+                if (cursor < lineText.size() && (lineText[cursor] == '"' || lineText[cursor] == '<')) {
+                    const char opener = lineText[cursor];
+                    const char closer = opener == '"' ? '"' : '>';
+                    const std::size_t close = lineText.find(closer, cursor + 1);
+                    if (close != std::string_view::npos && close > cursor + 1) {
+                        IncludeReference reference;
+                        reference.text = std::string(lineText.substr(cursor + 1, close - cursor - 1));
+                        reference.systemInclude = opener == '<';
+                        reference.line = line;
+                        reference.column = i;
+                        result.push_back(std::move(reference));
+                    }
+                }
+            }
+        }
+        (void)line;
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+        ++line;
+    }
+    return result;
+}
+
+std::vector<LuaModuleReference> ContextDependencyResolver::scanLuaModules(std::string_view text) const {
+    std::vector<LuaModuleReference> result;
+    std::size_t offset = 0;
+    Size line = 0;
+    while (offset <= text.size()) {
+        const std::size_t eol = text.find('\n', offset);
+        const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+        const std::string_view lineText = text.substr(offset, end - offset);
+        const auto extract = [&lineText, &result, line](std::string_view keyword) {
+            std::size_t search = 0;
+            while (true) {
+                const std::size_t found = lineText.find(keyword, search);
+                if (found == std::string_view::npos) break;
+                std::size_t cursor = found + keyword.size();
+                while (cursor < lineText.size() && (lineText[cursor] == ' ' || lineText[cursor] == '\t')) {
+                    ++cursor;
+                }
+                if (cursor < lineText.size() && lineText[cursor] == '(') ++cursor;
+                while (cursor < lineText.size() && (lineText[cursor] == ' ' || lineText[cursor] == '\t')) {
+                    ++cursor;
+                }
+                if (cursor < lineText.size() && (lineText[cursor] == '"' || lineText[cursor] == '\'')) {
+                    const char quote = lineText[cursor];
+                    const std::size_t close = lineText.find(quote, cursor + 1);
+                    if (close != std::string_view::npos && close > cursor + 1) {
+                        LuaModuleReference reference;
+                        reference.moduleName = std::string(lineText.substr(cursor + 1, close - cursor - 1));
+                        reference.line = line;
+                        result.push_back(std::move(reference));
+                    }
+                }
+                search = found + keyword.size();
+            }
+        };
+        extract("require");
+        extract("dofile");
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+        ++line;
+    }
+    return result;
+}
+
+std::optional<std::filesystem::path> ContextDependencyResolver::resolveInclude(
+    const IncludeReference& reference, const std::filesystem::path& currentFile) const {
+    if (reference.text.empty()) return std::nullopt;
+    const fs::path relative(reference.text);
+    std::vector<fs::path> directories;
+    if (!currentFile.empty()) directories.push_back(currentFile.parent_path());
+    for (const fs::path& directory : includeDirectoriesFor(currentFile)) directories.push_back(directory);
+    for (const fs::path& directory : systemIncludeDirs_) directories.push_back(directory);
+    for (const fs::path& directory : directories) {
+        if (directory.empty()) continue;
+        const fs::path candidate = relative.is_absolute() ? relative : directory / relative;
+        if (isRegularFile(candidate)) return candidate.lexically_normal();
+    }
+    if (relative.is_absolute() && isRegularFile(relative)) return relative.lexically_normal();
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> ContextDependencyResolver::resolveLuaModule(
+    std::string_view moduleName) const {
+    if (moduleName.empty()) return std::nullopt;
+    std::string module(moduleName);
+    if (str::EndsWithI(module, ".lua")) module.resize(module.size() - 4);
+    std::string relative = module;
+    std::replace(relative.begin(), relative.end(), '.', '/');
+    std::vector<fs::path> searchRoots;
+    if (project_.found) addUniquePath(searchRoots, project_.root);
+    for (const fs::path& entry : luaSearchPaths_) {
+        const std::string pattern = entry.generic_string();
+        if (pattern.find('?') == std::string::npos) {
+            addUniquePath(searchRoots, entry);
+        }
+    }
+    for (const fs::path& root : searchRoots) {
+        const fs::path direct = root / (relative + ".lua");
+        if (isRegularFile(direct)) return direct.lexically_normal();
+        const fs::path init = root / relative / "init.lua";
+        if (isRegularFile(init)) return init.lexically_normal();
+    }
+    for (const fs::path& entry : luaSearchPaths_) {
+        std::string pattern = entry.generic_string();
+        if (pattern.find('?') == std::string::npos) continue;
+        std::string expanded = replaceAll(pattern, "?", relative);
+        std::replace(expanded.begin(), expanded.end(), '\\', '/');
+        const fs::path candidate(expanded);
+        const fs::path absolute = candidate.is_absolute() ? candidate : (project_.found ? project_.root / candidate : candidate);
+        if (isRegularFile(absolute)) return absolute.lexically_normal();
+    }
+    return std::nullopt;
+}
+
+std::vector<std::filesystem::path> ContextDependencyResolver::includeDirectoriesFor(
+    const std::filesystem::path& currentFile) const {
+    std::vector<fs::path> directories;
+    if (!currentFile.empty()) addUniquePath(directories, currentFile.parent_path());
+    if (project_.found) {
+        addUniquePath(directories, project_.root);
+        addUniquePath(directories, project_.root / "include");
+        addUniquePath(directories, project_.root / "src");
+        addUniquePath(directories, project_.root / "inc");
+    }
+    for (const fs::path& directory : projectIncludeDirs_) addUniquePath(directories, directory);
+    return directories;
+}
+
+void ContextDependencyResolver::scanProjectIncludeDirectories(const std::filesystem::path& projectRoot) {
+    projectIncludeDirs_.clear();
+    if (projectRoot.empty() || !isDirectory(projectRoot)) return;
+    std::error_code error;
+    for (const char* candidate : {"CMakeLists.txt", "compile_commands.json"}) {
+        const fs::path path = projectRoot / candidate;
+        if (!isRegularFile(path)) continue;
+        if (std::string_view(candidate) == "compile_commands.json") {
+            scanCompileCommands(path);
+            continue;
+        }
+        std::string content;
+        if (!readTextFile(path, &content)) continue;
+        for (const char* command : kIncludeDirectoriesKeywords) {
+            for (const std::string& argumentsText : extractCMakeCommands(content, command)) {
+                for (std::string argument : splitCMakeArguments(argumentsText)) {
+                    argument = replaceAll(argument, "${CMAKE_CURRENT_SOURCE_DIR}", projectRoot.generic_string());
+                    argument = replaceAll(argument, "${PROJECT_SOURCE_DIR}", projectRoot.generic_string());
+                    argument = replaceAll(argument, "${CMAKE_SOURCE_DIR}", projectRoot.generic_string());
+                    argument = replaceAll(argument, "${CMAKE_CURRENT_LIST_DIR}", projectRoot.generic_string());
+                    if (argument.empty()) continue;
+                    const std::string lowered = lowerAscii(argument);
+                    if (lowered == "before" || lowered == "after" || lowered == "system" || lowered == "public" ||
+                        lowered == "private" || lowered == "interface" || lowered == "debug" ||
+                        lowered == "optimized" || lowered == "general") {
+                        continue;
+                    }
+                    if (argument.find("$<") != std::string::npos || argument.find("${") != std::string::npos) {
+                        continue;  // generator expressions / unresolved variables
+                    }
+                    fs::path directory(argument);
+                    if (directory.is_relative()) directory = projectRoot / directory;
+                    addUniquePath(projectIncludeDirs_, directory);
+                }
+            }
+        }
+    }
+    (void)error;
+}
+
+void ContextDependencyResolver::scanCompileCommands(const std::filesystem::path& compileCommandsJson) {
+    std::string content;
+    if (!readTextFile(compileCommandsJson, &content)) return;
+    const nlohmann::json document = nlohmann::json::parse(content, nullptr, false);
+    if (document.is_discarded() || !document.is_array()) return;
+    for (const nlohmann::json& entry : document) {
+        if (!entry.is_object()) continue;
+        const std::string directory = entry.value("directory", std::string());
+        std::vector<std::string> arguments;
+        if (entry.contains("arguments") && entry["arguments"].is_array()) {
+            for (const nlohmann::json& argument : entry["arguments"]) {
+                if (argument.is_string()) arguments.push_back(argument.get<std::string>());
+            }
+        } else if (entry.contains("command") && entry["command"].is_string()) {
+            arguments = splitCMakeArguments(entry["command"].get<std::string>());
+        }
+        std::vector<std::string> includes;
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            const std::string& argument = arguments[i];
+            std::string include;
+            if ((argument == "-I" || argument == "/I" || argument == "-isystem" || argument == "-imsvc") &&
+                i + 1 < arguments.size()) {
+                include = arguments[++i];
+            } else if (argument.size() > 2 && (argument.rfind("-I", 0) == 0)) {
+                include = argument.substr(2);
+            } else if (argument.size() > 2 && (argument.rfind("/I", 0) == 0)) {
+                include = argument.substr(2);
+            } else if (argument.rfind("-isystem", 0) == 0 && argument.size() > 9) {
+                include = argument.substr(9);
+            }
+            if (include.empty()) continue;
+            fs::path directoryPath(include);
+            if (directoryPath.is_relative() && !directory.empty()) directoryPath = fs::path(directory) / directoryPath;
+            addUniquePath(projectIncludeDirs_, directoryPath);
+        }
+    }
+}
+
+DependencyContext ContextDependencyResolver::buildDependencyContext(
+    const std::filesystem::path& currentFile, std::string_view /*text*/) const {
+    DependencyContext context;
+    context.projectRoot = project_.found ? project_.root : currentFile.parent_path();
+    context.buildSystem = ToString(project_.buildSystem);
+    context.cStandard = cStandard_;
+    context.cppStandard = cppStandard_;
+    context.preprocessorDefines = defines_;
+    for (const std::string& define : defaultDefines()) {
+        if (std::find(context.preprocessorDefines.begin(), context.preprocessorDefines.end(), define) ==
+            context.preprocessorDefines.end()) {
+            context.preprocessorDefines.push_back(define);
+        }
+    }
+    context.includeDirectories = includeDirectoriesFor(currentFile);
+    for (const fs::path& directory : systemIncludeDirs_) addUniquePath(context.includeDirectories, directory);
+
+    // Virtual compile_commands.json (FR-19): clangd consumes fallbackFlags and
+    // the generated JSON is also shown/tested as a virtual document.
+    const LanguageId language = LanguageRegistry::fromPath(currentFile.generic_string());
+    const std::string compiler = compilerExecutableFor(compilerId_, language);
+    nlohmann::json arguments = nlohmann::json::array();
+    arguments.push_back(compiler);
+    arguments.push_back(language == LanguageId::C ? ("-std=" + cStandard_) : ("-std=" + cppStandard_));
+    for (const std::string& define : context.preprocessorDefines) arguments.push_back("-D" + define);
+    for (const fs::path& directory : context.includeDirectories) arguments.push_back("-I" + directory.generic_string());
+    arguments.push_back("-c");
+    arguments.push_back(currentFile.generic_string());
+    nlohmann::json entry = nlohmann::json::object();
+    entry["directory"] = context.projectRoot.generic_string();
+    entry["file"] = currentFile.generic_string();
+    entry["arguments"] = std::move(arguments);
+    nlohmann::json database = nlohmann::json::array();
+    database.push_back(std::move(entry));
+    context.virtualCompileCommands = database.dump();
+
+    // Virtual .luarc.json: module search paths for lua-language-server.
+    nlohmann::json luaSearchPaths = nlohmann::json::array();
+    for (const fs::path& entryPath : luaSearchPaths_) {
+        std::string pattern = entryPath.generic_string();
+        const std::size_t question = pattern.find('?');
+        if (question != std::string::npos) pattern = pattern.substr(0, question);
+        while (pattern.size() > 1 && (pattern.back() == '/' || pattern.back() == '\\')) pattern.pop_back();
+        if (pattern.empty()) continue;
+        fs::path directory(pattern);
+        if (directory.is_relative() && project_.found) directory = project_.root / directory;
+        luaSearchPaths.push_back(directory.generic_string());
+    }
+    if (project_.found) {
+        bool hasProject = false;
+        for (const auto& existing : luaSearchPaths) {
+            if (existing.is_string() && existing.get<std::string>() == project_.root.generic_string()) hasProject = true;
+        }
+        if (!hasProject) luaSearchPaths.push_back(project_.root.generic_string());
+    }
+    nlohmann::json luarc = nlohmann::json::object();
+    luarc["runtime.version"] = luaVersion_.empty() ? std::string("Lua 5.4") : luaVersion_;
+    luarc["workspace.library"] = luaSearchPaths;
+    luarc["workspace.checkThirdParty"] = false;
+    luarc["diagnostics.globals"] = nlohmann::json::array();
+    context.virtualLuarc = luarc.dump(2);
+    context.luaSearchPaths.clear();
+    for (const auto& path : luaSearchPaths) {
+        if (path.is_string()) context.luaSearchPaths.push_back(fs::path(path.get<std::string>()));
+    }
+    context.luaVersion = luaVersion_;
+    return context;
+}
+
+}  // namespace npide

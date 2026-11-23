@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 # Security / privacy evidence collector for AC-13, SV-11, SV-12, SV-14.
 # Captures the host baseline, runs the application in smoke mode, captures the
 # host state again and diffs it. Also audits PE imports for network APIs.

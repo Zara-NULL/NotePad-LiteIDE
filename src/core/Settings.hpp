@@ -2,6 +2,7 @@
 // User-facing settings, persisted through ConfigStore.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace npide {

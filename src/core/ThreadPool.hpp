@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "core/Types.hpp"
+
 namespace npide {
 
 class ThreadPool {
@@ -32,23 +34,11 @@ public:
     template <typename F>
     auto submit(F&& fn) -> std::future<std::invoke_result_t<F>> {
         using Result = std::invoke_result_t<F>;
-        auto promise = std::make_shared<std::promise<Result>>();
-        std::future<Result> future = promise->get_future();
-        post([promise, fn = std::forward<F>(fn)]() mutable {
-            try {
-                if constexpr (std::is_void_v<Result>) {
-                    fn();
-                    promise->set_value();
-                } else {
-                    promise->set_value(fn());
-                }
-            } catch (...) {
-                try {
-                    promise->set_exception(std::current_exception());
-                } catch (...) {
-                }
-            }
-        });
+        // packaged_task already captures exceptions into the shared state, so
+        // no try/catch is needed here (keeps /GL codegen warning free).
+        auto task = std::make_shared<std::packaged_task<Result()>>(std::forward<F>(fn));
+        std::future<Result> future = task->get_future();
+        post([task]() { (*task)(); });
         return future;
     }
 

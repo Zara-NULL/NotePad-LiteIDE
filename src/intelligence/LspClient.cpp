@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: MIT
+// Minimal JSON-RPC 2.0 / LSP client over anonymous stdio pipes
+// (FR-08 / FR-13 / FR-18 / FR-19 / SB-I05 / RSK-05).
+// Security: only trusted L1/L2 executables are launched (LspManager filters),
+// the child is started through ProcessRunner (CreateProcessW + Job Object,
+// minimal environment, hidden window, cwd = server directory, never the user
+// workspace), stdin/stdout pipes only - this class never opens a network
+// socket and has no listening code path.
+#include "intelligence/LspClient.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "core/ConfigStore.hpp"
+#include "core/Encoding.hpp"
+#include "core/Log.hpp"
+#include "core/ThreadPool.hpp"
+#include "intelligence/LspProtocol.hpp"
+#include "intelligence/LspTypes.hpp"
+#include "platform/ProcessRunner.hpp"
+#include "security/Limits.hpp"
+
+#pragma warning(push)
+#pragma warning(disable : 4244 4267 4456 4458 4459 4611 4820)
+#include <nlohmann/json.hpp>
+#pragma warning(pop)
+
+namespace npide {
+namespace {
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+using json = nlohmann::json;
+
+constexpr int kLspContentModified = -32801;
+constexpr int kLspMethodNotFound = -32601;
+
+std::string pathToUtf8(const fs::path& path) {
+    const std::u8string encoded = path.u8string();
+    return std::string(encoded.begin(), encoded.end());
+}
+
+json positionJson(std::size_t line, std::size_t character) {
+    json value = json::object();
+    value["line"] = line;
+    value["character"] = character;
+    return value;
+}
+
+json rangeJson(const LspRange& range) {
+    json value = json::object();
+    value["start"] = positionJson(range.start.line, range.start.character);
+    value["end"] = positionJson(range.end.line, range.end.character);
+    return value;
+}
+
+std::vector<std::string> minimalEnvironmentKeys() {
+    return {"PATH",        "SystemRoot",  "windir",       "TEMP",       "TMP",
+            "USERPROFILE", "APPDATA",     "LOCALAPPDATA", "ProgramData", "ProgramFiles",
+            "ProgramFiles(x86)", "ProgramW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+            "PROCESSOR_IDENTIFIER", "SystemDrive"};
+}
+
+std::vector<std::pair<std::string, std::string>> minimalEnvironment() {
+    std::vector<std::pair<std::string, std::string>> result;
+    const std::vector<std::string> keys = minimalEnvironmentKeys();
+    for (const auto& entry : captureCurrentEnvironment()) {
+        if (std::find(keys.begin(), keys.end(), entry.first) != keys.end()) {
+            result.push_back(entry);
+        }
+    }
+    return result;
+}
+
+}  // namespace
+
+const char* ToString(LspServerState state) {
+    switch (state) {
+        case LspServerState::Stopped:
+            return "stopped";
+        case LspServerState::Starting:
+            return "starting";
+        case LspServerState::Ready:
+            return "ready";
+        case LspServerState::Failed:
+            return "failed";
+        case LspServerState::CircuitOpen:
+            return "circuit-open";
+        default:
+            return "stopped";
+    }
+}
+
+struct LspClient::Impl {
+    explicit Impl(ThreadPool& threadPool) : pool(threadPool) {}
+
+    ThreadPool& pool;
+    LspServerConfig config;
+    std::unique_ptr<ProcessRunner::AsyncJob> job;
+
+    mutable std::mutex writeMutex;
+    lsp::FrameDecoder decoder;
+
+    std::atomic<LspServerState> state{LspServerState::Stopped};
+    mutable std::mutex statusMutex;
+    std::string status = "未启动";
+
+    std::atomic<bool> stopping{false};
+    std::atomic<bool> circuitOpen{false};
+    mutable std::mutex crashMutex;
+    std::vector<Clock::time_point> crashTimes;
+
+    std::atomic<int> nextId{1};
+    int initializeId = 0;
+    mutable std::mutex pendingMutex;
+    std::map<int, RawResponseCallback> pending;
+
+    mutable std::mutex docsMutex;
+    std::map<std::string, std::string> documents;  // uri -> latest UTF-8 text
+
+    // didOpen / didChange arriving while the initialize handshake is still in
+    // flight must be delayed: per LSP spec no document notification may be sent
+    // before `initialized`. They are replayed once the server becomes Ready.
+    struct PendingOpen {
+        std::string languageId;
+        std::string text;
+        int version = 0;
+    };
+    std::map<std::string, PendingOpen> pendingOpens;  // guarded by docsMutex
+
+    mutable std::mutex callbackMutex;
+    DiagnosticsCallback diagnosticsCallback;
+    StateCallback stateCallback;
+
+    std::mutex legendMutex;
+    std::vector<std::string> semanticTokenLegend;
+
+    void setState(LspServerState newState, std::string message) {
+        state.store(newState);
+        StateCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(statusMutex);
+            status = std::move(message);
+        }
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex);
+            callback = stateCallback;
+        }
+        if (callback) callback(newState, statusText());
+    }
+
+    std::string statusText() const {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        return status;
+    }
+
+    void storeDocument(const std::string& uri, std::string_view text) {
+        std::lock_guard<std::mutex> lock(docsMutex);
+        documents[uri] = std::string(text);
+    }
+
+    std::string documentText(const std::string& uri) const {
+        std::lock_guard<std::mutex> lock(docsMutex);
+        const auto found = documents.find(uri);
+        return found == documents.end() ? std::string() : found->second;
+    }
+
+    void sendDidOpen(const std::string& uri, const PendingOpen& open) {
+        json params = json::object();
+        json document = json::object();
+        document["uri"] = uri;
+        document["languageId"] = open.languageId;
+        document["version"] = open.version;
+        document["text"] = open.text;
+        params["textDocument"] = std::move(document);
+        send(lsp::makeNotification("textDocument/didOpen", params.dump()));
+    }
+
+    void queueOpen(const std::string& uri, std::string languageId, std::string_view text, int version) {
+        std::lock_guard<std::mutex> lock(docsMutex);
+        PendingOpen& open = pendingOpens[uri];
+        open.languageId = std::move(languageId);
+        open.text = std::string(text);
+        open.version = version;
+    }
+
+    // Replays queued didOpen notifications once the initialize handshake has
+    // completed (called from the Ready transition, before user requests).
+    void flushPendingOpens() {
+        std::map<std::string, PendingOpen> queued;
+        {
+            std::lock_guard<std::mutex> lock(docsMutex);
+            queued.swap(pendingOpens);
+        }
+        for (const auto& entry : queued) sendDidOpen(entry.first, entry.second);
+    }
+
+    bool send(const std::string& jsonText) {
+        std::lock_guard<std::mutex> lock(writeMutex);
+        if (!job || !job->valid()) return false;
+        return job->writeStdin(lsp::encodeFrame(jsonText));
+    }
+
+    void requestRaw(const std::string& method, const std::string& paramsJson, RawResponseCallback callback) {
+        // Requests are only valid after `initialize` completed; queueing them
+        // would violate the protocol, so fail them fast instead of hanging.
+        if (state.load() != LspServerState::Ready) {
+            if (callback) callback(std::string(), false);
+            return;
+        }
+        const int id = nextId.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            pending[id] = std::move(callback);
+        }
+        if (!send(lsp::makeRequest(id, method, paramsJson))) {
+            RawResponseCallback failed;
+            {
+                std::lock_guard<std::mutex> lock(pendingMutex);
+                const auto found = pending.find(id);
+                if (found != pending.end()) {
+                    failed = std::move(found->second);
+                    pending.erase(found);
+                }
+            }
+            if (failed) failed(std::string(), false);
+        }
+    }
+
+    void failPending() {
+        std::map<int, RawResponseCallback> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            callbacks.swap(pending);
+        }
+        for (auto& entry : callbacks) {
+            if (entry.second) entry.second(std::string(), false);
+        }
+    }
+
+    void handleResponse(const lsp::Message& message) {
+        RawResponseCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            const auto found = pending.find(message.id);
+            if (found != pending.end()) {
+                callback = std::move(found->second);
+                pending.erase(found);
+            }
+        }
+        const bool ok = message.kind == lsp::MessageKind::Response;
+        if (message.id == initializeId) {
+            const LspServerState current = state.load();
+            if (current == LspServerState::Failed || current == LspServerState::Stopped ||
+                current == LspServerState::CircuitOpen) {
+                // The process already died / was stopped: a late initialize
+                // response must not resurrect the client.
+                return;
+            }
+            if (!ok) {
+                setState(LspServerState::Failed, "LSP initialize 失败：" + message.errorMessage);
+                failPending();
+                return;
+            }
+            const std::vector<std::string> legend = lsp::parseSemanticTokenLegend(message.result);
+            {
+                std::lock_guard<std::mutex> lock(legendMutex);
+                semanticTokenLegend = legend;
+            }
+            setState(LspServerState::Ready, std::string("就绪（") + config.languageToken + "）");
+            send(lsp::makeNotification("initialized", "{}"));
+            json settings = json::object();
+            if (!config.workspaceConfigurationJson.empty()) {
+                json parsed = json::parse(config.workspaceConfigurationJson, nullptr, false);
+                if (!parsed.is_discarded()) settings = std::move(parsed);
+            }
+            json didChangeConfiguration = json::object();
+            didChangeConfiguration["settings"] = settings;
+            send(lsp::makeNotification("workspace/didChangeConfiguration", didChangeConfiguration.dump()));
+            flushPendingOpens();
+            return;
+        }
+        if (callback) callback(ok ? message.result : std::string(), ok);
+    }
+
+    void handleServerRequest(const lsp::Message& message) {
+        if (message.method == "workspace/configuration") {
+            json settings = json::object();
+            if (!config.workspaceConfigurationJson.empty()) {
+                json parsed = json::parse(config.workspaceConfigurationJson, nullptr, false);
+                if (!parsed.is_discarded()) settings = std::move(parsed);
+            }
+            std::size_t items = 1;
+            const json params = json::parse(message.params, nullptr, false);
+            if (!params.is_discarded() && params.is_object() && params.contains("items") &&
+                params["items"].is_array()) {
+                items = params["items"].size();
+            }
+            json values = json::array();
+            for (std::size_t i = 0; i < items; ++i) values.push_back(settings);
+            send(lsp::makeResultResponse(message.id, values.dump()));
+            return;
+        }
+        if (message.method == "workspace/workspaceFolders") {
+            send(lsp::makeResultResponse(message.id, "null"));
+            return;
+        }
+        if (message.method == "client/registerCapability" || message.method == "client/unregisterCapability" ||
+            message.method == "window/workDoneProgress/create") {
+            send(lsp::makeResultResponse(message.id, "null"));
+            return;
+        }
+        send(lsp::makeErrorResponse(message.id, kLspMethodNotFound, "method not supported"));
+    }
+
+    void handleNotification(const lsp::Message& message) {
+        if (message.method == "textDocument/publishDiagnostics") {
+            std::string uri;
+            std::vector<LspDiagnostic> diagnostics;
+            lsp::parseDiagnosticsParams(message.params, &uri, &diagnostics);
+            DiagnosticsCallback callback;
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex);
+                callback = diagnosticsCallback;
+            }
+            if (callback && !uri.empty()) callback(uri, std::move(diagnostics));
+        }
+    }
+
+    void handleMessage(const std::string& body) {
+        const lsp::Message message = lsp::parseMessage(body);
+        switch (message.kind) {
+            case lsp::MessageKind::Response:
+            case lsp::MessageKind::ErrorResponse:
+                handleResponse(message);
+                break;
+            case lsp::MessageKind::ServerRequest:
+                handleServerRequest(message);
+                break;
+            case lsp::MessageKind::Notification:
+                handleNotification(message);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void onOutput(std::string_view chunk, bool isStderr) {
+        if (isStderr) return;
+        decoder.append(chunk);
+        std::string body;
+        while (decoder.next(body)) {
+            handleMessage(body);
+        }
+    }
+
+    void onExit(const ProcessResult& result) {
+        if (stopping.load()) {
+            setState(LspServerState::Stopped, "已停止");
+            failPending();
+            return;
+        }
+        int crashes = 0;
+        {
+            std::lock_guard<std::mutex> lock(crashMutex);
+            const auto now = Clock::now();
+            crashTimes.erase(std::remove_if(crashTimes.begin(), crashTimes.end(),
+                                            [now](const Clock::time_point& time) {
+                                                return now - time > std::chrono::milliseconds(
+                                                                         limits::kLspCrashCircuitWindowMs);
+                                            }),
+                             crashTimes.end());
+            crashTimes.push_back(now);
+            crashes = static_cast<int>(crashTimes.size());
+        }
+        failPending();
+        if (crashes >= limits::kLspCrashCircuitThreshold) {
+            circuitOpen.store(true);
+            setState(LspServerState::CircuitOpen,
+                     "LSP 在 60 秒内异常退出 " + std::to_string(crashes) + " 次，已熔断停止拉起");
+            return;
+        }
+        std::string reason = "LSP 进程退出";
+        if (!result.error.empty()) reason += "：" + result.error;
+        setState(LspServerState::Failed, reason);
+    }
+};
+
+LspClient::LspClient(ThreadPool& pool) : impl_(std::make_unique<Impl>(pool)) {}
+
+LspClient::~LspClient() { stop(); }
+
+bool LspClient::start(const LspServerConfig& config, std::string* error) {
+    if (impl_->circuitOpen.load()) {
+        // RSK-05: once 3 crashes were observed in the 60 s window the breaker
+        // stays open; the caller must fall back to the local Tree-sitter path.
+        if (error != nullptr) {
+            *error = "LSP 已熔断（60 秒内异常退出 3 次），拒绝再次拉起";
+        }
+        impl_->setState(LspServerState::CircuitOpen, impl_->statusText());
+        return false;
+    }
+    if (impl_->job) stop();
+    if (config.executable.empty()) {
+        if (error != nullptr) *error = "LSP 可执行文件为空";
+        return false;
+    }
+    std::error_code fileError;
+    if (!fs::is_regular_file(config.executable, fileError)) {
+        if (error != nullptr) *error = "LSP 可执行文件不存在：" + pathToUtf8(config.executable);
+        return false;
+    }
+    impl_->config = config;
+    impl_->stopping.store(false);
+    impl_->decoder.reset();
+
+    ProcessOptions options;
+    options.executable = pathToUtf8(config.executable);
+    options.arguments = config.arguments;
+    const fs::path workingDirectory = config.executable.parent_path();
+    options.workingDirectory = workingDirectory.empty() ? std::string() : pathToUtf8(workingDirectory);
+    options.environmentBlock = minimalEnvironment();
+    options.inheritParentEnvironment = false;
+    options.hideWindow = true;
+    options.interactiveStdin = true;
+    options.captureStdout = true;
+    options.captureStderr = true;
+    options.mergeStderrIntoStdout = false;
+    options.timeoutMs = 0;
+    options.memoryLimitMb =
+        config.memoryLimitMb == 0 ? limits::kLspMemorySoftLimitMb : static_cast<std::uint32_t>(config.memoryLimitMb);
+
+    impl_->setState(LspServerState::Starting, "启动中：" + config.languageToken);
+    impl_->job = ProcessRunner::start(
+        options,
+        [impl = impl_.get()](std::string_view chunk, bool isStderr) { impl->onOutput(chunk, isStderr); },
+        [impl = impl_.get()](const ProcessResult& result) { impl->onExit(result); }, impl_->pool);
+    if (!impl_->job || !impl_->job->valid()) {
+        impl_->job.reset();
+        impl_->setState(LspServerState::Failed, "LSP 进程启动失败");
+        if (error != nullptr) *error = "LSP 进程启动失败";
+        return false;
+    }
+
+    json initializationOptions = json::object();
+    if (!config.initializationOptionsJson.empty()) {
+        json parsed = json::parse(config.initializationOptionsJson, nullptr, false);
+        if (!parsed.is_discarded()) initializationOptions = std::move(parsed);
+    }
+    json params = json::object();
+    params["processId"] = nullptr;
+    json clientInfo = json::object();
+    clientInfo["name"] = "NotePad-LiteIDE";
+    clientInfo["version"] = NPIDE_VERSION_STRING;
+    params["clientInfo"] = std::move(clientInfo);
+    params["rootUri"] = config.rootUri;
+    params["initializationOptions"] = std::move(initializationOptions);
+    params["trace"] = "off";
+    json workspaceFolders = json::array();
+    if (!config.rootUri.empty()) {
+        json folder = json::object();
+        folder["uri"] = config.rootUri;
+        folder["name"] = "workspace";
+        workspaceFolders.push_back(std::move(folder));
+    }
+    params["workspaceFolders"] = std::move(workspaceFolders);
+
+    json capabilities = json::object();
+    json textDocument = json::object();
+    json synchronization = json::object();
+    synchronization["dynamicRegistration"] = false;
+    synchronization["didSave"] = true;
+    synchronization["willSave"] = false;
+    textDocument["synchronization"] = std::move(synchronization);
+    json completion = json::object();
+    json completionItem = json::object();
+    completionItem["snippetSupport"] = true;
+    completionItem["documentationFormat"] = json::array({"markdown", "plaintext"});
+    completion["completionItem"] = std::move(completionItem);
+    textDocument["completion"] = std::move(completion);
+    json hover = json::object();
+    hover["contentFormat"] = json::array({"markdown", "plaintext"});
+    textDocument["hover"] = std::move(hover);
+    textDocument["definition"] = json::object();
+    textDocument["signatureHelp"] = json::object();
+    json codeAction = json::object();
+    codeAction["codeActionLiteralSupport"] =
+        json::object({{"codeActionKind", json::object({{"valueSet", json::array()}})}});
+    textDocument["codeAction"] = std::move(codeAction);
+    json semanticTokens = json::object();
+    semanticTokens["requests"] = json::object({{"full", true}});
+    semanticTokens["tokenTypes"] = json::array();
+    semanticTokens["tokenModifiers"] = json::array();
+    semanticTokens["formats"] = json::array({"relative"});
+    textDocument["semanticTokens"] = std::move(semanticTokens);
+    json publishDiagnostics = json::object();
+    publishDiagnostics["relatedInformation"] = true;
+    textDocument["publishDiagnostics"] = std::move(publishDiagnostics);
+    capabilities["textDocument"] = std::move(textDocument);
+    json workspace = json::object();
+    workspace["configuration"] = true;
+    workspace["workspaceFolders"] = true;
+    capabilities["workspace"] = std::move(workspace);
+    params["capabilities"] = std::move(capabilities);
+
+    impl_->initializeId = impl_->nextId.fetch_add(1);
+    if (!impl_->send(lsp::makeRequest(impl_->initializeId, "initialize", params.dump()))) {
+        stop();
+        if (error != nullptr) *error = "无法写入 LSP 进程 stdin";
+        return false;
+    }
+    return true;
+}
+
+void LspClient::stop() {
+    impl_->stopping.store(true);
+    if (impl_->job) {
+        impl_->job->cancel();
+        impl_->job.reset();
+    }
+    impl_->failPending();
+    {
+        std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        impl_->pendingOpens.clear();
+    }
+    impl_->setState(LspServerState::Stopped, "已停止");
+}
+
+LspServerState LspClient::state() const { return impl_->state.load(); }
+
+std::string LspClient::statusText() const { return impl_->statusText(); }
+
+bool LspClient::ready() const { return impl_->state.load() == LspServerState::Ready; }
+
+void LspClient::setDiagnosticsCallback(DiagnosticsCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->callbackMutex);
+    impl_->diagnosticsCallback = std::move(callback);
+}
+
+void LspClient::setStateCallback(StateCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->callbackMutex);
+    impl_->stateCallback = std::move(callback);
+}
+
+void LspClient::didOpen(const std::string& uri, const std::string& languageId, std::string_view text,
+                        int version) {
+    impl_->storeDocument(uri, text);
+    if (impl_->state.load() != LspServerState::Ready) {
+        impl_->queueOpen(uri, languageId, text, version);
+        return;
+    }
+    Impl::PendingOpen open;
+    open.languageId = languageId;
+    open.text = std::string(text);
+    open.version = version;
+    impl_->sendDidOpen(uri, open);
+}
+
+void LspClient::didChange(const std::string& uri, std::string_view text, int version) {
+    impl_->storeDocument(uri, text);
+    if (impl_->state.load() != LspServerState::Ready) {
+        // Keep the queued full text in sync; no wire traffic before Ready.
+        std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        const auto found = impl_->pendingOpens.find(uri);
+        if (found != impl_->pendingOpens.end()) {
+            found->second.text = std::string(text);
+            found->second.version = version;
+        }
+        return;
+    }
+    json params = json::object();
+    json identifier = json::object();
+    identifier["uri"] = uri;
+    identifier["version"] = version;
+    params["textDocument"] = std::move(identifier);
+    json changes = json::array();
+    json change = json::object();
+    change["text"] = std::string(text);
+    changes.push_back(std::move(change));
+    params["contentChanges"] = std::move(changes);
+    impl_->send(lsp::makeNotification("textDocument/didChange", params.dump()));
+}
+
+void LspClient::didClose(const std::string& uri) {
+    {
+        std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        impl_->documents.erase(uri);
+        impl_->pendingOpens.erase(uri);
+    }
+    if (impl_->state.load() != LspServerState::Ready) return;
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    impl_->send(lsp::makeNotification("textDocument/didClose", params.dump()));
+}
+
+void LspClient::didSave(const std::string& uri) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    impl_->send(lsp::makeNotification("textDocument/didSave", params.dump()));
+}
+
+void LspClient::requestCompletion(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                                  CompletionCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    params["position"] = positionJson(line, utf16Char);
+    params["context"] = json::object({{"triggerKind", 1}});
+    impl_->requestRaw("textDocument/completion", params.dump(),
+                      [callback = std::move(callback)](const std::string& result, bool ok) {
+                          if (callback) callback(ok ? lsp::parseCompletionResult(result) : std::vector<LspCompletionEntry>{});
+                      });
+}
+
+void LspClient::requestDefinition(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                                  LocationsCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    params["position"] = positionJson(line, utf16Char);
+    impl_->requestRaw("textDocument/definition", params.dump(),
+                      [callback = std::move(callback)](const std::string& result, bool ok) {
+                          if (callback) callback(ok ? lsp::parseLocations(result) : std::vector<LspLocation>{});
+                      });
+}
+
+void LspClient::requestHover(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                             HoverCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    params["position"] = positionJson(line, utf16Char);
+    impl_->requestRaw("textDocument/hover", params.dump(),
+                      [callback = std::move(callback)](const std::string& result, bool ok) {
+                          if (callback) callback(ok ? lsp::parseHover(result) : LspHover{});
+                      });
+}
+
+void LspClient::requestSignatureHelp(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                                     SignatureCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    params["position"] = positionJson(line, utf16Char);
+    impl_->requestRaw("textDocument/signatureHelp", params.dump(),
+                      [callback = std::move(callback)](const std::string& result, bool ok) {
+                          if (callback) callback(ok ? lsp::parseSignatureHelp(result) : SignatureHelp{});
+                      });
+}
+
+void LspClient::requestCodeActions(const std::string& uri, const LspRange& range,
+                                   const std::vector<LspDiagnostic>& diagnostics,
+                                   CodeActionsCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    params["range"] = rangeJson(range);
+    json context = json::object();
+    json diagnosticsJson = json::array();
+    for (const LspDiagnostic& diagnostic : diagnostics) {
+        json item = json::object();
+        item["range"] = rangeJson(diagnostic.range);
+        item["severity"] = diagnostic.severity;
+        item["message"] = diagnostic.message;
+        if (!diagnostic.source.empty()) item["source"] = diagnostic.source;
+        if (!diagnostic.code.empty()) item["code"] = diagnostic.code;
+        diagnosticsJson.push_back(std::move(item));
+    }
+    context["diagnostics"] = std::move(diagnosticsJson);
+    params["context"] = std::move(context);
+    const std::string documentText = impl_->documentText(uri);
+    impl_->requestRaw(
+        "textDocument/codeAction", params.dump(),
+        [callback = std::move(callback), documentText](const std::string& result, bool ok) {
+            std::vector<LspCodeAction> actions;
+            if (ok) {
+                std::vector<std::size_t> lineStarts;
+                lineStarts.push_back(0);
+                for (std::size_t i = 0; i < documentText.size(); ++i) {
+                    if (documentText[i] == '\n') lineStarts.push_back(i + 1);
+                }
+                const auto positionToOffset = [&documentText, &lineStarts](const LspPosition& position,
+                                                                           std::size_t* offset) {
+                    if (position.line >= lineStarts.size()) return false;
+                    const std::size_t lineStart = lineStarts[position.line];
+                    std::size_t lineEnd = documentText.find('\n', lineStart);
+                    if (lineEnd == std::string::npos) lineEnd = documentText.size();
+                    const std::string_view lineText = std::string_view(documentText).substr(lineStart, lineEnd - lineStart);
+                    *offset = lineStart + Utf16ColumnToUtf8Column(lineText, position.character);
+                    return true;
+                };
+                for (const lsp::ProtocolCodeAction& action : lsp::parseCodeActions(result)) {
+                    LspCodeAction converted;
+                    converted.title = action.title;
+                    converted.kind = action.kind;
+                    converted.isPreferred = action.isPreferred;
+                    for (const auto& change : action.edits) {
+                        std::vector<TextEdit> edits;
+                        for (const lsp::ProtocolTextEdit& edit : change.second) {
+                            std::size_t start = 0;
+                            std::size_t end = 0;
+                            if (!positionToOffset(edit.range.start, &start)) continue;
+                            if (!positionToOffset(edit.range.end, &end)) continue;
+                            if (end < start) std::swap(start, end);
+                            TextEdit textEdit;
+                            textEdit.offset = start;
+                            textEdit.length = end - start;
+                            textEdit.text = edit.newText;
+                            edits.push_back(std::move(textEdit));
+                        }
+                        if (!edits.empty()) converted.edits.emplace_back(change.first, std::move(edits));
+                    }
+                    actions.push_back(std::move(converted));
+                }
+            }
+            if (callback) callback(std::move(actions));
+        });
+}
+
+void LspClient::requestSemanticTokens(const std::string& uri, SemanticTokensCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    std::vector<std::string> legend;
+    {
+        std::lock_guard<std::mutex> lock(impl_->legendMutex);
+        legend = impl_->semanticTokenLegend;
+    }
+    impl_->requestRaw("textDocument/semanticTokens/full", params.dump(),
+                      [callback = std::move(callback), legend](const std::string& result, bool ok) {
+                          if (callback) {
+                              callback(ok ? lsp::parseSemanticTokens(result, legend)
+                                          : std::vector<LspSemanticToken>{});
+                          }
+                      });
+}
+
+void LspClient::request(const std::string& method, const std::string& paramsJson,
+                        RawResponseCallback callback) {
+    impl_->requestRaw(method, paramsJson, std::move(callback));
+}
+
+int LspClient::crashCount() const {
+    std::lock_guard<std::mutex> lock(impl_->crashMutex);
+    return static_cast<int>(impl_->crashTimes.size());
+}
+
+bool LspClient::circuitOpen() const { return impl_->circuitOpen.load(); }
+
+}  // namespace npide

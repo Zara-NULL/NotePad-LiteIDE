@@ -1,0 +1,443 @@
+# NotePad-LiteIDE 架构说明书
+
+| 项 | 内容 |
+|---|---|
+| 文档编号 | `ARCH-NPIDE-001` |
+| 版本 / 日期 | `v1.0` · 2026-11-23 |
+| 对应基线 | `REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001` |
+| 代码规模（审计时） | `src/` 81 个 `.cpp` + 公共头；`third_party/` 全离线 vendor（tree-sitter 0.25.10 + 8 grammars、nlohmann/json、Catch2、PCRE2） |
+| 配套文档 | `docs/SEC-CODE-AUDIT.md`（安全红线静态审计）、`docs/LSP-VERIFICATION.md`（LSP mock 端到端验证）、`docs/SBOM.md`（依赖与许可证）、`docs/ACCEPTANCE.md`（验收矩阵）、`cmake/Dependencies.lock` |
+
+> 本文档描述 **已实现** 的物理架构、模块依赖、关键数据流、线程模型与安全边界。实现细节以源码为准；与需求/安全文档的偏差在 §12 列出。
+
+---
+
+## 1 设计目标与不可协商约束
+
+| 约束 | 来源 | 架构落点 |
+|---|---|---|
+| C++20 / 原生 Win32 / Direct2D-DirectWrite / 无托管运行时 | NFR-05/06 | `CMAKE_CXX_STANDARD 20`、`src/ui` D2D 渲染、`/MT` 静态 CRT |
+| 单 `.exe` 静态内嵌（含语法查询） | Q-05 | tree-sitter + 语法包静态链接；`cmake/GenerateQueries.cmake` 将 `.scm` 编译进二进制 |
+| 100% 离线、零遥测、LSP 仅 stdio | SB-P01 / RED-11 | 全仓库无网络 API；`LspClient` 仅匿名管道 |
+| 标准用户权限、系统零污染 | SB-O01/O03 / RED-02/03/12 | `app.manifest` `asInvoker`；无注册表/环境变量写入 |
+| 工作区零信任 + 编译器三级路径信任 | SB-I01 / SB-C01 / RED-04/07 | `WorkspaceTrust` 状态机 + `ToolchainTrustPolicy` L1/L2/L3 |
+| 所有外部执行经 `CreateProcessW` + Job Object，零 Shell | SB-C05/C06 / RED-05/06 | 唯一执行器 `platform::ProcessRunner` |
+| 大文件/畸形输入抗 DoS | SB-D03 / RED-09 | `security::limits` 阈值 + 各层降级/熔断 |
+| 非 UI 层禁止依赖 UI/绘制 | NFR-09 | `cmake/BoundaryCheck.cmake` configure 期强制 |
+
+---
+
+## 2 分层架构
+
+```mermaid
+flowchart TB
+    subgraph App["应用层 src/app"]
+        A1["main / App：路径、单实例、线程池、服务装配"]
+        A2["CommandLine：CLI / --safe-mode / --smoke / --benchmark"]
+    end
+    subgraph UI["UI 层 src/ui（Win32 + D2D）"]
+        U1["MainWindow / AppShell / CommandController"]
+        U2["EditorViewport / ViewModel / TabBar / MenuBar"]
+        U3["BreadcrumbBar / IntelliSensePopup / QuickJumpPopup / FindReplaceBar"]
+        U4["BuildPanel / ToolchainDialog / StatusBar / FileTreePanel / ThemeManager"]
+    end
+    subgraph Intel["智能层 src/intelligence"]
+        I1["LanguageRegistry / HighlightMapper / TsEngine"]
+        I2["DocumentAnalyzer / BreadcrumbTracker"]
+        I3["DiagnosticBus / AutoFixEngine / CompletionEngine"]
+        I4["ProjectRootSniffer / ContextDependencyResolver / WorkspaceSymbolIndex"]
+        I5["LspProtocol / LspClient / LspManager"]
+    end
+    subgraph Toolchain["工具链层 src/toolchain"]
+        T1["ToolchainProber（MSVC/Clang/GCC/Lua/构建器/多语言）"]
+        T2["ToolchainCache / BuildEnvBuilder（指纹+内存环境块）"]
+        T3["BuildManager / IsolatedBuildRunner / CompilerFlagPolicy / OutputParser"]
+    end
+    subgraph Editor["编辑层 src/editor"]
+        E1["TextDocument（PieceTable + Undo 组 + 原子保存）"]
+        E2["ViewModel（滚动/换行/坐标）"]
+        E3["SearchEngine（单文件/工作区搜索）"]
+        E4["TextEditOperations（缩进/注释/移动/大小写）"]
+    end
+    subgraph Base["平台 / 安全 / 核心"]
+        P1["platform：ProcessRunner / FileWatcher / AtomicFileWriter / KnownFolders / DPI / IME / RegistryQuery"]
+        S1["security：WorkspaceTrust / ToolchainTrustPolicy / PathSanitizer / SanitizedLogger / Limits"]
+        C1["core：Types / Encoding / TextCodec / PieceTable / ConfigStore / SessionManager / ThreadPool / Log / StringUtil / PathUtil"]
+    end
+    TP["third_party：tree-sitter + grammars / nlohmann_json / PCRE2 / Catch2"]
+
+    App --> UI
+    UI --> Toolchain
+    UI --> Intel
+    UI --> Editor
+    Toolchain --> S1
+    Toolchain --> P1
+    Intel --> Editor
+    Intel --> S1
+    Intel --> P1
+    Editor --> S1
+    Editor --> P1
+    P1 --> S1
+    P1 --> C1
+    S1 --> C1
+    Editor --> C1
+    Intel --> C1
+    Toolchain --> C1
+    Intel -.-> TP
+    Editor -.-> TP
+```
+
+### 2.1 模块依赖（CMake 真实链接关系）
+
+```mermaid
+graph TD
+    core["npide_core (+npide_json)"]
+    sec["npide_security"] --> core
+    plat["npide_platform"] --> core
+    plat --> sec
+    edit["npide_editor (+npide_pcre2)"] --> core
+    edit --> plat
+    intel["npide_intel (+npide_treesitter, grammars)"] --> core
+    intel --> edit
+    intel --> sec
+    intel --> plat
+    tool["npide_toolchain"] --> core
+    tool --> sec
+    tool --> plat
+    ui["npide_ui (+d2d1/dwrite/dwmapi/...)"] --> core
+    ui --> edit
+    ui --> intel
+    ui --> tool
+    ui --> sec
+    ui --> plat
+    exe["NotePadLiteIDE.exe"] --> ui
+```
+
+| 规则 | 实施方式 |
+|---|---|
+| 依赖只能向上、禁止环：core ← security ← platform；core/platform ← editor；core/editor/security/platform ← intelligence；core/security/platform ← toolchain；全部 ← ui；exe 仅链接 ui | 各模块 `target_link_libraries`（根 `CMakeLists.txt:53-126`） |
+| 非 UI 层不得包含 UI/绘制头（`ui/`、`d2d1.h`、`dwrite.h`、`dwmapi.h`、`commctrl.h`、`imm.h`…） | `cmake/BoundaryCheck.cmake`：configure 期 grep 命中即 `FATAL_ERROR`；构建日志 `NFR-09 boundary check: non-UI layers clean` |
+| 线程/句柄/解析树全部 RAII | `core/ThreadPool`、`TsTree`/`TSParser` 封装、`ScopedHandle`/`UniqueHandle`/`ProcessHandles` |
+| 第三方源码仅经 vendor 静态链接，不联网 | `cmake/Dependencies.cmake` + `third_party/`；`Dependencies.lock` SHA256 |
+
+---
+
+## 3 目录结构与职责
+
+```text
+NotePad-LiteIDE/
+├─ CMakeLists.txt / CMakePresets.json     # 目标矩阵、预设（debug/release/asan）
+├─ cmake/                                 # 编译策略/依赖锁定/查询嵌入/架构边界检查
+├─ resources/                             # app.manifest(asInvoker/PerMonitorV2)、原创 app.ico、themes/*.json、app.rc.in
+├─ third_party/                           # tree-sitter + 8 grammars、nlohmann_json、Catch2、PCRE2（vendor+SHA256）
+├─ src/
+│  ├─ core/        # 纯逻辑：Types/Encoding/TextCodec/PieceTable/StringUtil/PathUtil/ConfigStore/SessionManager/ThreadPool/Log
+│  ├─ security/    # WorkspaceTrust、ToolchainTrustPolicy、PathSanitizer、SanitizedLogger、Limits
+│  ├─ platform/    # Win32 边界：ProcessRunner、FileWatcher、AtomicFileWriter、KnownFolders、Dpi、ImeBridge、RegistryQuery
+│  ├─ editor/      # TextDocument、ViewModel、SearchEngine、TextEditOperations
+│  ├─ intelligence/# LanguageRegistry、TsEngine、DocumentAnalyzer、BreadcrumbTracker、HighlightMapper、DiagnosticBus、
+│  │              # AutoFixEngine、CompletionEngine、ProjectRootSniffer、ContextDependencyResolver、WorkspaceSymbolIndex、
+│  │              # LspProtocol、LspClient、LspManager
+│  ├─ toolchain/   # ToolchainProber 家族、ToolchainCache、BuildEnvBuilder、BuildManager、IsolatedBuildRunner、CompilerFlagPolicy、OutputParser
+│  ├─ ui/          # MainWindow/AppShell、D2D 视口、主题、面板、IntelliSense、面包屑、构建面板、工具链对话框
+│  └─ app/         # main/App 装配、命令解析、单实例 IPC
+├─ tests/          # unit（core/editor/intel/toolchain/security/platform）、security(SV-*)、bench、mock(mock LSP)、fuzz
+├─ tools/          # build.sh、fetch_dependencies.sh、gen_sbom.sh、integration_check.sh、audit_security.ps1、package.ps1、make_icon.py
+└─ docs/           # ACCEPTANCE / SBOM / SEC-CODE-AUDIT / ARCHITECTURE / LSP-VERIFICATION / screenshots
+```
+
+---
+
+## 4 核心对象与所有权
+
+| 对象 | 所有者 / 生命周期 | 线程与共享方式 |
+|---|---|---|
+| `core::PieceTable` / `editor::TextDocument` | `MainWindow::TabState` 持 `shared_ptr<TextDocument>`；文档内 PieceTable 单一所有者 | UI 线程独占；后台通过 `TextDocument::snapshot()` 获取 `shared_ptr<const std::string>` 不可变快照（缓存至下次编辑） |
+| `core::ThreadPool` | `App` 持有一个后台池（`hardwareThreadCount()`） | `post`/`submit`；所有重活（索引、搜索、探测、构建输出、LSP IO）走池 |
+| `intelligence::DocumentAnalyzer` | 每 Tab 一个（`TabState.analyzer`） | UI 线程独占；内部持有 `TsEngine`（每语言 TSParser）、解析树、Tracker、`AnalysisResult` |
+| `intelligence::DiagnosticBus` | `App` 单例（`shared_ptr`，注入 UI/intel/toolchain） | 内部 `std::mutex`；`replace(source,file,...)` 去重 + `notify(file)`；监听器列表拷贝后回调 |
+| `intelligence::WorkspaceSymbolIndex` / `LspManager` / `WorkspaceSearcher` | App 单例 | `WorkspaceSymbolIndex` 内部互斥 + 线程池后台任务；`LspManager` 内部互斥 + `LspClient` 后台回调；`WorkspaceSearcher` generation 取消 |
+| `platform::ProcessRunner::AsyncJob` | 调用者（`BuildManager`/`IsolatedBuildRunner`/`LspClient`）持有 `unique_ptr` | 输出/退出回调在 pool 线程；Job Object 保证销毁/取消时整树清理 |
+| `intelligence::TsTree` | `DocumentAnalyzer` / `WorkspaceSymbolIndex` 局部 | RAII 封装 `TSTree*`；增量解析时保留旧树 + `ts_tree_edit` |
+| `security::SanitizedLogger` | `App` 安装为全局 `Log` sink | 内部锁 + 环形缓冲；写前脱敏，文件按 4 MiB 轮转 |
+| `AppPaths` | `App` 持有，值拷贝注入各服务 | 纯数据：`baseDir/localDir/cacheDir/sessionDir/draftDir/buildCacheDir/emptySandboxDir/...` |
+
+**数据不可变性**：编辑器文本跨线程只以 `TextDocument::snapshot()` 的只读 `shared_ptr` 形式共享；`AnalysisResult` 由 UI 线程消费，不跨线程传递；诊断、符号记录均为值拷贝。
+
+---
+
+## 5 关键数据流
+
+### 5.1 编辑输入链路（FR-07/09/11/12/14/20/21）
+
+```mermaid
+sequenceDiagram
+    participant U as 用户输入(UI线程)
+    participant V as EditorViewport
+    participant D as TextDocument
+    participant FX as AutoFixEngine(L0)
+    participant AN as DocumentAnalyzer
+    participant TS as TsEngine/Queries
+    participant TR as BreadcrumbTracker
+    participant DB as DiagnosticBus
+    participant CE as CompletionEngine
+    participant UI as 绘制/浮层
+
+    U->>V: WM_KEYDOWN/WM_CHAR/IME
+    V->>FX: onCharacterTyped/onBackspace/onEnter(snapshot)
+    FX-->>V: MicroEdit(edits, caretAfter) 或 null
+    V->>D: applyEdits(edits, recordUndo=true) 单 Undo 组
+    D-->>AN: DocumentChange(offset/removed/inserted/old/newRevision)
+    AN->>AN: notifyChange() 合并脏区
+    AN->>TS: ts_tree_edit + 增量 parse（40ms 预算/取消标志）
+    TS-->>AN: 新 TSTree / timedOut
+    AN->>TS: 视口±padding 高亮 query（+词法打底双层）
+    AN->>TR: 解析树 scope 查询 / JSON scanner
+    AN-->>DB: publishSyntaxDiagnostics(source="tree-sitter")
+    AN-->>V: AnalysisResult{highlights,folds,brackets,outline,breadcrumbs,diagnostics,degraded}
+    CE-->>V: 本地补全(≤5ms)/LSP merge
+    V->>UI: D2D 绘制 span/波浪线/彩虹括号/面包屑/补全浮层
+```
+
+要点：
+- 高亮为 **双层管线**：词法状态机全覆盖（注释/字符串/数字/关键字）+ tree-sitter capture 覆盖（`HighlightMapper` 将 `@keyword/@type.builtin/...` 映射 `StyleId`）；无 grammar 语言走纯词法并 `treeSitterAvailable=false`。
+- 增量：`DocumentAnalyzer` 用合并后的单个 `TSInputEdit`（旧树 + `ts_tree_edit`）只重解析脏区；快照文本经 `TSInput` 零拷贝读取。
+- 降级：>20 MB/50 万行/单行 100 KB/嵌套 256 层/解析超预算 → `AnalysisResult.degraded=true` + 中文原因，仅视口词法高亮。
+
+### 5.2 打开文件 / 工程嗅探 / Workspace Trust（FR-16/17/19，SB-I01/I02）
+
+```mermaid
+sequenceDiagram
+    participant U as 用户(打开文件/文件夹)
+    participant MW as MainWindow
+    participant PS as PathSanitizer
+    participant SN as ProjectRootSniffer
+    participant WT as WorkspaceTrust
+    participant DR as ContextDependencyResolver
+    participant TC as ToolchainCache/Policy
+
+    U->>MW: 文件/目录/拖放/CLI
+    MW->>PS: validateOpenPath（NUL/控制符/ADS/设备名/长路径）
+    MW->>SN: sniff(path, boundaryRoots)
+    SN-->>MW: ProjectInfo{root,buildSystem,language,markers,reason}
+    MW->>WT: isTrusted(root) / capabilities
+    alt 受限态
+        MW-->>U: 顶部“受限安全模式”横幅；仅编辑/高亮/本地补全
+    else 已信任
+        MW->>DR: setProjectInfo + setToolchainContext + buildDependencyContext
+        DR-->>MW: DependencyContext{includeDirs,defines,std,virtual compile_commands.json,.luarc.json}
+        MW->>TC: 选择受信任工具链（L1/L2）
+        MW->>MW: 启动后台符号索引/LSP（如可用）
+    end
+```
+
+- 嗅探硬边界：**≤5 层**、盘符根、`%USERPROFILE%/%SystemRoot%/%ProgramFiles%/%APPDATA%/%TEMP%/Desktop/Downloads` 止步、`PathSanitizer::CycleGuard`（volume+fileIndex）断环路。
+- 依赖解析纯静态：只读 `CMakeLists.txt`/`compile_commands.json`/Lua 路径，绝不执行 `cmake/lua/cargo`（SB-I04）。
+
+### 5.3 构建链路（FR-23～FR-28，SB-C01～C07，RED-04/05/06/07）
+
+```mermaid
+sequenceDiagram
+    participant U as 用户(F7/Ctrl+F7/状态栏)
+    participant MW as MainWindow
+    participant WT as WorkspaceTrust
+    participant BM as BuildManager
+    participant TP as ToolchainTrustPolicy
+    participant BE as BuildEnvBuilder
+    participant IR as IsolatedBuildRunner
+    participant PR as ProcessRunner
+    participant OP as OutputParser
+    participant DB as DiagnosticBus/BuildPanel
+
+    U->>MW: 触发构建
+    MW->>WT: 未信任? 弹窗显式信任确认（否则拒绝）
+    MW->>BM: startBuild(target)
+    BM->>TP: 校验工具链 trust != L3（classify/ACL）
+    BM->>BE: build(toolchain) 内存环境块（不执行 vcvars；<10ms 命中缓存）
+    BM->>IR: BuildCommand{绝对 exe, args, env, 隔离 CWD=构建缓存, timeout 10min, mem 4GB}
+    IR->>PR: start()（CreateProcessW + CREATE_SUSPENDED + JobObject + 最小环境 + 隐藏窗口）
+    PR-->>IR: stdout/stderr 管道流
+    IR->>OP: 逐行解析编译器诊断
+    OP-->>DB: Diagnostic(source="cl.exe"/"clang"/...)
+    IR-->>BM: 退出码/取消/超时
+    BM-->>MW: BuildOutcome（可 F5 运行构建产物）
+```
+
+### 5.4 符号索引 / F12 / 搜索（FR-18 / FR-04）
+
+```mermaid
+flowchart LR
+    Start["WorkspaceSymbolIndex.start(root, trusted)"] --> Walk["线程池后台遍历：黑名单+CycleGuard+上限30k/2MB"]
+    Walk --> Parse["每文件 TsEngine 解析 + scope/tags 提取（C/C++/Lua/JSON/CMake/PS/Markdown）"]
+    Parse --> Map["definitions/References/fileOutline（互斥保护）"]
+    Map --> Q1["F12 findDefinitions(name)（同类/同文件优先）"]
+    Map --> Q2["Shift+F12 findReferences(name)"]
+    Map --> Q3["Ctrl+T search(fuzzy)"]
+    Map --> Q4["Ctrl+Shift+O outlineFor(file)"]
+    Retired["受限态：不遍历，仅 updateFile(已打开文档)"] --> Map
+```
+
+- 文件遍历：`skip_permission_denied` + 跳过 symlink/junction + 黑名单 + `PathSanitizer::fileIdentity` 去重 + `limits::kMaxIndexedFiles`；可 `stop()` 取消。
+- 工作区文本搜索：`SearchEngine` 后台枚举（同护栏）→ 逐文件解码/二进制跳过/上限 → 结果集流式回调 UI。
+
+### 5.5 LSP 链路（FR-08/13/14/15/18/19，SB-I05）
+
+```mermaid
+sequenceDiagram
+    participant UI as MainWindow
+    participant LM as LspManager
+    participant LC as LspClient
+    participant PR as ProcessRunner
+    participant S as 本地 LSP(clangd/lua-language-server/rust-analyzer)
+    participant DB as DiagnosticBus
+
+    UI->>LM: discoverAsync（L1/已信任 L2 路径；无工作区时仅 L1）
+    UI->>LM: openDocument(doc, lang, DependencyContext, workspaceTrusted)
+    LM->>LM: TrustPolicy 校验 + 选择服务器；L1/L2 过滤
+    LM->>LC: start(config{exe,rootUri,initializationOptions,workspaceSettings})
+    LC->>PR: start(CreateProcessW, interactiveStdin, hideWindow, 最小环境, CWD=服务器目录, JobObject, 内存软限1536MB)
+    LC->>S: initialize → initialized → workspace/didChangeConfiguration
+    LC->>S: didOpen/didChange(full)/didClose（Ready 前排队，Ready 后下发）
+    S-->>LC: publishDiagnostics
+    LC-->>LM: 诊断回调（UTF-16）
+    LM->>LM: Utf16ColumnToUtf8Column + 文档行 → core::Diagnostic
+    LM-->>DB: replace(serverName, file, diags) + notify
+    UI->>LM: requestCompletion/Definition/Hover/CodeAction/SemanticTokens
+    LM->>LC: JSON-RPC 请求（UTF-16 position）
+    S-->>LC: 结果 JSON
+    LC-->>LM: 解码后的 LSP 类型
+    LM-->>UI: 回调（后台线程 → UI marshal）
+```
+
+- 同一进程 60 s 内异常退出 **3 次 → `CircuitOpen`**，此后 `start()` 拒绝拉起（RSK-05）；Job Object 保证强杀/崩溃不留孤儿。
+- 仅 stdio 匿名管道，无网络监听；`--crash-after/--slow-ms/--inject-bad-frame` mock 端到端证据见 `docs/LSP-VERIFICATION.md`。
+
+### 5.6 诊断聚合（FR-13）
+
+| 来源 source | 产生者 | 写入路径 |
+|---|---|---|
+| `tree-sitter` | `DocumentAnalyzer`（ERROR/MISSING、JSON scanner） | `DiagnosticBus::replace("tree-sitter", displayPath, dedup)` |
+| `clangd` / `lua-language-server` / `rust-analyzer` | `LspManager` 诊断回调（UTF-16→UTF-8） | `DiagnosticBus::replace(serverName, file, dedup)` |
+| `cl.exe` / `clang` / `gcc` … | `toolchain::OutputParser` → UI BuildPanel/诊断总线 | `DiagnosticBus::replace(compilerSource, file, ...)` |
+
+`DiagnosticBus` 按 `(file, source)` 存储、`replace` 时去重排序；UI 用 `forFile(displayPath)` 合并多源、按严重级过滤，`addListener` 触发重绘/状态栏计数。
+
+---
+
+## 6 线程模型
+
+| 线程 | 来源 | 负责 | 禁止 |
+|---|---|---|---|
+| **UI 线程** | `ui::runApplication` 消息循环 | 全部 Win32/D2D 调用、`TextDocument`/`PieceTable` 编辑、`DocumentAnalyzer::analyze`、`CompletionEngine::complete`、`AutoFixEngine`、`ViewModel`、`BreadcrumbBar` 等 UI 对象 | 阻塞式重活（文件 IO 大块、进程等待、网络（无）） |
+| **后台池（ThreadPool）** | `App`（`hardwareThreadCount()`） | 符号索引、工作区搜索、工具链探测、构建输出/进程等待、LSP 管道读写与析构回调、文件监听回调 | 直接修改文档/UI 对象；跨线程回调必须 marshal（`queueUiTask`/`PostMessage`） |
+| **ProcessRunner I/O 线程** | `platform::ProcessRunner::start`（池内） | 读 stdout/stderr 管道、超时/取消监控、退出回调 | 直接操作 UI |
+| **LSP 回调线程** | 同上（经 `LspClient` 回调） | 解析帧、诊断/补全回调 | 直接操作 UI（`LspManager` 回调由 UI marshal） |
+| **FileWatcher 线程** | `ReadDirectoryChangesW` + 池 | 触发 `pollExternalChanges`（marshal 到 UI） | 直接刷新 UI |
+
+线程安全约定（与 `SEC-CODE-AUDIT.md` §9 一致）：
+
+| 组件 | 线程安全 | 机制 |
+|---|---|---|
+| `DiagnosticBus` | 是 | `std::mutex`，回调前拷贝监听器列表 |
+| `ThreadPool` | 是 | 内部队列+条件变量；`submit` 返回 future |
+| `ProcessRunner` | 是 | RAII 句柄、Job Object、池回调 |
+| `WorkspaceSymbolIndex` / `WorkspaceSearcher` / `LspManager` | 是 | 内部互斥 + 后台任务；上下文用共享状态对象延长生命周期 |
+| `WorkspaceTrust` / `ConfigStore` | 是 | 互斥保护；原子写盘 |
+| `SanitizedLogger` / `Log` | 是 | sink 锁 + 环形缓冲 |
+| `TextDocument` / `PieceTable` / `ViewModel` / `DocumentAnalyzer` / `CompletionEngine` / `AutoFixEngine` | **否（UI 线程独占）** | 跨线程只读快照 `snapshot()` |
+
+---
+
+## 7 安全边界与信任域
+
+```mermaid
+flowchart LR
+    T0["域0 外部不可信输入<br/>文件/工程/伪造工具链/Symlink"] -->|"1 大文件熔断 / 5层嗅探+CycleGuard / Workspace Trust"| T1["域1 受限工作区解析<br/>只读静态解析 + 内存 tree-sitter"]
+    T1 -->|"2 用户显式信任 / L1-L2-L3 路径过滤 / 参数严格转义"| T2["域2 用户态主进程 (asInvoker)<br/>原子写盘 / 内存环境块 / 脱敏日志"]
+    T2 -->|"3 CreateProcessW(非Shell) + 隔离CWD + JobObject + 只读探针白名单"| T3["域3 隔离子进程<br/>编译器/构建器/LSP（stdio，资源限额，3次熔断）"]
+    T2 -. "绝对阻断" .-> T4["域4 系统保护区域<br/>System32 / IFEO / HKCU Environment / 全局代理"]
+```
+
+| 边界控制 | 实现位置 | 架构保证 |
+|---|---|---|
+| 单一执行入口 | `platform/ProcessRunner`（全仓库唯一通用 `CreateProcessW`） | `lpApplicationName=可执行绝对路径`、`CREATE_SUSPENDED`→JobObject→Resume、`CREATE_UNICODE_ENVIRONMENT`、最小环境、`CommandLineToArgvW` 兼容转义 |
+| CWD 隔离 | 探针 `EmptySandbox`/工具链 bin；构建 `buildCacheDir`；LSP 服务器目录 | 永远不以用户代码库根作为子进程 CWD（RED-06/SB-C04） |
+| 进程树清理 | `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，取消= `TerminateJobObject` | 停止构建/退出程序/崩溃不留 `cl/link/ninja` 孤儿 |
+| L1/L2/L3 路径信任 | `security/ToolchainTrustPolicy` | 相对/UNC/工作区（含解析后）/TEMP/Desktop/Downloads/可移动盘拒绝；L2 需 ACL 非 Everyone/Users 可写 |
+| 零 Shell | 全仓库 0 处 `system/cmd/ShellExecute/popen` | 不存在命令字符串拼接面 |
+| 路径校验 | `security/PathSanitizer` | NUL/控制符/ADS/保留设备名/长路径规范化；唯一文件 ID 环路熔断 |
+| 写盘原子性 | `platform/AtomicFileWriter` + `TextDocument::save` | 临时隐藏文件→Flush→`MoveFileExW` 原子替换；保留 BOM/EOL/属性/ACL；只读拒绝覆盖 |
+| 日志脱敏 | `security/SanitizedLogger` | 写前脱敏（URL 凭据/Authorization/token/password/secret/PEM/Bearer），`rawMessage` 恒空 |
+| 系统零污染 | `app.manifest` + 代码扫描 | `asInvoker`；0 注册表/环境变量写入；数据仅 `%APPDATA%/%LOCALAPPDATA%` 或便携 `./userdata` |
+| 抗 DoS | `security/limits` + 各层 | 20 MB/50 万行/100 KB 单行/256 层/40 ms/LSP 1536 MB/索引 3 万文件/搜索 8 MB·20 万文件 |
+| 分层边界 | `cmake/BoundaryCheck.cmake` | 非 UI 层引用 UI/绘制头即 configure 失败 |
+
+---
+
+## 8 性能预算与降级策略
+
+| 指标（需求基线） | 实现机制 | 验证 |
+|---|---|---|
+| 10k 行首帧高亮 <40 ms | 每语言 TSParser + 视口 query（点范围）+ 双层高亮 | `tests/unit/intel_tsengine.cpp`（RelWithDebInfo 实测 C++ 30.9 / Lua 34.3 / JSON 10.4 ms） |
+| 单键增量 <3 ms | 保留旧树 + `ts_tree_edit` + 脏区合并单 edit | 同上（实测 0.34 ms） |
+| 面包屑 <2 ms | 查询一次性构建嵌套 scope 索引 + 二分/父链查找；JSON 手写 scanner 带 parent 链 | `tests/unit/intel_breadcrumb.cpp`（实测 0.00017 ms/次） |
+| 本地补全 <30 ms | 词法标识符 + 工作区符号 + 关键字/snippet + fuzzy 排序 | `tests/unit/intel_completion.cpp`（实测 4.8 ms/200 KB） |
+| 1000 文件索引 <3 s | 后台池解析 + tags/scope 查询 + 上限/取消 | `tests/unit/intel_symbols.cpp`（实测 65 ms/1004 文件） |
+| 大文件不卡 UI | `MappedFileLoader` + 大文件只读/关闭 AST/LSP 同步 | `TextDocument`/`MainWindowDocuments` 降级分支 |
+| LSP 崩溃不影响编辑 | 3 次/60 s 熔断 + 本地兜底 | `docs/LSP-VERIFICATION.md` 用例 6 |
+
+降级触发点：`AnalysisResult.degraded/degradationReason`（UI 状态栏温和提示）；LSP `CircuitOpen` 后仅本地能力；索引 `cancelled/超过 3 万文件` 提示；构建超时/取消由 JobObject 强杀。
+
+---
+
+## 9 构建、测试与发布管线
+
+| 阶段 | 工具/目标 | 产物 |
+|---|---|---|
+| 依赖 vendoring | `tools/fetch_dependencies.sh`（SHA256 写 `cmake/Dependencies.lock`） | `third_party/` 离线源码 |
+| 配置 | `cmake --preset windows-x64-{debug,release,asan}`；`NPIDE_BUILD_TESTS`；`BoundaryCheck` | `build/{debug,release,asan}` |
+| 模块编译 | `<module>_obj`（单模块快速迭代）+ `<module>` 静态库 | `src/*` 逐个 `target` |
+| 应用链接 | `NotePadLiteIDE.exe`（WIN32, `/MT`, 清单 `asInvoker`、`/GS//guard:cf//DYNAMICBASE//NXCOMPAT//HIGHENTROPYVA//sdl`） | `build/<cfg>/<cfg>/NotePadLiteIDE.exe` |
+| 测试 | `npide_test_core/security/editor/intel/toolchain`、`npide_fuzz_smoke`、`npide_bench`、`npide_mock_lsp_server --self-test` | `ctest` |
+| 性能基准 | `npide_bench`（`tests/bench/perf_benchmark.cpp`：PieceTable 100 MB、编辑延迟、编码、搜索、10k 高亮、面包屑/补全、工具链缓存） | 基准数据 |
+| 安全证据 | `tools/audit_security.ps1`（环境/notepad 哈希/IFEO 前后 diff + PE 导入网络审计）、`tests/security/sv_*` | `docs/SECURITY-AUDIT.md`（生成物） |
+| 打包 | `tools/package.ps1`（单 exe + 便携绿包 + SHA256SUMS + PE-HARDENING-REPORT） | `dist/` |
+| 一键 | `tools/build.sh {debug,release,asan}`、`tools/integration_check.sh`（逐模块 PASS/FAIL + ctest） | CI 证据 |
+
+---
+
+## 10 扩展点
+
+| 扩展 | 方式 |
+|---|---|
+| 新语言（P1：Rust/Go/Python/YAML/TOML…） | 增加 grammar vendor + `Dependencies.lock`；`LanguageRegistry`/`TsEngine` 表项 + token；`HighlightMapper` capture 映射（未知 capture 有前缀回退）；`GenerateQueries` 自动嵌入 `.scm`；词法降级已覆盖无 grammar 语言 |
+| 新 LSP 服务器 | `LspManager::addManualServer`（人工批准 L3）/ 扩展 `discoverAsync` 的 L1/L2 探测位置；`LspClient` 协议层通用 |
+| 新诊断来源 | 调 `DiagnosticBus::replace(source, file, …)`；UI 无需改动 |
+| 新 QuickFix | `AutoFixEngine::quickFixesFor` 返回 `QuickFix{edits,requiresPreview,…}`；UI 菜单/预览统一处理 |
+| 新主题/配色 | `resources/themes/*.json` + `StyleFromName/ToString` token 映射 |
+| 新工具链 | `ToolchainProber` 增加探测族 + `ToolchainInfo`；`CompilerFlagPolicy` 增加参数模板 |
+
+---
+
+## 11 已知偏差与风险（截至本版）
+
+| 项 | 状态 | 参考 |
+|---|---|---|
+| Quick Fix 多行改写未弹差异预览（SB-D01 ②） | **待修复**（已上报 lead/ui-app） | `docs/SEC-CODE-AUDIT.md` P0-1 |
+| QuickOpen UI 遍历未加 NTFS 环路保护（SB-I03/RED-08） | **待修复**（已上报） | 同上 P0-2 |
+| `LspManager::discoverAsync` 未接线 | LSP 功能需 UI 启动调用；安全上无外连 | 同上 P1-2 |
+| 手动添加 L3 工具链被 BuildManager 拒绝 | 功能 bug（安全策略正确但缺人工批准通道） | 同上 P1-3 |
+| Markdown inline 高亮 | 使用 block grammar + 词法降级；inline grammar 已编译未注入 | `SEC-CODE-AUDIT.md` §10 |
+| LSP semanticTokens delta / incremental didChange | 未实现（full sync/full tokens） | `docs/LSP-VERIFICATION.md` §6 |
+| 真实 clangd/lua-language-server 实机验证 | 宿主机无服务器；mock 协议验证通过，需 AC-10 实机补测 | 同上 §6 |
+| ASan/fuzz 运行结果 | `CMakePresets.json` 已备 ASan；`tests/fuzz` 需补用例后出证据 | `SEC-CODE-AUDIT.md` §12 |
+
+---
+
+## 12 参考
+
+- `NotePad-LiteIDE-工程文档/01-需求单.md`（`REQ-NPIDE-001`）
+- `NotePad-LiteIDE-工程文档/02-工程任务书.md`（`SOW-NPIDE-001`，W0–W8/WBS/SG 门禁）
+- `NotePad-LiteIDE-工程文档/03-工程任务安全边界说明.md`（`SEC-NPIDE-001`，RED/SB/SV）
+- `docs/SEC-CODE-AUDIT.md`、`docs/LSP-VERIFICATION.md`、`docs/SBOM.md`、`docs/ACCEPTANCE.md`
+- `cmake/Dependencies.lock`、`README.md`、`tools/*`

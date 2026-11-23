@@ -27,6 +27,9 @@ public:
     static bool hasTreeSitter(LanguageId id);
     // Newline separated keyword list, used by the local completion engine.
     static std::string keywordsFor(LanguageId id);
+    // Stable tree-sitter / query token ("c", "cpp", "lua", "json", "cmake",
+    // "markdown", "powershell"); nullptr when the language has no grammar.
+    static const char* grammarToken(LanguageId id);
 };
 
 }  // namespace npide

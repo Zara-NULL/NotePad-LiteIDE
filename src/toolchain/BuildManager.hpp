@@ -70,6 +70,13 @@ public:
     std::string activeToolchainId() const;
     const ToolchainInfo* selectToolchain(const std::filesystem::path& sourceFile) const;
 
+    // FR-28: registers a user-confirmed manual toolchain (the toolchain panel's
+    // "browse + explicit high-risk confirmation" flow). The entry is marked
+    // `manuallyApproved = true` and may then be executed even when it lives in
+    // an L3 location; automatic probing never discovers L3 paths (SB-C01).
+    bool addManualToolchain(const ToolchainInfo& toolchain, std::string* error);
+    std::vector<ToolchainInfo> manualToolchains() const;
+
     // F7 / F5. Returns false with `error` when a build is already running or no
     // trusted toolchain is available.
     bool startBuild(const BuildTarget& target, OutputListener onOutput,

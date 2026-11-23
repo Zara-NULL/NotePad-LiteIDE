@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/LanguageId.hpp"
+#include "core/Types.hpp"
 #include "intelligence/ProjectRootSniffer.hpp"
 
 namespace npide {

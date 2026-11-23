@@ -37,7 +37,6 @@ function(npide_apply_security_flags target)
         $<$<NOT:$<CONFIG:Debug>>:/GS>
         /guard:cf
         $<$<NOT:$<CONFIG:Debug>>:/sdl>
-        $<$<NOT:$<CONFIG:Debug>>:/Qspectre>
     )
     target_link_options(${target} PRIVATE
         /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA

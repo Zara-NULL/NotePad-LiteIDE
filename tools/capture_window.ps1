@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 # Launches NotePad-LiteIDE in smoke mode and captures its main window to PNG
 # for visual acceptance evidence (AC-08 / W6.5).
 param(
@@ -36,9 +36,11 @@ public class WinCapture {
 }
 "@
 
-$args = @("--smoke", "$SmokeMs")
-if ($OpenFile) { $args += $OpenFile }
-$proc = Start-Process -FilePath $Exe -ArgumentList $args -PassThru
+# Build one properly quoted argument string: Start-Process -ArgumentList with an
+# array does not quote paths containing spaces (would be split into fragments).
+$argLine = "--smoke $SmokeMs"
+if ($OpenFile) { $argLine += " `"$OpenFile`"" }
+$proc = Start-Process -FilePath $Exe -ArgumentList $argLine -PassThru
 Start-Sleep -Milliseconds $DelayMs
 $proc.Refresh()
 $hwnd = $proc.MainWindowHandle

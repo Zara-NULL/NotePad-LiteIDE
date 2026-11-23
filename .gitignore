@@ -12,3 +12,9 @@
 
 # Local session data (portable mode)
 /userdata/
+
+# local scratch / logs / deliverables
+/_logs/
+/dist/
+benchmark.txt
+layout-debug.txt

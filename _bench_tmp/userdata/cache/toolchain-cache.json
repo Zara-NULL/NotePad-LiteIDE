@@ -1,0 +1,37 @@
+{
+  "createdAt": "2026-11-23T00:00:00Z",
+  "hostArch": "x64",
+  "osVersion": "",
+  "schemaVersion": "1",
+  "toolchains": [
+    {
+      "arch": "x64",
+      "binDirectory": "C:/Program Files/Microsoft Visual Studio/2026\\VC\\Tools\\MSVC\\14.51.36231\\bin\\Hostx64\\x64",
+      "environmentCached": false,
+      "family": "msvc",
+      "fingerprint": "bench-fingerprint",
+      "id": "msvc-19.51-x64-bench",
+      "includeDirectories": [],
+      "installSource": "",
+      "kind": "msvc",
+      "libPathDirectories": [],
+      "libraryDirectories": [],
+      "manuallyApproved": false,
+      "name": "MSVC 19.51 x64 (bench)",
+      "notes": "",
+      "preprocessorDefines": [],
+      "root": "C:/Program Files/Microsoft Visual Studio/2026",
+      "standardVersion": "",
+      "tools": [
+        {
+          "kind": "msvc",
+          "path": "C:/Program Files/Microsoft Visual Studio/2026\\VC\\Tools\\MSVC\\14.51.36231\\bin\\Hostx64\\x64\\cl.exe"
+        }
+      ],
+      "trust": 0,
+      "trustReason": "",
+      "valid": true,
+      "version": "19.51.36231"
+    }
+  ]
+}

@@ -11,6 +11,25 @@
 
 ---
 
+## 0 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | 验收矩阵 `AC-01`~`AC-16`、安全对抗 `SV-01`~`SV-14`、测试规模与已知偏差 |
+| [docs/BENCHMARK.md](docs/BENCHMARK.md) | 冷启动/内存/编辑内核/构建引擎实测数据与复现命令 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层架构、模块依赖、数据流、线程模型与安全边界（mermaid） |
+| [docs/SEC-CODE-AUDIT.md](docs/SEC-CODE-AUDIT.md) | 红线 `RED-01`~`RED-12` 全仓库静态审计（含 file:line 证据）与安全门禁对照 |
+| [docs/SBOM.md](docs/SBOM.md) | 第三方依赖版本/SHA256/许可证准入清单 |
+| [docs/CORE-PERF.md](docs/CORE-PERF.md) | PieceTable 行索引优化与 100 MB 大文件实测 |
+| [docs/BUILD-PERF.md](docs/BUILD-PERF.md) | 零 `vcvars` 缓存直注 vs 传统基线对比实测 |
+| [docs/LSP-VERIFICATION.md](docs/LSP-VERIFICATION.md) | mock LSP 协议/熔断/进程清理端到端验证 |
+
+![深色主题与 C++ 语法高亮（集成中期截图）](docs/screenshots/ui-smoke-01.png)
+
+> 上图为集成中期实机截图（深色主题、自绘标签/面包屑、C++ 语法高亮、状态栏）。此后修复了信任横幅/状态栏矩形计算缺陷；最终视觉走查截图待宿主桌面空闲时补拍。
+
+---
+
 ## 1 核心特性
 
 | 支柱 | 能力 |
@@ -54,6 +73,10 @@ ctest --test-dir build/debug -C Debug --output-on-failure
 ```
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
+
+最终一轮测试结果（2026-11-23）：Debug / Release 双配置 **7 个测试目标 100% 通过**，合计
+`85 + 31 + 36 + 59 + 46 + 9 + 1 = 267` 个测试用例、**≈970,000 条断言**（其中 PieceTable 随机一致性对照占
+96.6 万条），另有 7 组端到端/性能基准。Release 构建 `/W4` 零警告。
 
 ### 2.3 双形态打包（Q-05）
 
@@ -129,6 +152,8 @@ NotePadLiteIDE.exe [选项] [文件|目录|文件:行:列 ...]
 - **单文件 Notepad 态**：打开单个文本/源码文件时只呈现 标签栏 + 轻量菜单 +（代码文件可选）面包屑 + 编辑区 + 状态栏；无侧栏、无面板。
 - **工作区 IDE 态**：打开文件夹或执行全局搜索/构建时，平滑展开左侧虚拟化文件树与底部 输出/问题/搜索结果 面板；`F11` 随时回到专注外观。
 
+> **渲染管线说明**：默认使用 Direct2D 软件光栅化（WARP）。实测在混合 GPU 笔记本上，硬件设备创建耗时 176–194 ms、额外占用 ~28 MB；软件光栅化仅 24.5 ms、~6.5 MB，且文本编辑场景仍保持 60fps 以上。需要 GPU 渲染时可设置环境变量 `NPIDE_D2D_MODE=hw`（或 `=default` 交由 Direct2D 自行选择）。
+
 ### 3.4 编码与换行
 
 状态栏显示实际编码（UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030 / ANSI）与 EOL（CRLF/LF/CR）。保存严格保留原文件编码、BOM 与每行原有换行符，仅通过“以编码重新加载 / 转换保存”显式转换。写盘使用同目录临时文件 + `MoveFileExW` 原子替换，保留只读属性与 NTFS 权限。
@@ -179,5 +204,9 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 ## 6 已知限制（v1.0）
 
 - P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
-- LSP 采用“自动发现主机已装服务器”策略（`Q-03`），不捆绑任何重型 LSP 二进制；未安装 `clangd` / `lua-language-server` 时自动降级为纯本地 Tree-sitter 能力。
+- LSP 采用“自动发现主机已装服务器”策略（`Q-03`），不捆绑任何重型 LSP 二进制；未安装 `clangd` / `lua-language-server` 时自动降级为纯本地 Tree-sitter 能力。AC-10 已用自研 mock LSP 完成协议/熔断/进程清理端到端验证，真实服务器语义待复用装有 clangd 的机器复核。
+- 空载工作集实测 37.5 MB（私有内存 26–29 MB），略高于 `<30 MB` 工作集目标；构成以 WARP 表面与 DWrite 字体共享页为主（见 `docs/BENCHMARK.md`）。
+- 标题栏为 DWM 属性 + 不透明同色系自绘，尚未接入 DirectComposition 实现逐像素 Mica 半透明。
+- 首次打开 `>64 KB` 文档时全文语法诊断在第二帧完成（首帧仅视口窗口，属渐进式策略）。
+- 首帧 40 ms 解析门禁对宿主机负载敏感，发布/CI 门禁建议在无并行编译的安静环境执行（详见 `docs/ACCEPTANCE.md` §5）。
 - 代码调试器、插件市场、云端同步按需求单“明确不做”范围不提供。

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/Log.hpp"
+#include "core/Types.hpp"  // npide::Size (added during implementation: header was not self-contained)
 
 namespace npide {
 
@@ -27,6 +28,10 @@ class SanitizedLogger final : public ILogSink {
 public:
     static std::unique_ptr<SanitizedLogger> create(const std::filesystem::path& logDirectory,
                                                    Size ringCapacity = 4096);
+
+    // Declared during implementation: the destructor must live in the .cpp so
+    // that Impl (pimpl) can stay incomplete for every consumer.
+    ~SanitizedLogger() override;
 
     void write(LogLevel level, std::string_view module, std::string_view message) override;
     void flush() override;
