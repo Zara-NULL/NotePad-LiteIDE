@@ -18,3 +18,9 @@
 /dist/
 benchmark.txt
 layout-debug.txt
+
+# test fixture residue (created by test runs in the repo root)
+/lua_project/
+/project/
+/rust_project/
+/_bench_tmp/

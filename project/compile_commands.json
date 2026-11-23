@@ -1,1 +1,0 @@
-[{"directory": "project", "file": "src/main.cpp", "command": "cl.exe /Ithird_party/include /DDEMO=1 /c src/main.cpp"}]
