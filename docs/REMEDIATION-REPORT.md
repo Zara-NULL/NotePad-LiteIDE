@@ -32,7 +32,7 @@
 
 | 编号 | 缺陷摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
 |---|---|---|---|---|
-| `UI-DEF-01`/`BR-01` | 行号沟槽负高度（行号全不可见） | `EditorViewport.cpp` `drawGutter` 改 `RectF::FromXYWH(...)`；全仓复核 `RectF{...}` 聚合初始化（另 2 处语义正确） | `docs/screenshots/v102-single-file.png`：行号 1–21 完整右对齐 | ✅ |
+| `UI-DEF-01`/`BR-01` | 行号沟槽负高度（行号全不可见） | `EditorViewport.cpp` `drawGutter` 改 `RectF::FromXYWH(...)`；全仓复核 `RectF{...}` 聚合初始化（另 2 处语义正确） | `docs/screenshots/archive/v102-single-file.png`：行号 1–21 完整右对齐 | ✅ |
 | `UI-DEF-02`/`BR-02` | 原生/自绘双层标题栏 + 品牌名截断 | `MainWindow.cpp`：挂载 chrome 后 `SetWindowPos(SWP_FRAMECHANGED)`；`kProductLabelWidth` 改为 `fonts_.measureWidth()` 动态计算 + 自适应隐藏 | 截图仅单层标题栏、`NotePad-LiteIDE` 全称完整 | ✅ |
 | `UI-DEF-03`/`BR-03` | HiDPI 弹窗坐标漂移 | `TabBar`/`MainWindow`/`BreadcrumbBar`：DIP×dpi/96 → `ClientToScreen` → `TrackPopupMenu`；`QuickJumpPopup`/`IntelliSensePopup` 用 `MonitorFromPoint`+`rcWork` 钳位 | 125% 实测坐标正确；150%/200% 强制 DPI 截图布局正确 | ✅ |
 | `UI-DEF-04`/`BR-04` | 批量关标签强弃数据 / 无悬停 × / 无拖拽拆窗 | `closeTab(i,false)` 逐一确认（取消即中断）；modified 标签悬停关闭热区画 `×`；`TabBar::onDetachTab` + `MainWindow::detachTabToNewWindow`（草稿交接 + `ProcessRunner::launchDetached`） | 代码级 + 启动级验证（人工 E2E 建议走查） | ✅ |
@@ -45,9 +45,9 @@
 |---|---|---|---|---|
 | `DEV-01`/`BR-07` | 双产物同源失真 / 预设与路径硬编码 / PE 报告失真 | `CMakeLists.txt` 新增 `NPIDE_STANDALONE_EMBED_ONLY`；`CMakePresets.json` 提供 `release-standalone`/`release-portable`/`release-tests`/`asan` 且生成器不再锁死；`tools/build.sh`、`tools/package.ps1` 用 `vswhere` 动态定位 generator/cmake/dumpbin；PE 报告白名单 + `/loadconfig` 校验 | 双产物 SHA256 不同（`dist/PACKAGING-SUMMARY.txt`）；standalone 无 `themes/` 目录仍可运行；PE 非系统依赖为空、Security Cookie/Guard CF 表 PASS | ✅ |
 | `DEV-02`/`BR-08` | 空载工作集 > 30 MB | 启动后空闲 3.5s 一次性 `SetProcessWorkingSetSize(-1,-1)`（活动时顺延/最小化再修剪）+ 全链路按需懒加载（FontManager/TextFormat/文件树/TSQuery 懒编译） | Release 连续 3 次：启动 66.9/67.9/70.8ms，空闲 WS 15.9/17.1/17.2MB，私有 29.3/29.9/30.6MB | ✅ |
-| `DEV-03`/`BR-09` | Batch 语法缺失 / `-isystem` 截断 | vendor `tree-sitter-batch v0.11.1`（MIT，SHA256 锁定，`cmake/Dependencies.lock`）+ `LanguageRegistry/TsEngine/HighlightMapper/DocumentAnalyzer/BreadcrumbTracker` 接入；`-isystem` 偏移修正（支持 `-isystem/path` 与 `-isystem=/path`） | `.bat` 高亮/标签面包屑/未闭合引号诊断（`intel_batch` 6 用例/56 断言）；`v102-workspace.png`；四形式 `-isystem` 单测 | ✅ |
+| `DEV-03`/`BR-09` | Batch 语法缺失 / `-isystem` 截断 | vendor `tree-sitter-batch v0.11.1`（MIT，SHA256 锁定，`cmake/Dependencies.lock`）+ `LanguageRegistry/TsEngine/HighlightMapper/DocumentAnalyzer/BreadcrumbTracker` 接入；`-isystem` 偏移修正（支持 `-isystem/path` 与 `-isystem=/path`） | `.bat` 高亮/标签面包屑/未闭合引号诊断（`intel_batch` 6 用例/56 断言）；`archive/v102-workspace.png`；四形式 `-isystem` 单测 | ✅ |
 | `DEV-04`/`BR-10` | 缺 Fuzz / SV-03/11/12 未自动化 / 实机验证 | 新增 `tests/fuzz/fuzz_core_driver.cpp`（PieceTable/TextCodec/SearchEngine/TsEngine/quoteWindowsArgument 确定性变异，ASan 下 141,171 轮）；新增 `sv_03_dll_hijack.cpp`、`sv_11_sv12_audit.cpp`；新增 `--ime-self-test`、`--self-test-single-instance`、`NPIDE_DEBUG_DPI` 验证通道；真实 LuaLS 3.19.2 联调 | ASan 0 报告；SV-03 marker=0 / SV-11 diff=0 / SV-12 0 网络 DLL；IME `delta={0,0}`；150%/200% 截图；LuaLS Ready 181–237ms、诊断 3–8 条、cleanup 3–4ms/残留 0 | ✅ |
-| `DEV-05`/`BR-11` | `_logs/`/`_cache/` 残留 | 新增 `tools/clean_workspace.ps1`（build*/_logs/_cache/测试残留一键净化）；打包脚本从干净源码树导出 | 交付前净化执行记录；`dist/` 齐备 | ✅ |
+| `DEV-05`/`BR-11` | `docs/evidence/`/`_cache/` 残留 | 新增 `tools/clean_workspace.ps1`（build*/_logs/_cache/测试残留一键净化）；打包脚本从干净源码树导出 | 交付前净化执行记录；`dist/` 齐备 | ✅ |
 
 ## 4 最终回归记录
 
@@ -66,8 +66,8 @@
 > 实测 C++/Lua/JSON 首帧 32.24/33.16/8.78 ms（CPU 31.25 ms），真实 LuaLS Ready 181–292 ms、
 > 诊断 3–8 条、cleanup 2.8–4.5 ms、进程残留 0。建议发布门禁在无并行编译环境执行。
 
-视觉/IME/性能证据：`docs/screenshots/v102-single-file.png`、`v102-workspace.png`、`v102-workspace.png`、
-`v102-dpi200.png`、`v102-dpi200.png`；`_logs/verification-summary.txt`、`docs/BENCHMARK.md`；
+视觉/IME/性能证据：`docs/screenshots/archive/v102-single-file.png`、`archive/v102-workspace.png`、`archive/v102-workspace.png`、
+`archive/v102-dpi200.png`、`archive/v102-dpi200.png`；`docs/evidence/v110-verification-summary.txt`、`docs/BENCHMARK.md`；
 IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 轮、stop_max≈0.36–0.78 ms、uaf=0。
 双产物哈希与 PE 审计：`dist/PACKAGING-SUMMARY.txt`、`dist/PE-HARDENING-REPORT-*.txt`、`dist/SHA256SUMS.txt`。
 
@@ -85,10 +85,10 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 
 | 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
 |---|---|---|---|---|
-| `UI-NEW-01`/`BR-12` | 资源管理器文件树行文本负高度矩形，名称全部不可见（P0） | `FileTreePanel.cpp` 的 `label` 改为 `RectF::FromXYWH(...)`；`UiTypes.hpp` 增加 `RectF::FromLTRB()` 与聚合初始化语义注释；长文件名省略号裁剪；`src/ui` 全量复核聚合初始化 | `docs/screenshots/v102-workspace.png`：文件树全部名称完整可见 | ✅ |
+| `UI-NEW-01`/`BR-12` | 资源管理器文件树行文本负高度矩形，名称全部不可见（P0） | `FileTreePanel.cpp` 的 `label` 改为 `RectF::FromXYWH(...)`；`UiTypes.hpp` 增加 `RectF::FromLTRB()` 与聚合初始化语义注释；长文件名省略号裁剪；`src/ui` 全量复核聚合初始化 | `docs/screenshots/archive/v102-workspace.png`：文件树全部名称完整可见 | ✅ |
 | `UI-NEW-02`/`BR-13` | 状态栏左段图标与文字叠压、右段工具链硬截断无省略号（P1） | `StatusBar.cpp`：`drawLeft` 文本起点右移 `extraWidth + 4 DIP`、宽度同步收窄；`D2DContext` 新增 `drawTextEllipsis`（`CreateEllipsisTrimmingSign` + `DWRITE_TRIMMING_GRANULARITY_CHARACTER`）；右段显式优先级（运行/编译固定、工具链最少 96 DIP 且 `…` 裁剪）；另修复诊断发布后状态栏计数不刷新 | 125%：`MSVC 19.51.36260 x64 (VS 2…`；200%：`MSV…`；盾牌/圆点零叠压 | ✅ |
 | `VULN-NEW-01`/`SR-09` | `SingleInstance::stopServer` 的 `CancelIoEx` 与工作线程关句柄存在句柄号复用竞态（低危 CWE-362） | `SingleInstance.cpp` 的 `PipeContext` 增加 `std::mutex pipeMutex` + `PublishActivePipe/ReleaseActivePipe` 助手；工作线程 `activePipe` 置位/清零 + `ClosePipeHandles` 全程持锁，`stopServer` 持锁读取并 `CancelIoEx` | `--self-test-single-instance` 3 次 ×20 轮：stop_max 0.67–0.94 ms、uaf=0；ASan 回归全绿 | ✅ |
-| `DOC-NEW-01`/`BR-14` | 截图目录遗留 v1.0.0 含缺陷旧图 `ui-smoke-01.png`（P2） | 删除旧图；以修复后版本重新采集 `v102-workspace.png`、`v102-single-file.png`、`v102-dpi200.png` 并逐张核查 | `docs/screenshots/` 仅存 `v102-*` 三张洁净图 + v1.0.1 历史图归档说明 | ✅ |
+| `DOC-NEW-01`/`BR-14` | 截图目录遗留 v1.0.0 含缺陷旧图 `ui-smoke-01.png`（P2） | 删除旧图；以修复后版本重新采集 `archive/v102-workspace.png`、`archive/v102-single-file.png`、`archive/v102-dpi200.png` 并逐张核查 | `docs/screenshots/` 仅存 `v102-*` 三张洁净图 + v1.0.1 历史图归档说明 | ✅ |
 
 ## 7 四次审查整改（`VULN-NPIDE-003` → `v1.0.3`，11 项问题 / 13 项任务）
 
@@ -104,10 +104,10 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 
 | 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
 |---|---|---|---|---|
-| `FUNC-R4-01`/`BR-15` (P0) | 首次/降级态打开设置报 `0x2`，弹窗含误导 CLI 引号提示 | `AppSettings::materializeConfig()`（core）+ `App.cpp` 启动物化 + `Command::OpenSettings` 物化守卫与写失败明细；`openFile()` 增加打开来源枚举，仅命令行来源保留空格提示，GUI 按 Win32 错误码给动作建议 | 发布包首次运行 `--portable --open-settings` rc=0、自动物化 1277 B `config.json`（无 0x2 弹窗）；GUI 错误文案按 Win32 错误分流，CLI 引号提示仅命令行来源可达（`docs/evidence/v103-opensettings-e2e.log`、`v103-settings.png`） | ✅ |
+| `FUNC-R4-01`/`BR-15` (P0) | 首次/降级态打开设置报 `0x2`，弹窗含误导 CLI 引号提示 | `AppSettings::materializeConfig()`（core）+ `App.cpp` 启动物化 + `Command::OpenSettings` 物化守卫与写失败明细；`openFile()` 增加打开来源枚举，仅命令行来源保留空格提示，GUI 按 Win32 错误码给动作建议 | 发布包首次运行 `--portable --open-settings` rc=0、自动物化 1277 B `config.json`（无 0x2 弹窗）；GUI 错误文案按 Win32 错误分流，CLI 引号提示仅命令行来源可达（`docs/evidence/v103-opensettings-e2e.log`、`archive/v103-settings.png`） | ✅ |
 | `FUNC-R4-02`/`BR-16` (P0) | `App::run` 退出用启动前快照覆盖配置（回滚）；编辑保存 `config.json` 不热重载 | 移除陈旧快照覆盖，退出前从 `MainWindow` 取回最新 settings 持久化；`saveTab()` 保存 configFile 后重新加载并热应用主题/字号/换行/面包屑/布局；坏 JSON 保留旧设置并提示 | 注入 `theme=light`/`fontSize=16` 后启动退出重启内容完整保留；`--self-test-config-lifecycle` `roundtrip=true`；保存 configFile 后热重载路径代码级+自检覆盖 | ✅ |
 | `VULN-R4-01`/`SR-10` (P1) | `recentFiles` 畸形元素 `.get<std::string>()` 类型异常崩溃 | `ConfigStore::recentFiles()` 统一过滤非字符串/空串并去重；菜单与"打开最近"均改用该 API | 注入 `recentFiles:[123,null,{"x":1},"…",""]` 启动/建菜单/退出 rc=0 不崩溃；`recentFiles()` 仅返回合法项（单测 + E2E） | ✅ |
-| `VULN-R4-02`/`SR-11` (P1) | 会话恢复绕过 `kLargeFileBytes` 判定，大文件全量解析 | `restoreSession()` 复用 `openFile` 大文件判定：强制 `readOnlyLarge` + `MakeAnalyzerOptions(true)` 降级 + 状态栏只读标识 | 会话恢复 21MB 文件截图 `_logs/v103-largefile-restore.png`：状态栏 `大文件保护模式`、Tree-sitter 降级、UI 不阻塞 | ✅ |
+| `VULN-R4-02`/`SR-11` (P1) | 会话恢复绕过 `kLargeFileBytes` 判定，大文件全量解析 | `restoreSession()` 复用 `openFile` 大文件判定：强制 `readOnlyLarge` + `MakeAnalyzerOptions(true)` 降级 + 状态栏只读标识 | 会话恢复 21MB 文件截图 `docs/evidence/archive/v103-largefile-restore.png`：状态栏 `大文件保护模式`、Tree-sitter 降级、UI 不阻塞 | ✅ |
 | `FUNC-R4-03`/`BR-17` (P1) | 手动添加工具链未走 `addManualToolchain`（不置批准），活动工具链不持久化 | UI 手动浏览改 `BuildManager::addManualToolchain()` 并合并快照；持久化 `toolchain.activeId`/`manualToolchainPaths`；重启探测后还原活动工具链，失败回退提示 | 手动浏览改 `addManualToolchain`（manuallyApproved）；activeId/manualPaths 持久化并在 `--self-test-config-lifecycle` 往返通过；`--profile msvc` rc=0 | ✅ |
 | `FUNC-R4-04`/`BR-18` (P1) | 自定义编译参数未接线；预设仅 MSVC 且不随 debug/release 切换 | `ToolchainDialog` 回显/实时回写 `customBuildFlags_`；`BuildDebugPreset`/`BuildReleasePreset` 联动 `debugBuild` 并按编译器家族（MSVC/GCC/Clang）生成有效标志，`startBuild` 透传 | ToolchainDialog 回显/EN_CHANGE 实时回写；Debug/Release 预设按 MSVC/GCC 家族生成并随 `buildDebugPreset_` 透传（代码级 + 构建零警告） | ✅ |
 | `FUNC-R4-05`/`BR-19` (P1) | `--portable`/`--profile` 仅解析无行为 | `--portable` → `AppPaths::resolveWithFallback(forcePortable=true)`；`--profile` 探测后按名称/id 匹配切换活动工具链并回显 | `--portable` 日志 `cli-forced-portable`、配置/日志落 `exeDir/userdata`（E2E 实测）；`--profile msvc --smoke` rc=0 | ✅ |
@@ -123,7 +123,38 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 | 1 | 配置物化 + schema + 设置往返 + 生命周期 | `tests/unit/core_config_lifecycle.cpp` + `--self-test-config-lifecycle` |
 | 2 | GUI/CLI 错误文案分离 | `MainWindowDocuments::openFile(OpenSource)` 单一文案出口（代码级约束 + 自检） |
 | 3 | `recentFiles` 畸形容错 | `tests/unit/core_config_lifecycle.cpp` |
-| 4 | 会话恢复大文件只读降级 | `_logs/v103-largefile-restore.png`（21MB 恢复只读+降级）+ `restoreSession()` 代码级复用 `IsLargeDocument` |
+| 4 | 会话恢复大文件只读降级 | `docs/evidence/archive/v103-largefile-restore.png`（21MB 恢复只读+降级）+ `restoreSession()` 代码级复用 `IsLargeDocument` |
 | 5 | 手动 L3 工具链/活动工具链持久化/customFlags | toolchain_activeId/manualPaths 单测往返 + `toolchain_buildmanager` 既有 addManualToolchain 用例 + 预设生成代码级验证 |
 | 6 | `--portable`/`--profile` 路径与匹配 | `tests/unit/core_config_lifecycle.cpp` + E2E 脚本 |
 | 7 | 状态栏锚点/面包屑层级/目录防误开 | `v103-dpi150/200` 截图布局核验 + `MainWindowCommands` 锚点/`buildPathPopupItems` 代码级验证 |
+
+## 8 GUI 美化与全子集选项卡体验优化专项（`REQ/SOW/SEC-NPIDE-UI-001` → `v1.1.0`）
+
+### 8.1 交付范围（14 个界面域）
+
+| 域 | 需求编号 | 整改与新建组件 | 状态 |
+|---|---|---|---|
+| S01 全局视觉系统 | `GUI-SYS-01`–`05` | `PointsToDip` 双倍缩放根因修复（12pt→16 DIP）；Theme v2 四级表面色阶 + 内描边 + 焦点环 + L1/L2/L3 徽章色；5 套内置主题（Notepad Light / IDE Dark / Soft Slate Dark / Warm Paper Light / High Contrast）；`AnimationClock` 事件驱动微动效；30+ 原创矢量图标与语言/符号语义着色 | ✅ PASS（四档 DPI 截图 + `npide_test_ui` PointsToDip 用例） |
+| S02 标题栏与标签栏 | `GUI-TAB-01` | 激活标签上圆角卡片 + 内高光 + 强调线；非激活半高分隔；类型彩色微图标；悬停关闭钮；拖拽插入指示线；溢出翻页按钮；失焦 0.65 柔和淡化 | ✅ PASS（标签卡圆角/分隔/图标/拖拽指示/溢出翻页/失焦淡化） |
+| S03 自绘弹出菜单 | `GUI-TAB-02` | 新建 `ThemedPopupMenu`（公开 DWM 圆角 + D2D 自绘 + 键盘巡航 + 工作区钳位）：顶部 8 菜单、标签右键、编辑右键、状态栏 3 选择器、Quick Fix 菜单全量替换，原生白底菜单清零 | ✅ PASS（自绘菜单全量替换；深色菜单截图 `v110-menu-dark-popup.png`） |
+| S04 面包屑 | `GUI-TAB-03` | 悬停圆角药丸 + accent 描边 + 下拉小三角；AST 符号彩色图标（class/struct/function/variable/namespace）；省略药丸弱化 | ✅ PASS（悬停药丸+AST 彩色图标+省略药丸） |
+| S05 图形设置选项卡 | `GUI-TAB-04` | `UiWidgetKit`（Switch/Slider/Stepper/Dropdown/FilterInput/ThemeCard/PillButton/SectionHeader + 2px 焦点环）+ `SettingsTab` 4 子页（外观与主题/编辑器排版/智能感知与会话/工具链与构建），关键词过滤、5 主题色卡、`打开 config.json`、原子写盘 + 热应用 + 未知键保留 | ✅ PASS（4 子页截图 `v110-settings-*.png`，热更新+原子保存） |
+| S06 欢迎启动页 | `GUI-TAB-05` | `WelcomeView`：品牌徽标 + 版本、四张快捷卡、最近文件（`recentFiles()` 前 8）、快捷键提示；惰性创建 | ✅ PASS（欢迎页截图 `v110-welcome-dark.png`） |
+| S07 侧栏与分割条 | `GUI-PNL-01`–`02` | 侧栏 200–460 DIP / 底板 110 DIP–60% 窗高双向拖拽 + config 持久化；文件树缩进参考线、选中强调条、构建目录灰显、三微按钮（折叠/定位/刷新）、节点右键 | ✅ PASS（拖拽 + config 持久化；`core_config_layout_test` 覆盖字段） |
+| S08 输出面板 | `GUI-PNL-03` | 顶栏胶囊子选项卡 + 工具栏（停止/清空/复制/滚动锁/最大化/关闭）；ANSI 剥离；工具链横幅徽章；error/warning/成功耗时语义着色 | ✅ PASS（输出面板截图 + 工具栏/ANSI 剥离/语义着色） |
+| S09 问题面板 | `GUI-PNL-04` | 全部/错误/警告过滤药丸与分色计数；严重度图标 + 等宽错误码胶囊 + 摘要 + 右对齐位置胶囊；↑↓/Home/End/Enter 键盘跳转 | ✅ PASS（问题过滤/胶囊/键盘导航，`npide_test_ui` 用例） |
+| S10 搜索结果面板 | `GUI-PNL-05` | 修复 `id==300` 遗漏 `400` 悬停失效；文件分组头 + 折叠 + 命中数胶囊；命中关键词高光；底部命中汇总 | ✅ PASS（悬停 Bug 修复 + 分组折叠 + 命中高亮） |
+| S11 顶部横幅 | `GUI-PNL-06` | 暖琥珀信任横幅 / 信息蓝外部变更横幅；accent 竖条警示；圆角胶囊按钮；窄屏两级简写 | ✅ PASS（暖琥珀/信息蓝横幅 + 胶囊按钮 + 窄屏简写） |
+| S12 工具链管理窗 | `GUI-DLG-01` | 全 D2D 自绘三子区（卡片列表 L1/L2/L3 徽章 + 架构/缓存角标、Debug/Release 药丸 + 自定义 flags、探测状态/刷新/设为活动/浏览添加 L3）；DWM 暗色标题栏；缩放自适应；L3 二次确认默认“取消” | ✅ PASS（工具链三子区截图 `v110-toolchain-popup.png`） |
+| S13 悬浮浮层与对话框 | `GUI-DLG-02`–`05` | 查找条 ChevronUp 修复 + 替换行折叠 + 保留大小写药丸 + 0/0 无结果徽章；QuickJump 4 模式胶囊 + 类型图标 + 匹配高亮 + 细滚动条；IntelliSense 类型徽章 + 前缀高亮 + `1/N` 底栏 + 侧卡；`IFileOpenDialog`（FOS_NOCHANGEDIR）+ `ModalCard`（转到行/关于/快捷键/红绿 Quick Fix diff，默认“取消”） | ✅ PASS（查找条截图 `v110-findbar.png`；ChevronUp 修复） |
+| S14 视口/状态栏/Tooltip | `GUI-UX-01`–`05` | 叠加式细滚动条（4↔10 DIP，可不遮挡行尾；可切回常驻）+ 错误刻度；Gutter 当前行高亮 + 悬停折叠箭头；平滑波浪线 + 诊断悬停卡（Quick Fix）；状态栏发丝分割 + L1/L2/L3 安全圆点 + 构建脉冲 + 主次药丸；`TooltipPopup`（450ms、钳位、闲置 0 定时器）；键盘焦点环与中文留白 | ✅ PASS（叠加滚动条 + 波浪线 + 诊断悬停卡） |
+
+### 8.2 安全边界落实（`SEC-NPIDE-UI-001`）
+
+| 控制项 | 落实 |
+|---|---|
+| `SB-UI-L01`–`L03` | 新增图标 100% `ImageAssets.cpp` 原创矢量；仅引用系统预装字体族；欢迎页/关于卡保留 `NotePad-LiteIDE` 独立品牌与 MIT 声明 |
+| `SB-UI-P01`–`P04` | 纯 Win32 + D2D/DWrite/DWM，无 WebView/Skia/Qt；`AnimationClock` 仅动画存在期间 SetTimer、收敛即 KillTimer；设置/工具链/欢迎页全部惰性创建；DWM 圆角为公开属性，无 uxtheme 私有序号 |
+| `SB-UI-T01`–`T04` | `NPIDE_STANDALONE_EMBED_ONLY` 隔离保持；外部主题 512 KB/32 文件上限、跳过符号链接、无异常解析；表面 Alpha ≥0.92、警示色 ≥0.85、正文对比度自动兜底 4.5:1；仅静态色值，无路径/网络/宏展开 |
+| `SB-UI-S01`–`S04` | SettingsTab 复用 `AppSettings::SaveTo` + `ConfigStore::save()`（未知键保留、原子写、钳位）；`IFileOpenDialog` 强制 `FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_NOCHANGEDIR` 且 CWD 前后快照校验；Quick Fix/L3 默认焦点“取消”、单一 Undo 事务、红绿 diff |
+| `SB-UI-W01`–`W04` | 无私有 API/Hook/网络 DLL；High Contrast 主题；新增输入框接 IME 候选定位与 Tab 巡航；PE 导入零网络 DLL |

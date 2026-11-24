@@ -121,6 +121,44 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.selfTestConfigLifecycle = true;
             continue;
         }
+        if (argument == "--open-panel") {
+            if (!hasNext) {
+                options.error = "参数 --open-panel 缺少面板名称 (output|problems|search)";
+                return options;
+            }
+            options.openPanel = arguments[++i];
+            continue;
+        }
+        if (argument == "--open-toolchain") {
+            options.openToolchain = true;
+            continue;
+        }
+        if (argument == "--open-find") {
+            options.openFind = true;
+            continue;
+        }
+        if (argument == "--open-menu") {
+            if (hasNext) {
+                int menuIndex = 0;
+                if (ParsePositiveInt(arguments[i + 1], &menuIndex)) {
+                    options.debugOpenMenu = menuIndex;
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (argument == "--menu-capture") {
+            // Debug/screenshot aid: show the self-drawn menu modelessly so the
+            // capture tool can PrintWindow the popup window; no command runs.
+            if (hasNext) {
+                int menuIndex = 0;
+                if (ParsePositiveInt(arguments[i + 1], &menuIndex)) {
+                    options.menuCaptureIndex = menuIndex;
+                    ++i;
+                }
+            }
+            continue;
+        }
         if (argument == "--smoke") {
             options.smokeTest = true;
             if (hasNext) {

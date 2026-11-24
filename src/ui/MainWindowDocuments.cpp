@@ -263,6 +263,7 @@ MainWindow::TabState* MainWindow::activeTab() {
 }
 
 void MainWindow::activateTab(int index) {
+    if (settingsVisible_ && index == static_cast<int>(tabs_.size())) { openSettingsTab(); return; }
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return;
     storeActiveEditorState();
     const int previous = activeTab_;
@@ -451,6 +452,7 @@ void MainWindow::saveActiveAs() {
 }
 
 bool MainWindow::closeTab(int index, bool force) {
+    if (settingsVisible_ && index == static_cast<int>(tabs_.size())) { closeSettingsTab(); return true; }
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return false;
     TabState& tab = tabs_[static_cast<std::size_t>(index)];
     // force=true is only used by an explicit "hand this tab over" action
@@ -552,6 +554,13 @@ void MainWindow::updateTabStrip() {
         }
         info.active = i == activeTab_;
         visuals.push_back(std::move(info));
+    }
+    if (settingsVisible_) {
+        TabVisualInfo settingsVisual;
+        settingsVisual.title = "设置";
+        settingsVisual.tooltip = "NotePad-LiteIDE 图形设置";
+        settingsVisual.active = true;
+        visuals.push_back(std::move(settingsVisual));
     }
     tabBar_.setTabs(std::move(visuals));
 }

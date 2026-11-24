@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: MIT
+// Self-drawn theme-aware popup menu implementation (GUI-TAB-02).
+#include "ui/ThemedPopupMenu.hpp"
+
+#include <windowsx.h>
+
+#include <dwmapi.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "ui/FontManager.hpp"
+#include "ui/ImageAssets.hpp"
+#include "ui/ThemeManager.hpp"
+
+#pragma comment(lib, "dwmapi.lib")
+
+namespace npide::ui {
+namespace {
+
+constexpr wchar_t kPopupClass[] = L"NoteIDE.ThemedPopupMenu";
+constexpr float kRowHeightDip = 26.0f;
+constexpr float kSeparatorHeightDip = 9.0f;
+constexpr float kPaddingDip = 6.0f;
+constexpr float kCheckColumnDip = 22.0f;
+constexpr float kShortcutGapDip = 24.0f;
+constexpr float kCornerRadiusDip = 8.0f;
+constexpr float kMinWidthDip = 156.0f;
+constexpr float kMaxWidthDip = 420.0f;
+// Public documented DWM attribute (Windows 11): DWMWA_WINDOW_CORNER_PREFERENCE.
+constexpr DWORD kDwmWindowCornerPreference = 33;
+constexpr int kDwmWindowCornerRound = 2;
+
+}  // namespace
+
+ThemedPopupMenu::~ThemedPopupMenu() = default;
+
+void ThemedPopupMenu::initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons) {
+    fonts_ = fonts;
+    theme_ = theme;
+    icons_ = icons;
+}
+
+void ThemedPopupMenu::ensureClass() {
+    if (classRegistered_) return;
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_DROPSHADOW;
+    windowClass.lpfnWndProc = &ThemedPopupMenu::StaticWndProc;
+    windowClass.hInstance = ::GetModuleHandleW(nullptr);
+    windowClass.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.lpszClassName = kPopupClass;
+    if (::RegisterClassExW(&windowClass) != 0 || ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        classRegistered_ = true;
+    }
+}
+
+int ThemedPopupMenu::firstEnabledRow() const {
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        if (!items_[i].separator && items_[i].enabled) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int ThemedPopupMenu::highlightableCount() const {
+    int count = 0;
+    for (const auto& item : items_) {
+        if (!item.separator) ++count;
+    }
+    return count;
+}
+
+void ThemedPopupMenu::moveHighlight(int delta) {
+    if (items_.empty()) return;
+    const int count = static_cast<int>(items_.size());
+    int index = hoverRow_ < 0 ? (delta > 0 ? -1 : count) : hoverRow_;
+    for (int step = 0; step < count; ++step) {
+        index += delta;
+        if (index < 0) index = count - 1;
+        if (index >= count) index = 0;
+        if (!items_[static_cast<std::size_t>(index)].separator &&
+            items_[static_cast<std::size_t>(index)].enabled) {
+            hoverRow_ = index;
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+}
+
+int ThemedPopupMenu::hitRow(POINT clientPoint) const {
+    if (clientPoint.x < 0 || clientPoint.y < 0) return -1;
+    const float scaleValue = static_cast<float>(dpi_) / 96.0f;
+    const float y = static_cast<float>(clientPoint.y) / scaleValue;
+    float top = kPaddingDip;
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        const float rowHeight = items_[i].separator ? kSeparatorHeightDip : kRowHeightDip;
+        if (y >= top && y < top + rowHeight) {
+            return items_[i].separator ? -1 : static_cast<int>(i);
+        }
+        top += rowHeight;
+    }
+    return -1;
+}
+
+void ThemedPopupMenu::layoutWindow() {
+    if (hwnd_ == nullptr) return;
+    const float scaleValue = static_cast<float>(dpi_) / 96.0f;
+    const int widthPx = std::max(1, static_cast<int>(std::lround(widthDip_ * scaleValue)));
+    const int heightPx = std::max(1, static_cast<int>(std::lround(heightDip_ * scaleValue)));
+    int x = originPx_.x;
+    int y = originPx_.y;
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    const HMONITOR monitor = ::MonitorFromPoint(originPx_, MONITOR_DEFAULTTONEAREST);
+    if (monitor != nullptr && ::GetMonitorInfoW(monitor, &info) != FALSE) {
+        x = std::clamp(x, static_cast<int>(info.rcWork.left) + 2,
+                       static_cast<int>(info.rcWork.right) - widthPx - 2);
+        y = std::clamp(y, static_cast<int>(info.rcWork.top) + 2,
+                       static_cast<int>(info.rcWork.bottom) - heightPx - 2);
+    }
+    ::SetWindowPos(hwnd_, HWND_TOPMOST, x, y, widthPx, heightPx, SWP_NOACTIVATE);
+}
+
+void ThemedPopupMenu::paint() {
+    if (hwnd_ == nullptr) return;
+    if (!contextReady_) {
+        std::string error;
+        if (!context_.initialize(hwnd_, &error)) return;
+        context_.forceDpi(dpi_);
+        contextReady_ = true;
+    }
+    if (!context_.beginDraw()) return;
+    const Theme& theme = theme_->theme();
+    const float scaleValue = static_cast<float>(dpi_) / 96.0f;
+    const float width = widthDip_;
+    const float height = heightDip_;
+    context_.clear(theme.surfaceElevated);
+    const RectF bounds = RectF::FromXYWH(0.0f, 0.0f, width, height);
+    context_.fillRoundedRect(bounds, kCornerRadiusDip, theme.surfaceElevated);
+    context_.strokeRoundedRect(bounds.inset(0.5f), kCornerRadiusDip, theme.popupBorder, 1.0f);
+    (void)scaleValue;
+    float top = kPaddingDip;
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        const ThemedMenuItem& item = items_[i];
+        if (item.separator) {
+            const float y = top + kSeparatorHeightDip * 0.5f;
+            context_.drawLine({kPaddingDip, y}, {width - kPaddingDip, y}, theme.popupBorder,
+                              1.0f);
+            top += kSeparatorHeightDip;
+            continue;
+        }
+        const RectF row = RectF::FromXYWH(kPaddingDip, top, width - kPaddingDip * 2.0f,
+                                          kRowHeightDip);
+        const bool hovered = static_cast<int>(i) == hoverRow_ && item.enabled;
+        if (hovered) {
+            context_.fillRoundedRect(row.inset(0.0f, 1.0f), 4.0f, theme.popupSelectionBackground);
+        }
+        const D2D1_COLOR_F foreground =
+            item.enabled ? (hovered ? theme.popupSelectionForeground : theme.popupForeground)
+                         : WithAlpha(theme.popupMutedForeground, 0.55f);
+        if (item.checked) {
+            const RectF checkBox = RectF::FromXYWH(row.left + 5.0f, row.center().y - 6.0f, 12.0f,
+                                                   12.0f);
+            if (icons_ != nullptr) {
+                icons_->draw(context_, IconId::Check, checkBox,
+                             item.enabled ? theme.accent : WithAlpha(theme.accent, 0.55f));
+            } else {
+                context_.fillCircle(checkBox.center(), 3.0f, theme.accent);
+            }
+        }
+        const float labelLeft = row.left + kCheckColumnDip;
+        float labelRight = row.right - kPaddingDip;
+        if (!item.shortcut.empty()) {
+            const float shortcutWidth = fonts_->measureWidth(item.shortcut, fonts_->uiSmall());
+            labelRight -= shortcutWidth + kShortcutGapDip;
+            context_.drawText(
+                item.shortcut, fonts_->uiSmall(),
+                RectF::FromXYWH(row.right - kPaddingDip - shortcutWidth, top, shortcutWidth,
+                                kRowHeightDip),
+                item.enabled ? theme.popupMutedForeground
+                             : WithAlpha(theme.popupMutedForeground, 0.45f),
+                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        }
+        context_.drawText(item.label, fonts_->uiSmall(),
+                          RectF::FromXYWH(labelLeft, top, std::max(8.0f, labelRight - labelLeft),
+                                          kRowHeightDip),
+                          foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        top += kRowHeightDip;
+    }
+    context_.endDraw();
+}
+
+void ThemedPopupMenu::finish(UINT id) {
+    result_ = id;
+    running_ = false;
+    if (hwnd_ != nullptr) {
+        ::ReleaseCapture();
+        ::ShowWindow(hwnd_, SW_HIDE);
+    }
+}
+
+bool ThemedPopupMenu::openPopup(HWND owner, std::vector<ThemedMenuItem> items,
+                                POINT screenAnchor, bool alignBottom) {
+    if (!initialized() || owner == nullptr || items.empty()) return false;
+    ensureClass();
+    items_ = std::move(items);
+    owner_ = owner;
+    result_ = 0;
+    hoverRow_ = firstEnabledRow();
+    running_ = false;
+    ignoreFirstRelease_ = true;
+    dpi_ = ::GetDpiForWindow(owner);
+    if (dpi_ == 0) dpi_ = 96;
+    const float scaleValue = static_cast<float>(dpi_) / 96.0f;
+
+    // Measure the widest label / shortcut pair.
+    float labelWidth = 0.0f;
+    float shortcutWidth = 0.0f;
+    float height = kPaddingDip * 2.0f;
+    for (const auto& item : items_) {
+        if (item.separator) {
+            height += kSeparatorHeightDip;
+            continue;
+        }
+        height += kRowHeightDip;
+        labelWidth = std::max(labelWidth, fonts_->measureWidth(item.label, fonts_->uiSmall()));
+        if (!item.shortcut.empty()) {
+            shortcutWidth =
+                std::max(shortcutWidth, fonts_->measureWidth(item.shortcut, fonts_->uiSmall()) +
+                                            kShortcutGapDip);
+        }
+    }
+    widthDip_ = std::clamp(kCheckColumnDip + labelWidth + shortcutWidth + kPaddingDip * 3.0f,
+                           kMinWidthDip, kMaxWidthDip);
+    heightDip_ = height;
+    const int heightPx = static_cast<int>(std::lround(heightDip_ * scaleValue));
+    originPx_ = screenAnchor;
+    if (alignBottom) originPx_.y = screenAnchor.y - heightPx;
+
+    hwnd_ = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kPopupClass, L"",
+                              WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 10, 10, owner,
+                              nullptr, ::GetModuleHandleW(nullptr), this);
+    if (hwnd_ == nullptr) {
+        items_.clear();
+        return false;
+    }
+    const int preference = kDwmWindowCornerRound;
+    ::DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPreference, &preference, sizeof(preference));
+    layoutWindow();
+    return true;
+}
+
+UINT ThemedPopupMenu::show(HWND owner, std::vector<ThemedMenuItem> items, POINT screenAnchor,
+                           bool alignBottom) {
+    if (!openPopup(owner, std::move(items), screenAnchor, alignBottom)) return 0;
+    running_ = true;
+    ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    ::SetCapture(hwnd_);
+    ::SetFocus(hwnd_);
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+
+    while (running_) {
+        MSG message{};
+        if (!::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            ::WaitMessage();
+            continue;
+        }
+        if (message.message == WM_QUIT) {
+            running_ = false;
+            ::PostQuitMessage(static_cast<int>(message.wParam));
+            break;
+        }
+        ::TranslateMessage(&message);
+        ::DispatchMessageW(&message);
+        // The owner may be destroyed by a timer/message while the nested loop
+        // is running (e.g. --smoke); never keep a popup on a dead owner.
+        if (owner_ == nullptr || ::IsWindow(owner_) == 0) {
+            running_ = false;
+        }
+    }
+    if (hwnd_ != nullptr) ::DestroyWindow(hwnd_);
+    hwnd_ = nullptr;
+    context_.shutdown();
+    contextReady_ = false;
+    items_.clear();
+    return result_;
+}
+
+void ThemedPopupMenu::showForCapture(HWND owner, std::vector<ThemedMenuItem> items,
+                                     POINT screenAnchor, bool alignBottom) {
+    // --menu-capture debug path: no nested loop, no capture/focus. The owned
+    // WS_POPUP window is destroyed together with `owner` (or at process exit).
+    if (!openPopup(owner, std::move(items), screenAnchor, alignBottom)) return;
+    ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+    ::UpdateWindow(hwnd_);
+}
+
+LRESULT CALLBACK ThemedPopupMenu::StaticWndProc(HWND hwnd, UINT message, WPARAM wParam,
+                                                LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        auto* self = static_cast<ThemedPopupMenu*>(create->lpCreateParams);
+        if (self != nullptr) {
+            self->hwnd_ = hwnd;
+            ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            return self->proc(hwnd, message, wParam, lParam);
+        }
+    }
+    auto* self = reinterpret_cast<ThemedPopupMenu*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr) return self->proc(hwnd, message, wParam, lParam);
+    return ::DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_NCCREATE:
+            return TRUE;
+        case WM_PAINT: {
+            PAINTSTRUCT paintStruct{};
+            ::BeginPaint(hwnd, &paintStruct);
+            paint();
+            ::EndPaint(hwnd, &paintStruct);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return TRUE;
+        case WM_MOUSEMOVE: {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int row = hitRow(point);
+            if (row != hoverRow_) {
+                hoverRow_ = row;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (ignoreFirstRelease_) {
+                ignoreFirstRelease_ = false;
+                return 0;
+            }
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int row = hitRow(point);
+            if (row >= 0 && items_[static_cast<std::size_t>(row)].enabled) {
+                finish(items_[static_cast<std::size_t>(row)].id);
+            } else {
+                finish(0);
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            if (ignoreFirstRelease_) {
+                ignoreFirstRelease_ = false;
+                return 0;
+            }
+            finish(0);
+            return 0;
+        }
+        case WM_KEYDOWN:
+            switch (wParam) {
+                case VK_UP:
+                    moveHighlight(-1);
+                    return 0;
+                case VK_DOWN:
+                    moveHighlight(1);
+                    return 0;
+                case VK_LEFT:
+                case VK_RIGHT:
+                case VK_HOME: {
+                    hoverRow_ = firstEnabledRow();
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                case VK_END: {
+                    for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
+                        if (!items_[static_cast<std::size_t>(i)].separator &&
+                            items_[static_cast<std::size_t>(i)].enabled) {
+                            hoverRow_ = i;
+                            break;
+                        }
+                    }
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                case VK_RETURN:
+                    if (hoverRow_ >= 0 && hoverRow_ < static_cast<int>(items_.size()) &&
+                        items_[static_cast<std::size_t>(hoverRow_)].enabled) {
+                        finish(items_[static_cast<std::size_t>(hoverRow_)].id);
+                    } else {
+                        finish(0);
+                    }
+                    return 0;
+                case VK_ESCAPE:
+                    finish(0);
+                    return 0;
+                default:
+                    break;
+            }
+            return 0;
+        case WM_SETFOCUS:
+            focusGained_ = true;
+            return 0;
+        case WM_KILLFOCUS:
+            if (focusGained_) finish(0);
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (running_) finish(0);
+            return 0;
+        case WM_NCHITTEST:
+            return HTCLIENT;
+        case WM_DESTROY:
+            hwnd_ = nullptr;
+            return 0;
+        default:
+            break;
+    }
+    return ::DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+}  // namespace npide::ui

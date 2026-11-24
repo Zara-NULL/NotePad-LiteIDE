@@ -32,6 +32,11 @@ struct CommandLineOptions {
     bool printHelp = false;                  // --print-help (stdout, exit 0)
     bool openSettings = false;               // --open-settings (debug/screenshot)
     bool selfTestConfigLifecycle = false;    // --self-test-config-lifecycle
+    int debugOpenMenu = -1;                  // --open-menu <index> (screenshot aid)
+    int menuCaptureIndex = -1;               // --menu-capture <index> (modeless, screenshot aid)
+    std::string openPanel;                   // --open-panel output|problems|search
+    bool openToolchain = false;              // --open-toolchain
+    bool openFind = false;                   // --open-find
     bool imeSelfTest = false;                // --ime-self-test (headless IME probe)
     bool selfTestSingleInstance = false;     // --self-test-single-instance
     int smokeMilliseconds = 1500;

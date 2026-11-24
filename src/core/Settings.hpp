@@ -57,6 +57,14 @@ struct AppSettings {
     // Appended fields keep the pre-existing member layout/source usage intact.
     std::string toolchainActiveId;
     std::vector<std::string> manualToolchainPaths;
+    // v1.1.0 GUI layout / theme switches (UQ-03 / GUI-NFR-02):
+    // persisted as "layout.sidebarWidth" (clamped 200..460),
+    // "layout.panelHeight" (clamped 110..2000), "editor.overlayScrollbars"
+    // and "appearance.experimentalMica".
+    float sidebarWidth = 250.0f;
+    float panelHeight = 220.0f;
+    bool overlayScrollbars = true;
+    bool experimentalMica = false;
 
     static AppSettings FromConfig(const ConfigStore& config);
     void SaveTo(ConfigStore& config) const;

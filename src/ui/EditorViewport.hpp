@@ -57,6 +57,10 @@ struct EditorViewportContext {
     std::function<void()> onCompositionChanged;
     std::function<void(PointF clientPoint, bool fromKeyboard)> onContextMenuRequested;
     std::function<void(Size targetOffset)> onGoToDefinitionRequested;
+    // v1.1.0 (GUI-UX-01): hover diagnostic card asks the host to open the
+    // existing Quick Fix entry point; the card itself never applies edits and
+    // stays disabled for read-only large files.
+    std::function<void(const Diagnostic& diagnostic)> onQuickFixRequested;
 };
 
 class EditorViewport {
@@ -79,6 +83,11 @@ public:
     void setFocused(bool focused);
     bool focused() const { return focused_; }
     void setReadOnly(bool readOnly);
+    // Overlay scrollbars (UQ-03 default on): thin translucent thumbs that grow
+    // on hover and stop covering the end of long lines. Configurable through
+    // editor.overlayScrollbars; the host calls this from applySettings().
+    void setOverlayScrollbars(bool enabled);
+    bool overlayScrollbars() const { return overlayScrollbars_; }
 
     // ---- geometry / caret ------------------------------------------------
     Caret caret() const { return caret_; }
@@ -117,6 +126,9 @@ public:
     bool handleMouseUp(PointF point);
     bool handleMouseWheel(PointF point, float delta, bool ctrl);
     void handleMouseLeave();
+    // Hover affordances (scrollbar expansion, fold arrows, diagnostic card).
+    // Returns true when the hover state changed and a repaint is needed.
+    bool handleMouseHover(PointF point);
     CursorShape cursorAt(PointF point) const;
 
     // ---- IME ---------------------------------------------------------------
@@ -200,6 +212,13 @@ private:
     void drawCaret(D2DContext& ctx);
     void drawScrollbars(D2DContext& ctx);
     void drawImeComposition(D2DContext& ctx);
+    void drawDiagnosticCard(D2DContext& ctx);
+    void drawFoldArrow(D2DContext& ctx, Size line, float top);
+    bool hasFoldAt(Size line) const;
+    int diagnosticAt(PointF point) const;
+    float scrollbarInset() const;
+    RectF verticalScrollbarRect() const;
+    RectF horizontalScrollbarRect() const;
 
     void onDocumentChanged(const DocumentChange& change);
     void onCaretMoved(bool selectionChanged);
@@ -273,6 +292,15 @@ private:
     std::uint64_t themeGeneration_ = 0;
     Size changeListenerToken_ = 0;
     bool hasChangeListener_ = false;
+    // v1.1.0 overlay scrollbar / hover state (GUI-UX-01).
+    bool overlayScrollbars_ = true;
+    bool hoverVerticalScrollbar_ = false;
+    bool hoverHorizontalScrollbar_ = false;
+    int hoverDiagnostic_ = -1;
+    int hoverFoldLine_ = -1;
+    bool quickFixHovered_ = false;
+    RectF quickFixButtonRect_{};
+    unsigned long long scrollbarRevealTick_ = 0;
     std::string cachedText_;
     bool textCacheDirty_ = true;
     std::uint64_t textCacheRevision_ = 0;

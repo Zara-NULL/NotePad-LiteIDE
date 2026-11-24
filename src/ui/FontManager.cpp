@@ -140,7 +140,7 @@ void FontManager::ensureEditorMetrics() {
     if (metricsReady_ || !factory_) return;
     if (!editorFormat_) {
         ensureFamilies();
-        editorFormat_ = font(PointsToDip(settings_.fontSize, dpiScale_), true);
+        editorFormat_ = font(PointsToDip(settings_.fontSize), true);
     }
     refreshMetrics();
 }
@@ -189,19 +189,19 @@ IDWriteTextFormat* FontManager::mono(float dipSize, DWRITE_FONT_WEIGHT weight) {
 }
 
 IDWriteTextFormat* FontManager::ui() {
-    if (!uiFormat_) uiFormat_ = font(PointsToDip(12.0f, dpiScale_), false);
+    if (!uiFormat_) uiFormat_ = font(13.5f, false);
     return uiFormat_.Get();
 }
 
 IDWriteTextFormat* FontManager::uiSmall() {
-    if (!uiSmallFormat_) uiSmallFormat_ = font(PointsToDip(10.5f, dpiScale_), false);
+    if (!uiSmallFormat_) uiSmallFormat_ = font(12.0f, false);
     return uiSmallFormat_.Get();
 }
 
 IDWriteTextFormat* FontManager::uiBold() {
     if (!uiBoldFormat_) {
         uiBoldFormat_ =
-            font(PointsToDip(12.0f, dpiScale_), false, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+            font(13.5f, false, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     }
     return uiBoldFormat_.Get();
 }
@@ -209,13 +209,13 @@ IDWriteTextFormat* FontManager::uiBold() {
 IDWriteTextFormat* FontManager::editor() {
     if (!editorFormat_) {
         ensureFamilies();
-        editorFormat_ = font(PointsToDip(settings_.fontSize, dpiScale_), true);
+        editorFormat_ = font(PointsToDip(settings_.fontSize), true);
     }
     return editorFormat_.Get();
 }
 
 IDWriteTextFormat* FontManager::icon() {
-    if (!iconFormat_) iconFormat_ = font(PointsToDip(13.0f, dpiScale_), false);
+    if (!iconFormat_) iconFormat_ = font(14.0f, false);
     return iconFormat_.Get();
 }
 
@@ -241,15 +241,15 @@ float FontManager::uiLineHeight() {
 }
 
 float FontManager::editorFontSizeDip() const {
-    return PointsToDip(settings_.fontSize, dpiScale_);
+    return PointsToDip(settings_.fontSize);
 }
 
 void FontManager::refreshMetrics() {
     metricsReady_ = true;
-    editorLineHeight_ = std::max(12.0f, PointsToDip(settings_.fontSize, dpiScale_) * 1.36f);
+    editorLineHeight_ = std::max(12.0f, PointsToDip(settings_.fontSize) * 1.36f);
     editorAscent_ = editorLineHeight_ * 0.78f;
-    editorCharWidth_ = std::max(4.0f, PointsToDip(settings_.fontSize, dpiScale_) * 0.6f);
-    uiLineHeight_ = std::max(12.0f, PointsToDip(12.0f, dpiScale_) * 1.45f);
+    editorCharWidth_ = std::max(4.0f, PointsToDip(settings_.fontSize) * 0.6f);
+    uiLineHeight_ = std::max(12.0f, 13.5f * 1.45f);
     if (!factory_ || !editorFormat_) return;
     ::Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
     if (SUCCEEDED(factory_->CreateTextLayout(L"Xg", 2, editorFormat_.Get(), 4096.0f, 4096.0f,

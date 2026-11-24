@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Per-module test binaries so parallel development never blocks on another
-# module's transitive link state. Unit tests never link npide_ui (NFR-09).
+# module's transitive link state. The v1.1.0 GUI milestone adds one dedicated
+# npide_test_ui target (tests/ui/*.cpp) that links npide_ui on purpose for
+# theme/DPI/panel-model regression (U5.1); the other targets stay UI-free.
 
 set(NPIDE_TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -65,6 +67,15 @@ npide_test_exe(npide_test_intel
 npide_test_exe(npide_test_toolchain
     PATTERNS "${NPIDE_TEST_DIR}/unit/toolchain_*.cpp"
     LIBS npide_core npide_security npide_platform npide_toolchain)
+
+# v1.1.0 GUI visual-system regression (U5.1): theme v2 token/contrast/clamp,
+# PointsToDip DPI math and BuildPanel model logic. This is the one test target
+# that links npide_ui explicitly (the v1.1.0 GUI milestone requests it); all
+# other unit targets remain UI-free.
+npide_test_exe(npide_test_ui
+    PATTERNS "${NPIDE_TEST_DIR}/ui/*.cpp"
+    LIBS npide_ui npide_editor npide_intel npide_toolchain
+         d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)
 
 npide_test_exe(npide_fuzz_smoke
     PATTERNS "${NPIDE_TEST_DIR}/fuzz/*.cpp"

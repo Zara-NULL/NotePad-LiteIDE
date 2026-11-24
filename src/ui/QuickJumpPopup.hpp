@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Breadcrumb-driven quick jump popup (FR-22 / W3.4): sibling file list with
-// incremental typing filter, outline tree list and quick-open mode.
+// Breadcrumb-driven quick jump popup (FR-22 / W3.4 / v1.1.0 GUI-DLG-03):
+// incremental typing filter with fuzzy-match character highlighting, a top
+// mode-pill strip (path jump / outline / quick open / workspace symbols),
+// semantic symbol badges, a thin internal scrollbar and a keyboard-hint footer.
 #pragma once
 
 #include <windows.h>
@@ -8,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/Types.hpp"
@@ -37,6 +40,10 @@ public:
     struct Delegate {
         std::function<void(const PopupItem&)> onAccept;
         std::function<void()> onDismiss;
+        // Appended (existing 2-lambda aggregate initialisers keep compiling):
+        // clicking a top mode pill asks the host window to re-open the popup in
+        // that mode (the popup itself has no data source).
+        std::function<void(Mode)> onModeRequested;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -63,7 +70,17 @@ private:
     void acceptSelected();
     const PopupItem* selectedItem() const;
     float rowHeight() const;
-    float filterHeight() const;
+    float modeRowHeight() const { return 26.0f; }
+    float filterHeight() const { return 32.0f; }
+    float footerHeight() const { return 22.0f; }
+    RectF modePillRect(int index) const;
+    RectF scrollbarTrackRect() const;
+    // Fuzzy subsequence highlights of `filter` inside `label` as
+    // (highlighted, text) runs (ASCII case-insensitive).
+    static std::vector<std::pair<bool, std::string>> highlightRuns(const std::string& label,
+                                                                   const std::string& filter);
+    void drawSymbolBadge(D2DContext& context, const RectF& box, const PopupItem& item);
+    void drawFooter(D2DContext& context);
 
     FontManager* fonts_ = nullptr;
     ThemeManager* theme_ = nullptr;
@@ -80,7 +97,9 @@ private:
     int selected_ = 0;
     int scroll_ = 0;
     int hoverRow_ = -1;
+    int hoverPill_ = -1;
     int visibleRows_ = 10;
+    bool draggingThumb_ = false;
 };
 
 }  // namespace npide::ui

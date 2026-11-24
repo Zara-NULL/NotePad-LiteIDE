@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Virtualized workspace file tree (FR-06 / W2.4): lazy directory expansion,
-// flat row list rendering (10,000+ entries stay smooth), click to open.
+// Virtualized workspace file tree (FR-06 / W2.4 / v1.1.0 GUI-PNL-02): lazy
+// directory expansion, flat row list rendering (10,000+ entries stay smooth),
+// hierarchical indent guides, accent selection bar, muted VCS/build folders,
+// header micro-buttons (collapse-all / locate-current / refresh) and a node
+// context-menu callback delegated to the host window.
 #pragma once
 
 #include <windows.h>
@@ -26,6 +29,13 @@ public:
         std::function<void(const std::filesystem::path&)> onOpenFolder;
         std::function<void()> onRefreshRequested;
         std::function<void()> onCloseRequested;
+        // v1.1.0 additions (appended; the existing 4-lambda aggregate
+        // initialiser in MainWindow keeps compiling):
+        // 右键菜单：宿主窗口用 ThemedPopupMenu 弹出 打开/复制路径/在资源管理器
+        // 中显示/刷新，PointF 为客户端 DIP 坐标。
+        std::function<void(const std::filesystem::path& path, PointF clientPoint)> onContextMenu;
+        // 标题栏"定位当前文件"微按钮：宿主窗口 reveal 活动文档路径。
+        std::function<void()> onLocateCurrentRequested;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -41,6 +51,9 @@ public:
     void clear();
     void refresh();
     void reveal(const std::filesystem::path& file);
+    // Collapses every expanded directory except the root (header 全部折叠).
+    void collapseAll();
+    const std::filesystem::path& selectedPath() const { return selected_; }
 
     void paint(D2DContext& context);
     bool onMouseMove(PointF point);
@@ -56,6 +69,7 @@ private:
         bool directory = false;
         bool expanded = false;
         bool loaded = false;
+        bool muted = false;  // VCS metadata / build outputs: drawn dimmed
         int depth = 0;
         std::vector<std::size_t> children;
     };
@@ -67,7 +81,10 @@ private:
     int rowAtY(float y) const;
     float rowHeight() const;
     RectF headerRect() const;
-    RectF refreshRect() const;
+    RectF headerButtonRect(int slot) const;
+    RectF refreshRect() const { return headerButtonRect(0); }
+    void paintHeaderButton(D2DContext& context, int slot, D2D1_COLOR_F color);
+    void ensureSelectedVisible();
 
     FontManager* fonts_ = nullptr;
     ThemeManager* theme_ = nullptr;
@@ -80,6 +97,7 @@ private:
     std::vector<std::size_t> rows_;
     float scrollY_ = 0.0f;
     int hoverRow_ = -1;
+    int hoverButton_ = -1;
     std::filesystem::path selected_;
     std::size_t entryCount_ = 0;
     bool refreshing_ = false;

@@ -1,0 +1,41 @@
+=== debug : configure + Debug build ===
+=== release : configure + Release build ===
+=== asan : configure + RelWithDebInfo build ===
+=== CLI contract (DOC-R4-01 / BR-23) ===
+=== Config lifecycle self-check (RAC-19 / RAC-20 / RAC-21) ===
+=== Single-instance self-check (regression) ===
+=== Startup / memory (Release, --benchmark 3 samples) ===
+=== GUI smoke matrix (v1.1.0 debug switches, hidden windows) ===
+smoke[--smoke 4000]=0
+smoke[--open-settings --smoke 4000]=0
+smoke[--open-panel output --smoke 4000]=0
+smoke[--open-panel problems --smoke 4000]=0
+smoke[--open-panel search --smoke 4000]=0
+smoke[--open-toolchain --smoke 4000]=0
+smoke[--open-find --smoke 4000]=0
+smoke[--menu-capture 0 --smoke 4000]=0
+smoke[--self-test-single-instance]=0
+smoke[--self-test-config-lifecycle]=0
+=== Visual evidence v1.1.0 (DPI-aware PrintWindow matrix) ===
+[v110-toolchain.png] CAPTURED _logs/v110/v110-toolchain-popup.png 1025x700 printwindow=1 dpi=permonitorv2
+[v110-toolchain.png] EXITCODE 0
+[v110-menu-dark.png] CAPTURED _logs/v110/v110-menu-dark.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-menu-dark.png] CAPTURED _logs/v110/v110-menu-dark-popup.png 289x494 printwindow=1 dpi=permonitorv2
+[v110-menu-dark.png] EXITCODE 0
+[v110-dpi150.png] CAPTURED _logs/v110/v110-dpi150.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-dpi150.png] EXITCODE 0
+[v110-dpi200.png] CAPTURED _logs/v110/v110-dpi200.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-dpi200.png] EXITCODE 0
+[v110-workspace-light.png] CAPTURED _logs/v110/v110-workspace-light.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-workspace-light.png] EXITCODE 0
+[v110-workspace-contrast.png] CAPTURED _logs/v110/v110-workspace-contrast.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-workspace-contrast.png] EXITCODE 0
+[v110-settings-appearance.png] CAPTURED _logs/v110/v110-settings-appearance.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-settings-appearance.png] EXITCODE 0
+[v110-settings-editor.png] CAPTURED _logs/v110/v110-settings-editor.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-settings-editor.png] EXITCODE 0
+[v110-settings-intel.png] CAPTURED _logs/v110/v110-settings-intel.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-settings-intel.png] EXITCODE 0
+[v110-settings-toolchain.png] CAPTURED _logs/v110/v110-settings-toolchain.png 1240x820 printwindow=1 dpi=permonitorv2
+[v110-settings-toolchain.png] EXITCODE 0
+=== Packaged-product E2E: reported OpenSettings crash scenario (RAC-19) ===

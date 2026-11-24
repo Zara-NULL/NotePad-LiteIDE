@@ -2,6 +2,9 @@
 // Main window: lifecycle, custom Mica chrome, layout, painting and input route.
 #include "ui/MainWindow.hpp"
 
+#include "ui/SettingsTab.hpp"
+#include "ui/WelcomeView.hpp"
+
 #include <dwmapi.h>
 #include <imm.h>
 #include <psapi.h>
@@ -15,6 +18,7 @@
 #include <filesystem>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "core/Encoding.hpp"
@@ -62,11 +66,13 @@ constexpr UINT_PTR kTimerSmoke = 5;
 constexpr UINT_PTR kTimerMessage = 6;
 constexpr UINT_PTR kTimerIdleTrim = 7;
 constexpr UINT_PTR kTimerBenchmark = 8;
+constexpr UINT_PTR kTimerAnim = 9;
+constexpr UINT_PTR kTimerStatusPulse = 10;
 
 constexpr float kTitleBarHeight = 40.0f;
 constexpr float kMenuBarHeight = 28.0f;
-constexpr float kBannerHeight = 34.0f;
-constexpr float kBreadcrumbHeight = 26.0f;
+constexpr float kBannerHeight = 36.0f;
+constexpr float kBreadcrumbHeight = 28.0f;
 constexpr float kStatusBarHeight = 28.0f;
 constexpr float kSidebarWidth = 250.0f;
 constexpr float kCaptionButtonWidth = 46.0f;
@@ -75,6 +81,46 @@ constexpr float kCaptionAreaWidth = kCaptionButtonWidth * 3.0f;
 
 std::string PathToUtf8(const std::filesystem::path& path) {
     return npide::path::PathToUtf8(path);
+}
+
+// U2.6: compact pill button used by the top banners. Radius = height / 2 so it
+// reads as a capsule; the label keeps >= 6 DIP horizontal inner padding (the
+// >= 4 DIP minimum from the spec plus the outline inset).
+void DrawBannerCapsule(D2DContext& context, FontManager& fonts, const RectF& rect,
+                       std::wstring_view label, D2D1_COLOR_F background,
+                       D2D1_COLOR_F foreground, D2D1_COLOR_F border) {
+    const float radius = rect.height() * 0.5f;
+    context.fillRoundedRect(rect, radius, background);
+    context.strokeRoundedRect(rect, radius, border, 1.0f);
+    context.drawText(label, fonts.uiSmall(), rect.inset(6.0f, 0.0f), foreground,
+                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                     true);
+}
+
+// Capsule width = measured label + 2 x 12 DIP padding, clamped to a readable
+// minimum so a 200% DPI layout still has room for the Chinese label.
+float BannerCapsuleWidth(FontManager& fonts, std::wstring_view label, float minimum) {
+    return std::clamp(fonts.measureWidth(label, fonts.uiSmall()) + 24.0f, minimum, 260.0f);
+}
+
+// U2.2: copy a short string (file path) to the clipboard (CF_UNICODETEXT).
+void CopyTextToClipboard(std::wstring_view text) {
+    if (text.empty() || ::OpenClipboard(nullptr) == FALSE) return;
+    ::EmptyClipboard();
+    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (memory != nullptr) {
+        void* data = ::GlobalLock(memory);
+        if (data != nullptr) {
+            std::memcpy(data, text.data(), text.size() * sizeof(wchar_t));
+            static_cast<wchar_t*>(data)[text.size()] = L'\0';
+            ::GlobalUnlock(memory);
+            if (::SetClipboardData(CF_UNICODETEXT, memory) == nullptr) ::GlobalFree(memory);
+        } else {
+            ::GlobalFree(memory);
+        }
+    }
+    ::CloseClipboard();
 }
 
 
@@ -106,6 +152,8 @@ MainWindow::~MainWindow() {
         ::KillTimer(hwnd_, kTimerMessage);
         ::KillTimer(hwnd_, kTimerIdleTrim);
         ::KillTimer(hwnd_, kTimerBenchmark);
+        ::KillTimer(hwnd_, kTimerAnim);
+        ::KillTimer(hwnd_, kTimerStatusPulse);
         caretTimer_ = 0;
         draftTimer_ = 0;
         externalTimer_ = 0;
@@ -116,6 +164,7 @@ MainWindow::~MainWindow() {
         benchmarkTimer_ = 0;
         idleTrimScheduled_ = false;
     }
+    animClock_.shutdown();
     if (liveWindow_) liveWindow_->store(nullptr);
     editor_.setDocument(nullptr, nullptr);
 }
@@ -231,9 +280,20 @@ bool MainWindow::createWindow() {
         // consistent simulated DPI (validation only; real monitors unaffected).
         d2d_.forceDpi(debugDpiValue_);
     }
-    theme_.setMode(services_->settings.theme);
+    if (services_->config != nullptr) {
+        sidebarWidthDip_ = static_cast<float>(
+            services_->config->getInt("layout.sidebarWidth", static_cast<int>(sidebarWidthDip_)));
+        panelHeightDip_ = static_cast<float>(
+            services_->config->getInt("layout.panelHeight", static_cast<int>(panelHeightDip_)));
+    }
     theme_.initialize(services_->paths.themesDir);
     theme_.setCodeTheme(services_->settings.codeTheme);
+    const std::string namedTheme =
+        services_->config != nullptr ? services_->config->getString("appearance.themeName", "")
+                                     : std::string();
+    if (namedTheme.empty() || !theme_.setThemeByName(namedTheme)) {
+        theme_.setMode(services_->settings.theme);
+    }
     fonts_.initialize(d2d_.dwriteFactory(), services_->settings.editor, static_cast<float>(dpi_) / 96.0f);
     icons_.initialize(&d2d_);
     // If the composition renderer could not be created, drop the extended
@@ -258,6 +318,18 @@ bool MainWindow::createWindow() {
 }
 
 void MainWindow::initializeSubsystems() {
+    // GUI-SYS-05: event-driven animation clock (only a live timer while a
+    // transition is travelling; idle windows schedule zero animation ticks).
+    animClock_.initialize(hwnd_, kTimerAnim, [this]() { invalidateAll(); });
+    animClock_.snap(0, 1.0f);
+    themedPopup_.initialize(&fonts_, &theme_, &icons_);
+    settingsTab_ = std::make_unique<SettingsTab>();
+    settingsTab_->initialize(&fonts_, &theme_, &icons_);
+    settingsTab_->setSettings(services_->settings,
+        services_->config ? services_->config->getString("appearance.themeName", "") : std::string());
+    settingsTab_->setDelegate(SettingsTab::Delegate{
+        [this](const AppSettings& st, const std::string& tn) { applySettingsFromTab(st, tn); },
+        [this]() { openConfigJsonSource(); }});
     // ---- components --------------------------------------------------------
     tabBar_.initialize(&fonts_, &theme_, &icons_);
     tabBar_.setDelegate(TabBar::Delegate{
@@ -278,26 +350,19 @@ void MainWindow::initializeSubsystems() {
             invalidateAll();
         },
         [this](int index, PointF screenPoint) {
-            HMENU menu = ::CreatePopupMenu();
-            if (menu == nullptr) return;
-            ::AppendMenuW(menu, MF_STRING, 1, L"关闭");
-            ::AppendMenuW(menu, MF_STRING, 2, L"关闭其他标签页");
-            ::AppendMenuW(menu, MF_STRING, 3, L"复制完整路径");
-            // R1.3 / UI-DEF-03: the delegate hands over client DIPs; menus need
-            // physical screen coordinates (multiply by dpi/96 *before* mapping).
-            POINT menuAnchor{static_cast<LONG>(std::lround(screenPoint.x * scale())),
-                             static_cast<LONG>(std::lround(screenPoint.y * scale()))};
-            ::ClientToScreen(hwnd_, &menuAnchor);
-            const int selected = static_cast<int>(::TrackPopupMenu(
-                menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, menuAnchor.x, menuAnchor.y, 0,
-                hwnd_, nullptr));
-            ::DestroyMenu(menu);
+            // GUI-TAB-02: theme-drawn tab context menu.
+            POINT anchor{static_cast<LONG>(std::lround(screenPoint.x * scale())),
+                         static_cast<LONG>(std::lround(screenPoint.y * scale()))};
+            ::ClientToScreen(hwnd_, &anchor);
+            std::vector<ThemedMenuItem> items;
+            items.push_back(ThemedMenuItem{L"关闭", L"", 1, false, false, true});
+            items.push_back(ThemedMenuItem{L"关闭其他标签页", L"", 2, false, false, true});
+            items.push_back(ThemedMenuItem{L"复制完整路径", L"", 3, false, false, true});
+            const UINT selected = showThemedMenu(std::move(items), anchor, false);
             if (selected == 1) {
                 closeTab(index, false);
             } else if (selected == 2) {
-                // R1.4 / UI-DEF-04: never discard unsaved work in bulk. Close
-                // the other tabs one by one and stop as soon as the user
-                // cancels a save prompt.
+                // R1.4 / UI-DEF-04: never discard unsaved work in bulk.
                 for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
                     if (i == index) continue;
                     if (!closeTab(i, false)) break;
@@ -338,6 +403,7 @@ void MainWindow::initializeSubsystems() {
             detachTabToNewWindow(index, POINT{static_cast<LONG>(x), static_cast<LONG>(y)});
         }});
     menuBar_.initialize(&fonts_, &theme_);
+    menuBar_.setIconAssets(&icons_);
     menuBar_.setTranslucent(d2d_.composited());
     menuBar_.setDelegate(MenuBar::Delegate{
         [this](Command command) { return commands_.isChecked(command); },
@@ -351,6 +417,17 @@ void MainWindow::initializeSubsystems() {
     breadcrumb_.setDelegate(BreadcrumbBar::Delegate{
         [this](int index) { onBreadcrumbPathClicked(index); },
         [this](int index) { onBreadcrumbSymbolClicked(index); }, [this]() { showQuickOpenPopup(); }});
+    // U1.5: welcome page (empty-workspace state) uses the normal command paths.
+    welcome_.initialize(&fonts_, &theme_, &icons_);
+    welcome_.setDelegate(WelcomeView::Delegate{
+        [this]() { commands_.execute(Command::NewFile); },
+        [this]() { commands_.execute(Command::OpenFile); },
+        [this]() { commands_.execute(Command::OpenFolder); },
+        [this]() { commands_.execute(Command::OpenSettings); },
+        [this](const std::filesystem::path& path) {
+            openFile(path, std::nullopt, FileOpenSource::Recent);
+        }});
+    tooltip_.initialize(&fonts_, &theme_);
     fileTree_.initialize(&fonts_, &theme_, &icons_);
     fileTree_.setDelegate(FileTreePanel::Delegate{
         [this](const std::filesystem::path& path) {
@@ -359,6 +436,31 @@ void MainWindow::initializeSubsystems() {
         [this](const std::filesystem::path&) {}, [this]() { refreshFileTree(); }, [this]() {
             sidebarVisible_ = false;
             relayoutAndPaint();
+        },
+        // U2.2 / v1.1.0: right-click on a tree row -> self-drawn context menu.
+        [this](const std::filesystem::path& path, PointF clientPoint) {
+            POINT anchor{static_cast<LONG>(std::lround(clientPoint.x * scale())),
+                         static_cast<LONG>(std::lround(clientPoint.y * scale()))};
+            ::ClientToScreen(hwnd_, &anchor);
+            std::vector<ThemedMenuItem> items;
+            items.push_back(ThemedMenuItem{L"打开", L"", 1});
+            items.push_back(ThemedMenuItem{L"复制完整路径", L"", 2});
+            items.push_back(ThemedMenuItem{L"", L"", 0, true});
+            items.push_back(ThemedMenuItem{L"刷新文件树", L"", 3});
+            const UINT selected = showThemedMenu(std::move(items), anchor, false);
+            if (selected == 1) {
+                std::error_code directoryError;
+                if (std::filesystem::is_directory(path, directoryError)) {
+                    openFolder(path);
+                } else {
+                    openFile(path, std::nullopt, FileOpenSource::TreeView);
+                }
+            } else if (selected == 2) {
+                CopyTextToClipboard(path.wstring());
+                setTransientMessage("已复制路径: " + npide::path::PathToUtf8(path));
+            } else if (selected == 3) {
+                refreshFileTree();
+            }
         }});
     buildPanel_.initialize(&fonts_, &theme_, &icons_);
     buildPanel_.setDelegate(BuildPanel::Delegate{
@@ -366,7 +468,12 @@ void MainWindow::initializeSubsystems() {
             openLocation(file, line, column);
         },
         [this]() { stopBuild(); }, [this]() { toggleBuildPanel(); },
-        [this]() { buildPanel_.clearOutput(); buildPanel_.clearProblems(); }});
+        [this]() { buildPanel_.clearOutput(); buildPanel_.clearProblems(); },
+        // U2.3: the panel's maximize button only asks the host to relayout.
+        [this]() {
+            buildPanelMaximized_ = !buildPanelMaximized_;
+            relayoutAndPaint();
+        }});
     quickJump_.initialize(&fonts_, &theme_, &icons_);
     quickJump_.setDelegate(QuickJumpPopup::Delegate{
         [this](const PopupItem& item) {
@@ -387,7 +494,27 @@ void MainWindow::initializeSubsystems() {
             }
             invalidateAll();
         },
-        [this]() { invalidateAll(); }});
+        [this]() { invalidateAll(); },
+        // U3.3: clicking a mode pill re-opens the popup with that mode's data.
+        [this](QuickJumpPopup::Mode mode) {
+            switch (mode) {
+                case QuickJumpPopup::Mode::QuickOpen:
+                    showQuickOpenPopup();
+                    break;
+                case QuickJumpPopup::Mode::Outline:
+                    showOutlinePopup();
+                    break;
+                case QuickJumpPopup::Mode::WorkspaceSymbol:
+                    showWorkspaceSymbolPopup();
+                    break;
+                case QuickJumpPopup::Mode::PathJump:
+                    if (!breadcrumbDirectories_.empty()) {
+                        onBreadcrumbPathClicked(
+                            static_cast<int>(breadcrumbDirectories_.size()) - 1);
+                    }
+                    break;
+            }
+        }});
     intelliSense_.initialize(&fonts_, &theme_, &icons_);
     intelliSense_.setDelegate(IntelliSensePopup::Delegate{
         [this](const CompletionItem& item) { acceptCompletion(item); },
@@ -402,6 +529,7 @@ void MainWindow::initializeSubsystems() {
         [this](std::string_view) { replaceCurrentMatch(); },
         [this](std::string_view) { replaceAllMatches(); }});
     toolchainDialog_.initialize(instance_);
+    toolchainDialog_.setVisuals(&fonts_, &theme_, &icons_);
     toolchainDialog_.setDelegate(ToolchainDialog::Delegate{
         [this](const std::string& id) {
             activeToolchainId_ = id;
@@ -524,8 +652,10 @@ void MainWindow::initializeSubsystems() {
     editorContext.onContextMenuRequested = [this](PointF point, bool fromKeyboard) {
         onEditorContextMenu(point, fromKeyboard);
     };
+    editorContext.onQuickFixRequested = [this](const Diagnostic&) { showQuickFixMenu(); };
     editor_.initialize(editorContext);
     editor_.setSettings(services_->settings.editor);
+    editor_.setOverlayScrollbars(services_->settings.overlayScrollbars);
     tabBar_.setTabs({});
 
     // ---- commands / menus ---------------------------------------------------
@@ -595,6 +725,34 @@ void MainWindow::initializeSubsystems() {
         // Scripted/screenshot mode: open userdata/config.json once ready.
         queueUiTask([this]() { commands_.execute(Command::OpenSettings); });
     }
+    if (options_.debugOpenMenu >= 0) {
+        const int menuIndex = options_.debugOpenMenu;
+        queueUiTask([this, menuIndex]() { menuBar_.openMenu(hwnd_, menuIndex); });
+    }
+    if (options_.menuCaptureIndex >= 0) {
+        // --menu-capture: modeless self-drawn menu kept on screen for the
+        // screenshot tool (no nested modal loop, no command dispatched).
+        const int menuIndex = options_.menuCaptureIndex;
+        queueUiTask([this, menuIndex]() { menuBar_.openMenuForCapture(hwnd_, menuIndex); });
+    }
+    if (!options_.openPanel.empty()) {
+        const std::string panel = options_.openPanel;
+        queueUiTask([this, panel]() {
+            buildPanelVisible_ = true;
+            BuildPanel::Tab tab = BuildPanel::Tab::Output;
+            if (panel == "problems") tab = BuildPanel::Tab::Problems;
+            if (panel == "search") tab = BuildPanel::Tab::Search;
+            buildPanel_.setTab(tab);
+            buildPanel_.populateDebugDemo(tab);
+            relayoutAndPaint();
+        });
+    }
+    if (options_.openToolchain) {
+        queueUiTask([this]() { openToolchainDialog(); });
+    }
+    if (options_.openFind) {
+        queueUiTask([this]() { showFindBar(true); });
+    }
     if (options_.portable) {
         setTransientMessage("已启用 --portable 便携模式，数据目录: " +
                             npide::path::PathToUtf8(services_->paths.baseDir));
@@ -613,7 +771,10 @@ void MainWindow::shutdown() {
         ::KillTimer(hwnd_, kTimerMessage);
         ::KillTimer(hwnd_, kTimerIdleTrim);
         ::KillTimer(hwnd_, kTimerBenchmark);
+        ::KillTimer(hwnd_, kTimerAnim);
+        ::KillTimer(hwnd_, kTimerStatusPulse);
     }
+    animClock_.shutdown();
     flushDrafts();
     saveSessionState();
     saveSettings();
@@ -657,6 +818,12 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_GETMINMAXINFO:
             WindowChrome::handleGetMinMaxInfo(hwnd, reinterpret_cast<MINMAXINFO*>(lParam));
             return 0;
+        case WM_ACTIVATE: {
+            const bool active = LOWORD(wParam) != WA_INACTIVE;
+            // GUI-TAB-01: unfocused windows gently fade title/tab chrome to 65%.
+            animClock_.animate(0, active ? 1.0f : 0.65f, 6.0f);
+            return 0;
+        }
         case WM_ERASEBKGND:
             return TRUE;
         case WM_PAINT: {
@@ -692,6 +859,7 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_MOUSELEAVE: {
             hoverCaptionButton_ = 0;
+            tooltip_.hide();
             fileTree_.onMouseMove(PointF{-1.0f, -1.0f});
             statusBar_.onMouseMove(PointF{-1.0f, -1.0f});
             breadcrumb_.onMouseMove(PointF{-1.0f, -1.0f});
@@ -742,6 +910,13 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             lastActivityTick_ = ::GetTickCount64();
+            // GUI-PNL-04: the build panel owns Up/Down/Enter while its body has
+            // the keyboard focus (cleared by clicking anywhere outside it).
+            if (message == WM_KEYDOWN && buildPanelVisible_ && buildPanel_.hasKeyboardFocus() &&
+                buildPanel_.handleKeyDown(wParam)) {
+                invalidateAll();
+                return 0;
+            }
             onKeyDown(wParam);
             return 0;
         case WM_CHAR:
@@ -882,6 +1057,17 @@ void MainWindow::onTimer(UINT_PTR timerId) {
             rebuildBreadcrumbs();
             invalidateAll();
             break;
+        case kTimerAnim:
+            animClock_.tick(kTimerAnim);
+            break;
+        case kTimerStatusPulse:
+            if (statusBar_.needsAnimation()) {
+                invalidateAll();
+            } else {
+                ::KillTimer(hwnd_, kTimerStatusPulse);
+                statusPulseTimer_ = 0;
+            }
+            break;
         case kTimerMessage:
             ::KillTimer(hwnd_, kTimerMessage);
             messageTimer_ = 0;
@@ -1019,14 +1205,34 @@ void MainWindow::computeLayout() {
         services_->settings.showStatusBar ? statusRect_.top : height;
     buildPanelVisible_ = buildPanelVisible_ && !focusMode_;
     float panelHeight = 0.0f;
+    const float contentHeight = std::max(80.0f, contentBottom - top);
+    buildPanel_.setMaximized(buildPanelMaximized_);
     if (buildPanelVisible_) {
-        panelHeight = std::min(240.0f, std::max(120.0f, (contentBottom - top) * 0.34f));
+        // U2.1: user-resizable, clamped to [110 DIP, 60% of content height].
+        // U2.3: the maximize button expands the panel up to the status bar.
+        const float maxPanel = std::max(110.0f, contentHeight * 0.60f);
+        panelHeight = buildPanelMaximized_ ? contentHeight
+                                           : std::clamp(panelHeightDip_, 110.0f, maxPanel);
         buildPanelRect_ = RectF::FromXYWH(0.0f, contentBottom - panelHeight, width, panelHeight);
+        // 4 DIP hot zone straddling the panel's top edge.
+        panelSplitterRect_ =
+            RectF::FromXYWH(0.0f, buildPanelRect_.top - 2.0f, width, 4.0f);
     } else {
         buildPanelRect_ = {};
+        panelSplitterRect_ = {};
     }
     sidebarVisible_ = sidebarVisible_ && !focusMode_;
-    const float sidebarWidth = sidebarVisible_ ? std::min(kSidebarWidth, width * 0.36f) : 0.0f;
+    float sidebarWidth = 0.0f;
+    if (sidebarVisible_) {
+        // U2.1: [200 DIP, min(460 DIP, 42% of width)].
+        const float maxSidebar = std::max(200.0f, std::min(460.0f, width * 0.42f));
+        sidebarWidth = std::clamp(sidebarWidthDip_, 200.0f, maxSidebar);
+        sidebarSplitterRect_ =
+            RectF::FromXYWH(sidebarWidth - 2.0f, top, 4.0f,
+                            std::max(1.0f, contentBottom - panelHeight - top));
+    } else {
+        sidebarSplitterRect_ = {};
+    }
     if (sidebarVisible_) {
         sidebarRect_ = RectF::FromXYWH(0.0f, top, sidebarWidth,
                                       contentBottom - panelHeight - top);
@@ -1054,6 +1260,38 @@ void MainWindow::computeLayout() {
     statusBar_.setBounds(statusRect_);
     editor_.setBounds(editorRect_);
     findBar_.setBounds(findBar_.preferredBounds(editorRect_));
+    // U1.5: the welcome page owns the empty untitled editor canvas; refresh the
+    // recent-file list on every hidden -> visible transition (cheap, cached).
+    const bool showWelcome = welcomeShouldShow();
+    if (showWelcome && !welcomeVisible_) refreshWelcomeRecentFiles();
+    welcomeVisible_ = showWelcome;
+    welcome_.setVisible(showWelcome);
+    welcome_.setBounds(editorRect_);
+}
+
+bool MainWindow::welcomeShouldShow() const {
+    if (focusMode_ || settingsVisible_) return false;
+    if (activeTab_ < 0 || activeTab_ >= static_cast<int>(tabs_.size())) return true;
+    const TabState& tab = tabs_[static_cast<std::size_t>(activeTab_)];
+    if (!tab.document) return true;
+    // A brand new, untouched, still-empty untitled buffer is the "no document"
+    // state: it shows the welcome page and disappears on the first edit.
+    if (!tab.document->isUntitled() || tab.document->modified()) return false;
+    return tab.document->length() == 0;
+}
+
+void MainWindow::refreshWelcomeRecentFiles() {
+    std::vector<std::filesystem::path> recent;
+    if (services_ != nullptr && services_->config != nullptr) {
+        const std::vector<std::string> entries = services_->config->recentFiles();
+        recent.reserve(std::min<std::size_t>(8, entries.size()));
+        for (const std::string& entry : entries) {
+            if (recent.size() >= 8) break;
+            if (entry.empty()) continue;
+            recent.emplace_back(Utf8ToWide(entry));
+        }
+    }
+    welcome_.setRecentFiles(std::move(recent));
 }
 
 void MainWindow::relayoutAndPaint() {
@@ -1122,15 +1360,17 @@ void MainWindow::paint() {
         d2d_.clear(theme.windowBackground);
         d2d_.fillVerticalGradient(titleBarRect_, theme.titleBarTop, theme.titleBarBottom);
     }
+    tabBar_.setChromeOpacity(windowFocusDim());
     d2d_.drawLine({0.0f, kTitleBarHeight - 0.5f}, {clientWidthDip_, kTitleBarHeight - 0.5f},
-                  theme.windowBorder, 1.0f);
+                  WithAlpha(theme.windowBorder, windowFocusDim()), 1.0f);
     const RectF iconRect = RectF::FromXYWH(12.0f, (kTitleBarHeight - 18.0f) * 0.5f, 18.0f, 18.0f);
-    icons_.draw(d2d_, IconId::App, iconRect, theme.accent);
+    icons_.draw(d2d_, IconId::App, iconRect, WithAlpha(theme.accent, windowFocusDim()));
     const float brandWidth = productLabelWidth();
     if (clientWidthDip_ > brandWidth + 520.0f) {
         d2d_.drawText("NotePad-LiteIDE", fonts_.uiBold(),
                       RectF::FromXYWH(36.0f, 0.0f, brandWidth - 52.0f, kTitleBarHeight),
-                      theme.titleBarForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                      WithAlpha(theme.titleBarForeground, windowFocusDim()),
+                      DWRITE_TEXT_ALIGNMENT_LEADING,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
     }
     tabBar_.paint(d2d_);
@@ -1139,7 +1379,19 @@ void MainWindow::paint() {
     if (trustBannerVisible_ || externalBannerVisible_) drawTrustBanner(d2d_);
     if (breadcrumbVisible_) breadcrumb_.paint(d2d_);
     if (sidebarVisible_) fileTree_.paint(d2d_);
+    // GUI-PNL-01: 4 DIP splitter hot zones; highlight while hovered or dragged.
+    if (sidebarVisible_ && (hoverSidebarSplitter_ || resizeDragMode_ == 1)) {
+        d2d_.fillRect(RectF::FromXYWH(sidebarRect_.right - 1.0f, sidebarRect_.top, 2.0f,
+                                      sidebarRect_.height()),
+                      theme.accent);
+    }
+    if (buildPanelVisible_ && (hoverPanelSplitter_ || resizeDragMode_ == 2)) {
+        d2d_.fillRect(RectF::FromXYWH(0.0f, buildPanelRect_.top - 1.0f, clientWidthDip_, 2.0f),
+                      theme.accent);
+    }
     editor_.paint(d2d_);
+    if (welcomeVisible_) welcome_.paint(d2d_);
+    if (settingsVisible_ && settingsTab_) settingsTab_->paint(d2d_, editorRect_);
     if (buildPanelVisible_) buildPanel_.paint(d2d_);
     if (services_->settings.showStatusBar) {
         updateStatusBar();
@@ -1181,8 +1433,9 @@ void MainWindow::drawCaptionButtons(D2DContext& context) {
         IconId icon = IconId::Minimize;
         if (index == 1) icon = maximized ? IconId::Restore : IconId::Maximize;
         if (index == 2) icon = IconId::Close;
-        const D2D1_COLOR_F color = (hover && id == 3) ? theme.closeButtonForegroundHover
-                                                      : theme.titleBarForeground;
+        const D2D1_COLOR_F baseColor = (hover && id == 3) ? theme.closeButtonForegroundHover
+                                                          : theme.titleBarForeground;
+        const D2D1_COLOR_F color = WithAlpha(baseColor, windowFocusDim());
         icons_.draw(context, icon,
                     RectF::FromXYWH(rect.center().x - 7.0f, rect.center().y - 7.0f, 14.0f, 14.0f),
                     color);
@@ -1190,27 +1443,37 @@ void MainWindow::drawCaptionButtons(D2DContext& context) {
 }
 
 void MainWindow::drawTrustBanner(D2DContext& context) {
+    // U2.6: both banners share the compact capsule-button language; the external
+    // change banner uses the calm information-blue token set (bannerInfo*).
     const Theme& theme = theme_.theme();
+    constexpr float kCapsuleHeight = 22.0f;
+    constexpr float kCapsuleGap = 8.0f;
+    constexpr float kSideMargin = 12.0f;
+    constexpr float kRailWidth = 3.0f;
     float top = menuRect_.bottom;
     if (trustBannerVisible_) {
         const RectF banner = RectF::FromXYWH(0.0f, top, clientWidthDip_, kBannerHeight);
         context.fillRect(banner, theme.bannerBackground);
-        icons_.draw(context, IconId::Shield,
-                    RectF::FromXYWH(banner.left + 12.0f, banner.top + 9.0f, 16.0f, 16.0f),
-                    theme.bannerAccent);
-        // RAC-07: measure the button text and pick a sentence that fits the
-        // remaining width so 150%/200% layouts never overlap or clip.
+        // Warning-strength accent rail: the alert is never toned down.
+        context.fillRect(RectF::FromXYWH(banner.left, banner.top, kRailWidth, banner.height()),
+                         theme.bannerAccent);
+        const bool showIcon = clientWidthDip_ > 360.0f;
+        if (showIcon) {
+            icons_.draw(context, IconId::Shield,
+                        RectF::FromXYWH(banner.left + 12.0f, banner.top + 10.0f, 16.0f, 16.0f),
+                        theme.bannerAccent);
+        }
+        const float textLeft = banner.left + (showIcon ? 36.0f : 20.0f);
+        // RAC-07: measure the button and pick a sentence that fits the remaining
+        // width so 150%/200% layouts never overlap or clip. The alert copy is
+        // shortened (never removed) before any action is considered.
         const std::wstring trustButtonText = L"信任此文件夹";
-        const float trustButtonTextWidth =
-            fonts_.measureWidth(trustButtonText, fonts_.uiSmall());
         const float trustButtonWidth =
-            std::clamp(trustButtonTextWidth + 20.0f, 96.0f, 240.0f);
-        trustButtonRect_ =
-            RectF::FromXYWH(banner.right - trustButtonWidth - 12.0f,
-                            banner.top + (kBannerHeight - 22.0f) * 0.5f, trustButtonWidth, 22.0f);
-        const float trustTextLeft = banner.left + 36.0f;
-        const float trustTextWidth =
-            std::max(20.0f, trustButtonRect_.left - 8.0f - trustTextLeft);
+            BannerCapsuleWidth(fonts_, trustButtonText, 96.0f);
+        trustButtonRect_ = RectF::FromXYWH(banner.right - kSideMargin - trustButtonWidth,
+                                           banner.top + (kBannerHeight - kCapsuleHeight) * 0.5f,
+                                           trustButtonWidth, kCapsuleHeight);
+        const float trustTextWidth = std::max(20.0f, trustButtonRect_.left - 8.0f - textLeft);
         const wchar_t* trustBannerMessage =
             L"当前处于受限安全模式（未自动执行构建 / 外部 LSP）。点击“信任此文件夹”解锁完整 IDE 能力。";
         if (fonts_.measureWidth(trustBannerMessage, fonts_.uiSmall()) > trustTextWidth) {
@@ -1223,42 +1486,57 @@ void MainWindow::drawTrustBanner(D2DContext& context) {
             trustBannerMessage = L"受限模式：点击按钮信任。";
         }
         context.drawText(trustBannerMessage, fonts_.uiSmall(),
-                         RectF::FromXYWH(trustTextLeft, banner.top, trustTextWidth,
-                                         kBannerHeight),
+                         RectF::FromXYWH(textLeft, banner.top, trustTextWidth, kBannerHeight),
                          theme.bannerForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-        context.fillRoundedRect(trustButtonRect_, 4.0f, theme.bannerButtonBackground);
-        context.strokeRoundedRect(trustButtonRect_, 4.0f, theme.bannerAccent, 1.0f);
-        context.drawText(trustButtonText, fonts_.uiSmall(),
-                         trustButtonRect_.inset(4.0f, 0.0f), theme.bannerButtonForeground,
-                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
-                         true);
+        DrawBannerCapsule(context, fonts_, trustButtonRect_, trustButtonText, theme.bannerAccent,
+                          theme.accentForeground, theme.bannerAccent);
         context.drawLine({0.0f, banner.bottom - 0.5f}, {clientWidthDip_, banner.bottom - 0.5f},
                          theme.panelBorder, 1.0f);
         top = banner.bottom;
     }
     if (externalBannerVisible_) {
         const RectF banner = RectF::FromXYWH(0.0f, top, clientWidthDip_, kBannerHeight);
-        context.fillRect(banner, theme.bannerBackground);
+        context.fillRect(banner, theme.bannerInfoBackground);
+        context.fillRect(RectF::FromXYWH(banner.left, banner.top, kRailWidth, banner.height()),
+                         theme.bannerInfoAccent);
         icons_.draw(context, IconId::Refresh,
-                    RectF::FromXYWH(banner.left + 12.0f, banner.top + 9.0f, 16.0f, 16.0f),
-                    theme.bannerAccent);
-        const std::string text = "文件已在外部被修改：" + externalBannerFile_;
-        context.drawText(text, fonts_.uiSmall(),
-                         RectF::FromXYWH(banner.left + 36.0f, banner.top,
-                                         clientWidthDip_ - 300.0f, kBannerHeight),
-                         theme.bannerForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-        reloadButtonRect_ = RectF::FromXYWH(banner.right - 220.0f, banner.top + 6.0f, 92.0f, 22.0f);
-        keepButtonRect_ = RectF::FromXYWH(banner.right - 120.0f, banner.top + 6.0f, 106.0f, 22.0f);
-        for (const auto& [rect, label] :
-             {std::pair<RectF, const char*>{reloadButtonRect_, "重新加载"},
-              std::pair<RectF, const char*>{keepButtonRect_, "保留本地"}}) {
-            context.fillRoundedRect(rect, 4.0f, theme.bannerButtonBackground);
-            context.strokeRoundedRect(rect, 4.0f, theme.bannerAccent, 1.0f);
-            context.drawText(std::string_view(label), fonts_.uiSmall(), rect.inset(4.0f, 0.0f),
-                             theme.bannerButtonForeground, DWRITE_TEXT_ALIGNMENT_CENTER,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+                    RectF::FromXYWH(banner.left + 12.0f, banner.top + 10.0f, 16.0f, 16.0f),
+                    theme.bannerInfoAccent);
+        // Narrow windows: shorten the copy first ("外部修改"), then drop the
+        // secondary action; the primary "重新加载" button always stays.
+        const bool compact = clientWidthDip_ < 720.0f;
+        const bool showSecondary = clientWidthDip_ >= 560.0f;
+        const std::wstring reloadLabel = L"重新加载";
+        const std::wstring keepLabel = L"保留本地";
+        const float reloadWidth = BannerCapsuleWidth(fonts_, reloadLabel, 84.0f);
+        const float keepWidth = BannerCapsuleWidth(fonts_, keepLabel, 92.0f);
+        const float capsuleTop = banner.top + (kBannerHeight - kCapsuleHeight) * 0.5f;
+        float rightEdge = banner.right - kSideMargin;
+        keepButtonRect_ = {};
+        if (showSecondary) {
+            keepButtonRect_ =
+                RectF::FromXYWH(rightEdge - keepWidth, capsuleTop, keepWidth, kCapsuleHeight);
+            rightEdge = keepButtonRect_.left - kCapsuleGap;
+        }
+        reloadButtonRect_ =
+            RectF::FromXYWH(rightEdge - reloadWidth, capsuleTop, reloadWidth, kCapsuleHeight);
+        std::string text = compact ? "外部修改: " : "文件已在外部被修改: ";
+        text += externalBannerFile_;
+        const float textLeft = banner.left + 36.0f;
+        const float textWidth = std::max(20.0f, reloadButtonRect_.left - 8.0f - textLeft);
+        context.drawTextEllipsis(
+            text, fonts_.uiSmall(),
+            RectF::FromXYWH(textLeft, banner.top, textWidth, kBannerHeight),
+            theme.bannerInfoForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DrawBannerCapsule(context, fonts_, reloadButtonRect_, reloadLabel,
+                          theme.bannerInfoAccent, theme.accentForeground,
+                          theme.bannerInfoAccent);
+        if (showSecondary) {
+            DrawBannerCapsule(context, fonts_, keepButtonRect_, keepLabel, theme.surfaceElevated,
+                              theme.bannerInfoForeground,
+                              WithAlpha(theme.bannerInfoAccent, 0.55f));
         }
         context.drawLine({0.0f, banner.bottom - 0.5f}, {clientWidthDip_, banner.bottom - 0.5f},
                          theme.panelBorder, 1.0f);
@@ -1266,6 +1544,27 @@ void MainWindow::drawTrustBanner(D2DContext& context) {
 }
 
 // ---------------------------------------------------------------- input
+
+void MainWindow::updateSplitterHover(PointF point) {
+    const bool sidebarHover = sidebarVisible_ && sidebarSplitterRect_.contains(point);
+    const bool panelHover = buildPanelVisible_ && panelSplitterRect_.contains(point);
+    if (sidebarHover != hoverSidebarSplitter_ || panelHover != hoverPanelSplitter_) {
+        hoverSidebarSplitter_ = sidebarHover;
+        hoverPanelSplitter_ = panelHover;
+        invalidateAll();
+    }
+    if (sidebarHover || panelHover) {
+        ::SetCursor(::LoadCursorW(nullptr, sidebarHover ? IDC_SIZEWE : IDC_SIZENS));
+    }
+}
+
+void MainWindow::persistLayoutSizes() {
+    if (services_ == nullptr || services_->config == nullptr) return;
+    services_->config->setInt("layout.sidebarWidth", static_cast<int>(std::lround(sidebarWidthDip_)));
+    services_->config->setInt("layout.panelHeight", static_cast<int>(std::lround(panelHeightDip_)));
+    std::string error;
+    services_->config->saveIfDirty(&error);
+}
 
 void MainWindow::onMouseMove(PointF point, bool dragging) {
     if (!trackingMouse_) {
@@ -1277,6 +1576,33 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
         trackingMouse_ = true;
     }
     hoverPoint_ = point;
+    if (resizeDragMode_ == 1) {
+        tooltip_.hide();
+        const float maxSidebar = std::max(200.0f, std::min(460.0f, clientWidthDip_ * 0.42f));
+        sidebarWidthDip_ = std::clamp(resizeDragStartSize_ + (point.x - resizeDragOrigin_.x),
+                                      200.0f, maxSidebar);
+        relayoutAndPaint();
+        return;
+    }
+    if (resizeDragMode_ == 2) {
+        tooltip_.hide();
+        const float contentTop = breadcrumbVisible_ ? breadcrumbRect_.bottom : menuRect_.bottom;
+        const float statusTop = services_->settings.showStatusBar ? statusRect_.top : clientHeightDip_;
+        const float maxPanel = std::max(110.0f, (statusTop - contentTop) * 0.60f);
+        // Dragging the top edge up grows the panel.
+        panelHeightDip_ = std::clamp(resizeDragStartSize_ - (point.y - resizeDragOrigin_.y),
+                                     110.0f, maxPanel);
+        relayoutAndPaint();
+        return;
+    }
+    updateSplitterHover(point);
+    if (settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
+        tooltip_.hide();
+        settingsTab_->onMouseMove(point);
+        ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+        invalidateAll();
+        return;
+    }
     bool changed = false;
     int captionButton = 0;
     if (captionButtonsRect_.contains(point) && point.y < kTitleBarHeight) {
@@ -1303,9 +1629,24 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
     if (findVisible_) changed = findBar_.handleMouseMove(point) || changed;
     if (quickJump_.visible()) changed = quickJump_.handleMouseMove(point) || changed;
     if (intelliSense_.visible()) changed = intelliSense_.handleMouseMove(point) || changed;
+    if (welcomeVisible_) {
+        changed = welcome_.onMouseMove(point) || changed;
+        if (editorRect_.contains(point)) {
+            // The welcome page is a click surface, never a text caret target.
+            tooltip_.hide();
+            cursorText_ = false;
+            ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+            if (changed) invalidateAll();
+            return;
+        }
+    }
+    changed = editor_.handleMouseHover(point) || changed;
     const CursorShape cursor = editor_.cursorAt(point);
     cursorText_ = cursor == CursorShape::Text;
     ::SetCursor(::LoadCursorW(nullptr, cursorText_ ? IDC_IBEAM : IDC_ARROW));
+    // Hover tooltips are evaluated after the per-component hover state so the
+    // first mousemove onto a target already carries the right text.
+    updateTooltip(point);
     if (changed) invalidateAll();
     if (dragging) {
         if (editorRect_.contains(point)) {
@@ -1315,7 +1656,110 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
     }
 }
 
+UINT MainWindow::showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenAnchor,
+                                bool above) {
+    // A hover tooltip must never float over the modal self-drawn menu.
+    tooltip_.hide();
+    return themedPopup_.show(hwnd_, std::move(items), screenAnchor, above);
+}
+
+void MainWindow::updateTooltip(PointF point) {
+    std::wstring text;
+    if (tabBar_.bounds().contains(point)) {
+        text = tabBar_.tooltipForHovered();
+    } else if (breadcrumbVisible_ && breadcrumbRect_.contains(point)) {
+        text = breadcrumb_.tooltipTextForHovered();
+    } else if (services_->settings.showStatusBar && statusRect_.contains(point)) {
+        const int region = statusBar_.regionAt(point);
+        if (region != StatusBar::RegionNone) text = statusTooltipText(region);
+    }
+    if (text.empty()) {
+        tooltip_.hide();
+        return;
+    }
+    POINT anchor{static_cast<LONG>(std::lround(point.x * scale())),
+                 static_cast<LONG>(std::lround(point.y * scale()))};
+    ::ClientToScreen(hwnd_, &anchor);
+    tooltip_.updateTarget(hwnd_, anchor, std::move(text));
+}
+
+std::wstring MainWindow::statusTooltipText(int region) {
+    const StatusState& state = statusBar_.state();
+    switch (region) {
+        case StatusBar::RegionPosition:
+            return L"光标位置: 第 " + std::to_wstring(state.line) + L" 行, 第 " +
+                   std::to_wstring(state.column) + L" 列";
+        case StatusBar::RegionSelection:
+            return L"已选择 " + std::to_wstring(state.selectionChars) + L" 个字符";
+        case StatusBar::RegionDiagnostics:
+            return L"问题: " + std::to_wstring(state.errorCount) + L" 个错误, " +
+                   std::to_wstring(state.warningCount) + L" 个警告（点击打开问题面板）";
+        case StatusBar::RegionEncoding:
+            return L"文本编码: " + Utf8ToWide(state.encoding) + L"（点击更改, 下次保存时转换）";
+        case StatusBar::RegionLineEnding:
+            return L"行尾序列: " + Utf8ToWide(state.lineEnding) + L"（点击更改, 下次保存时转换）";
+        case StatusBar::RegionLanguage:
+            return L"语言模式: " + Utf8ToWide(state.language) + L"（点击切换语法解析）";
+        case StatusBar::RegionIndent:
+            return L"缩进: " + Utf8ToWide(state.indent);
+        case StatusBar::RegionToolchain: {
+            const ToolchainInfo* toolchain = activeToolchainInfo();
+            if (toolchain == nullptr) return Utf8ToWide(state.toolchainLabel);
+            std::wstring text = Utf8ToWide(toolchain->name);
+            if (!toolchain->version.empty()) {
+                text += L"\n版本: " + Utf8ToWide(toolchain->version);
+            }
+            switch (toolchain->trust) {
+                case TrustLevel::L1System: text += L"\n信任: L1 官方/系统"; break;
+                case TrustLevel::L2User: text += L"\n信任: L2 用户工具链"; break;
+                case TrustLevel::L3Untrusted: text += L"\n信任: L3 手动高危"; break;
+            }
+            if (toolchain->environmentCached) text += L"\n环境缓存: 就绪";
+            if (!toolchain->binDirectory.empty()) {
+                text += L"\n目录: " + toolchain->binDirectory.wstring();
+            }
+            return text;
+        }
+        case StatusBar::RegionLsp:
+            return state.lspLabel.empty() ? std::wstring(L"LSP: 未连接")
+                                          : L"LSP: " + Utf8ToWide(state.lspLabel);
+        case StatusBar::RegionBuild:
+            return L"编译 (F7): 使用当前工具链构建活动文档";
+        case StatusBar::RegionRun:
+            return state.canRun ? std::wstring(L"运行上次构建结果 (F5)")
+                                : std::wstring(L"运行: 尚未构建可执行文件");
+        case StatusBar::RegionTrust:
+            return state.trusted ? std::wstring(L"工作区已信任")
+                                 : std::wstring(L"工作区受限: 点击信任以启用构建/外部 LSP");
+        case StatusBar::RegionMessage: {
+            const std::string& message = statusBar_.transientMessage();
+            return message.empty() ? std::wstring() : Utf8ToWide(message);
+        }
+        default:
+            return {};
+    }
+}
+
 void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
+    tooltip_.hide();
+    // GUI-PNL-04: any click outside the panel body releases its keyboard focus.
+    if (buildPanel_.hasKeyboardFocus() &&
+        !(buildPanelVisible_ && buildPanelRect_.contains(point))) {
+        buildPanel_.setKeyboardFocus(false);
+    }
+    // U2.1: start resizing the side bar / bottom panel.
+    if (button == MouseButton::Left && sidebarVisible_ && sidebarSplitterRect_.contains(point)) {
+        resizeDragMode_ = 1;
+        resizeDragOrigin_ = point;
+        resizeDragStartSize_ = sidebarWidthDip_;
+        return;
+    }
+    if (button == MouseButton::Left && buildPanelVisible_ && panelSplitterRect_.contains(point)) {
+        resizeDragMode_ = 2;
+        resizeDragOrigin_ = point;
+        resizeDragStartSize_ = panelHeightDip_;
+        return;
+    }
     // Caption buttons.
     if (button == MouseButton::Left && captionButtonsRect_.contains(point) &&
         point.y < kTitleBarHeight) {
@@ -1395,12 +1839,15 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
         breadcrumb_.onMouseDown(point);
         return;
     }
-    if (button == MouseButton::Left && sidebarVisible_ && sidebarRect_.contains(point)) {
+    if (sidebarVisible_ && sidebarRect_.contains(point)) {
+        // U2.2: right-click rows open the self-drawn tree context menu; the
+        // panel handles Left (open) and Right (delegate.onContextMenu) itself.
         fileTree_.onMouseDown(point, button);
         invalidateAll();
         return;
     }
     if (button == MouseButton::Left && buildPanelVisible_ && buildPanelRect_.contains(point)) {
+        buildPanel_.setKeyboardFocus(true);
         buildPanel_.onMouseDown(point, button);
         invalidateAll();
         return;
@@ -1408,6 +1855,11 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
     if (button == MouseButton::Left && services_->settings.showStatusBar &&
         statusRect_.contains(point)) {
         statusBar_.onMouseDown(point);
+        return;
+    }
+    if (button == MouseButton::Left && welcomeVisible_ && editorRect_.contains(point) &&
+        welcome_.onMouseDown(point)) {
+        invalidateAll();
         return;
     }
     if (editorRect_.contains(point)) {
@@ -1431,6 +1883,16 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
 }
 
 void MainWindow::onMouseUp(PointF point, MouseButton button) {
+    if (button == MouseButton::Left && settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
+        settingsTab_->onMouseUp(point); invalidateAll(); return;
+    }
+    if (button == MouseButton::Left && resizeDragMode_ != 0) {
+        resizeDragMode_ = 0;
+        updateSplitterHover(point);
+        persistLayoutSizes();
+        relayoutAndPaint();
+        return;
+    }
     if (button == MouseButton::Left) {
         tabBar_.onMouseUp(point, button);
         bool changed = fileTree_.onMouseMove(PointF{-1.0f, -1.0f});
@@ -1444,6 +1906,9 @@ void MainWindow::onMouseUp(PointF point, MouseButton button) {
 }
 
 void MainWindow::onMouseWheel(PointF point, float delta) {
+    if (settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
+        settingsTab_->onMouseWheel(point, delta); invalidateAll(); return;
+    }
     if (editorRect_.contains(point) || (intelliSense_.visible() && intelliSense_.bounds().contains(point))) {
         const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (intelliSense_.visible()) intelliSense_.handleMouseWheel(point, delta);
@@ -1483,6 +1948,10 @@ void MainWindow::handleCaptionButton(PointF point) {
 }
 
 void MainWindow::onKeyDown(WPARAM virtualKey) {
+    if (settingsVisible_ && settingsTab_) {
+        if (virtualKey == VK_ESCAPE) { closeSettingsTab(); return; }
+        if (settingsTab_->onKeyDown(virtualKey)) { invalidateAll(); return; }
+    }
     const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -1531,6 +2000,7 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
 }
 
 void MainWindow::onChar(wchar_t character) {
+    if (settingsVisible_ && settingsTab_ && settingsTab_->onChar(character)) { invalidateAll(); return; }
     if (quickJump_.visible()) {
         if (quickJump_.handleChar(character)) {
             invalidateAll();
@@ -1882,6 +2352,85 @@ void MainWindow::ensureFileTreeLoaded() {
     if (fileTreeLoaded_ || workspaceRoot_.empty()) return;
     fileTree_.setRoot(workspaceRoot_);
     fileTreeLoaded_ = true;
+}
+
+void MainWindow::openSettingsTab() {
+    if (!settingsTab_) return;
+    settingsTab_->setSettings(services_->settings,
+        services_->config ? services_->config->getString("appearance.themeName", "") : std::string());
+    settingsVisible_ = true;
+    updateTabStrip();
+    if (!services_->startupFallbackReason.empty() || services_->paths.portable) {
+        setTransientMessage("配置目录: " + npide::path::PathToUtf8(services_->paths.baseDir));
+    }
+    relayoutAndPaint();
+}
+
+void MainWindow::closeSettingsTab() {
+    if (!settingsVisible_) return;
+    settingsVisible_ = false;
+    updateTabStrip();
+    relayoutAndPaint();
+    ::SetFocus(hwnd_);
+}
+
+bool MainWindow::configJsonDirtyInEditor() const {
+    for (const TabState& tab : tabs_) {
+        if (!tab.document || tab.document->isUntitled() || !tab.document->modified()) continue;
+        if (npide::path::EqualI(npide::path::PathToUtf8(tab.document->path()),
+                                npide::path::PathToUtf8(services_->paths.configFile))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MainWindow::applySettingsFromTab(const AppSettings& settings,
+                                      const std::string& themeName) {
+    if (services_ == nullptr) return;
+    services_->settings = settings;
+    if (!themeName.empty() && theme_ .setThemeByName(themeName)) {
+        services_->settings.theme = theme_.effectiveDark() ? ThemeMode::Dark : ThemeMode::Light;
+    }
+    services_->settings.theme = services_->settings.theme;
+    if (services_->config != nullptr) {
+        if (!configJsonDirtyInEditor()) {
+            services_->settings.SaveTo(*services_->config);
+            services_->config->setString("appearance.themeName", themeName);
+            if (services_->config->getBool("appearance.experimentalMica", false) !=
+                services_->settings.experimentalMica) {
+                services_->config->setBool("appearance.experimentalMica",
+                                           services_->settings.experimentalMica);
+            }
+            std::string error;
+            services_->config->save(&error);
+        } else {
+            setTransientMessage("config.json 正在编辑且未保存，设置暂存内存未写盘");
+        }
+    }
+    applyTheme();
+    fonts_.updateSettings(services_->settings.editor);
+    editor_.setSettings(services_->settings.editor);
+    editor_.setOverlayScrollbars(services_->settings.overlayScrollbars);
+    breadcrumbVisible_ = services_->settings.showBreadcrumb;
+    sidebarVisible_ = services_->settings.showFileTree;
+    if (sidebarVisible_) ensureFileTreeLoaded();
+    updateStatusBar();
+    relayoutAndPaint();
+}
+
+void MainWindow::openConfigJsonSource() {
+    if (services_->config == nullptr) return;
+    if (!services_->config->configFileExists()) {
+        std::string error;
+        if (!AppSettings::materializeConfig(*services_->config, &error)) {
+            setTransientMessage("无法创建设置文件: " + error);
+            return;
+        }
+    }
+    settingsVisible_ = false;
+    openFile(services_->paths.configFile, std::nullopt, FileOpenSource::Settings);
+    updateTabStrip();
 }
 
 }  // namespace npide::ui

@@ -24,6 +24,8 @@
 #include "ui/BreadcrumbBar.hpp"
 #include "ui/BuildPanel.hpp"
 #include "ui/CommandController.hpp"
+#include "ui/AnimationClock.hpp"
+#include "ui/ThemedPopupMenu.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/EditorViewport.hpp"
 #include "ui/FileTreePanel.hpp"
@@ -38,7 +40,9 @@
 #include "ui/TabBar.hpp"
 #include "ui/ThemeManager.hpp"
 #include "ui/ToolchainDialog.hpp"
+#include "ui/TooltipPopup.hpp"
 #include "ui/UiTypes.hpp"
+#include "ui/WelcomeView.hpp"
 #include "ui/WindowChrome.hpp"
 
 namespace npide {
@@ -51,6 +55,8 @@ class DiagnosticBus;
 }  // namespace npide
 
 namespace npide::ui {
+
+class SettingsTab;
 
 class MainWindow {
 public:
@@ -122,7 +128,11 @@ private:
     void onMouseMove(PointF point, bool dragging);
     void onMouseUp(PointF point, MouseButton button);
     void onMouseWheel(PointF point, float delta);
+    void updateSplitterHover(PointF point);
+    void persistLayoutSizes();
     void onTimer(UINT_PTR timerId);
+    // 0 = window focused, 1 = still focused; 0.65 = unfocused (WM_ACTIVATE).
+    float windowFocusDim() const { return animClock_.value(0); }
     void onSettingChange();
     void onImeStartComposition();
     void onImeComposition(WPARAM wParam, LPARAM lParam);
@@ -191,6 +201,9 @@ private:
     void toggleFocusMode();
     void toggleBreadcrumb();
     void setThemeMode(ThemeMode mode);
+    // GUI-SYS-03: activate one of the five named built-in themes and persist it
+    // in appearance.themeName (unknown -> preserved by ConfigStore).
+    void applyThemeName(const std::string& name);
     void cycleTheme();
     void zoomBy(int steps);
     void updateStatusBar();
@@ -210,6 +223,9 @@ private:
     void onBreadcrumbSymbolClicked(int symbolIndex);
     void showOutlinePopup();
     void showQuickOpenPopup();
+    // v1.1.0 U1.5: empty-workspace welcome page (own D2D painting + hit test).
+    bool welcomeShouldShow() const;
+    void refreshWelcomeRecentFiles();
     void showWorkspaceSymbolPopup();
     void showQuickFixMenu();
     void showGoToLinePrompt();
@@ -302,12 +318,26 @@ private:
     // ClientToScreen -> work-area clamp); used by the encoding/EOL/language
     // popup menus (UI-R4-01).
     POINT statusRegionAnchor(int region) const;
+    // Shows the theme-drawn popup and returns the selected item id (0 = cancel).
+    UINT showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenAnchor, bool above);
+    // v1.1.0 U4.3: hover tooltip target for the current mouse position (tab full
+    // path, breadcrumb symbol/ellipsis, status-bar segment detail + toolchain).
+    void updateTooltip(PointF point);
+    std::wstring statusTooltipText(int region);
+    void openSettingsTab();
+    void closeSettingsTab();
+    void applySettingsFromTab(const AppSettings& settings, const std::string& themeName);
+    void openConfigJsonSource();
+    bool configJsonDirtyInEditor() const;
     // Default compiler flags for the active toolchain family (FUNC-R4-04).
     std::string defaultBuildFlags(bool debugPreset) const;
     void updateRecentFiles(const std::filesystem::path& file);
     void openRecentFile(int index);
     std::string displayTitleForTab(int index) const;
     std::string buildToolchainStatusText();
+    // Active toolchain for the status capsule; also drives the L1/L2/L3 safety
+    // dot (StatusState::toolchainTrust) added by the status-bar work.
+    const ToolchainInfo* activeToolchainInfo();
     void refreshToolchainCapsule();
     LRESULT hitTestNc(POINT screenPoint);
     void handleCaptionClick(PointF point);
@@ -329,6 +359,10 @@ private:
     UINT dpi_ = 96;
     int exitCode_ = 0;
 
+    AnimationClock animClock_;
+    ThemedPopupMenu themedPopup_;
+    std::unique_ptr<SettingsTab> settingsTab_;
+    bool settingsVisible_ = false;
     WindowChrome chrome_;
     D2DContext d2d_;
     FontManager fonts_;
@@ -341,6 +375,9 @@ private:
     EditorViewport editor_;
     StatusBar statusBar_;
     BreadcrumbBar breadcrumb_;
+    WelcomeView welcome_;
+    bool welcomeVisible_ = false;
+    TooltipPopup tooltip_;
     FileTreePanel fileTree_;
     BuildPanel buildPanel_;
     QuickJumpPopup quickJump_;
@@ -366,6 +403,19 @@ private:
     RectF captionButtonsRect_;
     bool sidebarVisible_ = false;
     bool buildPanelVisible_ = false;
+    // GUI-PNL-01 / U2.1: resizable side bar (200-460 DIP) and bottom panel
+    // (110 DIP .. 60% of window height) with a 4 DIP drag hot zone.
+    float sidebarWidthDip_ = 250.0f;
+    float panelHeightDip_ = 240.0f;
+    // U2.3: build-panel maximize toggle requested by the panel's own button.
+    bool buildPanelMaximized_ = false;
+    int resizeDragMode_ = 0;  // 0 none, 1 sidebar, 2 bottom panel
+    PointF resizeDragOrigin_{};
+    float resizeDragStartSize_ = 0.0f;
+    bool hoverSidebarSplitter_ = false;
+    bool hoverPanelSplitter_ = false;
+    RectF sidebarSplitterRect_{};
+    RectF panelSplitterRect_{};
     bool breadcrumbVisible_ = true;
     bool focusMode_ = false;
     bool trustBannerVisible_ = false;
@@ -415,6 +465,7 @@ private:
     bool breadcrumbPending_ = false;
     UINT_PTR idleTrimTimer_ = 0;
     UINT_PTR benchmarkTimer_ = 0;
+    UINT_PTR statusPulseTimer_ = 0;
     // Lifetime token for the DiagnosticBus listener (the bus outlives the window
     // and has no removeListener API).
     std::shared_ptr<std::atomic<HWND>> liveWindow_;

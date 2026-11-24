@@ -77,25 +77,14 @@ std::filesystem::path PathFromUtf8(const std::string& text) {
     return std::filesystem::path(Utf8ToWide(text));
 }
 
-void AddMenuItem(HMENU menu, UINT_PTR id, const std::wstring& label, bool checked = false,
-                 bool enabled = true) {
-    UINT flags = MF_STRING;
-    if (checked) flags |= MF_CHECKED;
-    if (!enabled) flags |= MF_GRAYED;
-    ::AppendMenuW(menu, flags, id, label.c_str());
-}
-
-std::string BuildQuickFixPreview(const std::string& snapshot, const QuickFix& fix) {
+std::vector<QuickFixDiffLine> BuildQuickFixDiffLines(const std::string& snapshot,
+                                                     const QuickFix& fix) {
     constexpr char kNewline = 10;
     constexpr char kCarriageReturn = 13;
     constexpr char kTab = 9;
-    std::string preview;
-    preview += "修复: ";
-    preview += fix.title.empty() ? std::string("(未命名修复)") : fix.title;
-    preview.push_back(kNewline);
-    preview += "以下修改将作为一个可撤销步骤应用：";
-    preview.push_back(kNewline);
-    preview.push_back(kNewline);
+    std::vector<QuickFixDiffLine> lines;
+    lines.push_back(QuickFixDiffLine{"以下修改将作为一个可撤销步骤应用：", false, false});
+    lines.push_back(QuickFixDiffLine{"", false, false});
     const auto cleanLine = [](std::string_view text) {
         std::string cleaned;
         for (const char ch : text) {
@@ -111,8 +100,7 @@ std::string BuildQuickFixPreview(const std::string& snapshot, const QuickFix& fi
     std::size_t editCount = 0;
     for (const auto& edit : fix.edits) {
         if (editCount >= 6) {
-            preview += "…（其余修改已省略）";
-            preview.push_back(kNewline);
+            lines.push_back(QuickFixDiffLine{"…（其余修改已省略）", false, false});
             break;
         }
         std::size_t lineNumber = 1;
@@ -123,17 +111,22 @@ std::string BuildQuickFixPreview(const std::string& snapshot, const QuickFix& fi
         const std::size_t length = std::min(edit.length, snapshot.size() - offset);
         const std::string oldText = cleanLine(std::string_view(snapshot).substr(offset, length));
         const std::string newText = cleanLine(edit.text);
-        preview += "第 " + std::to_string(lineNumber) + " 行: ";
-        preview += oldText.empty() ? std::string("(插入)") : "- " + oldText;
-        preview += "  →  ";
-        preview += newText.empty() ? std::string("(删除)") : "+ " + newText;
-        preview.push_back(kNewline);
+        lines.push_back(QuickFixDiffLine{"第 " + std::to_string(lineNumber) + " 行:", false, false});
+        if (!oldText.empty()) {
+            lines.push_back(QuickFixDiffLine{"- " + oldText, true, false});
+        } else {
+            lines.push_back(QuickFixDiffLine{"(插入新内容)", false, false});
+        }
+        if (!newText.empty()) {
+            lines.push_back(QuickFixDiffLine{"+ " + newText, false, true});
+        } else {
+            lines.push_back(QuickFixDiffLine{"(删除原内容)", false, false});
+        }
         ++editCount;
     }
-    preview += kNewline;
-    preview += "确认后可用一次 Ctrl+Z 完整撤销。";
-    if (preview.size() > 2000) preview.resize(2000);
-    return preview;
+    lines.push_back(QuickFixDiffLine{"", false, false});
+    lines.push_back(QuickFixDiffLine{"确认后可用一次 Ctrl+Z 完整撤销。", false, false});
+    return lines;
 }
 
 }  // namespace
@@ -313,6 +306,7 @@ void MainWindow::bindCommands() {
         buildPanelVisible_ = true;
         workspaceSearching_ = true;
         const std::string pattern = findBar_.pattern();
+        buildPanel_.setSearchQuery(pattern, findBar_.options().caseSensitive);
         const SearchOptions& options = findBar_.options();
         services_->workspaceSearcher->start(
             root, pattern, options,
@@ -436,36 +430,7 @@ void MainWindow::bindCommands() {
     c.bind(Command::ToolchainPanel, [this]() { openToolchainDialog(); });
     c.bind(Command::RefreshToolchain, [this]() { refreshToolchain(true); });
     c.bind(Command::TrustWorkspace, [this]() { trustWorkspace(); });
-    c.bind(Command::OpenSettings, [this]() {
-        if (services_->config == nullptr) return;
-        // FUNC-R4-01: never open a config.json that was never materialised —
-        // that produced the user-reported 0x00000002 modal on first run.
-        if (!services_->config->configFileExists()) {
-            std::string materializeError;
-            if (!AppSettings::materializeConfig(*services_->config, &materializeError)) {
-                std::string message = "无法创建设置文件，请检查目录写入权限。";
-                message += static_cast<char>(10);
-                message += "路径: " + npide::path::PathToUtf8(services_->paths.configFile);
-                message += static_cast<char>(10);
-                message += "错误: " + materializeError;
-                ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE",
-                              MB_ICONERROR);
-                return;
-            }
-        }
-        openFile(services_->paths.configFile, std::nullopt, FileOpenSource::Settings);
-        // Degraded standalone layout: tell the user where the settings live.
-        if (!services_->startupFallbackReason.empty() || services_->paths.portable) {
-            const std::string source =
-                "配置目录" + std::string(services_->paths.portable ? "（便携）" : "（已降级）") +
-                ": " + npide::path::PathToUtf8(services_->paths.baseDir);
-            setTransientMessage(source);
-        }
-        if (services_->logger != nullptr) {
-            Log::info("settings", "OpenSettings at " +
-                                      npide::path::PathToUtf8(services_->paths.configFile));
-        }
-    });
+    c.bind(Command::OpenSettings, [this]() { openSettingsTab(); });
     c.bind(Command::About, [this]() { showAbout(); });
     c.bind(Command::KeyboardShortcuts, [this]() { showShortcuts(); });
     for (int i = 0; i < 6; ++i) {
@@ -641,6 +606,8 @@ void MainWindow::toggleSidebar() {
 
 void MainWindow::toggleBuildPanel() {
     buildPanelVisible_ = !buildPanelVisible_;
+    // Closing the panel restores the normal 110..60% height for the next open.
+    if (!buildPanelVisible_) buildPanelMaximized_ = false;
     relayoutAndPaint();
 }
 
@@ -658,17 +625,42 @@ void MainWindow::toggleBreadcrumb() {
 void MainWindow::setThemeMode(ThemeMode mode) {
     services_->settings.theme = mode;
     theme_.setMode(mode);
+    if (services_->config != nullptr) {
+        services_->config->setString("appearance.themeName", "");
+    }
     applyTheme();
     saveSettings();
     relayoutAndPaint();
 }
 
-void MainWindow::cycleTheme() {
-    switch (services_->settings.theme) {
-        case ThemeMode::System: setThemeMode(ThemeMode::Light); break;
-        case ThemeMode::Light: setThemeMode(ThemeMode::Dark); break;
-        case ThemeMode::Dark: setThemeMode(ThemeMode::System); break;
+void MainWindow::applyThemeName(const std::string& name) {
+    if (services_->config == nullptr) return;
+    if (!theme_.setThemeByName(name)) {
+        setTransientMessage("未知主题: " + name);
+        return;
     }
+    services_->config->setString("appearance.themeName", name);
+    services_->settings.theme = theme_.effectiveDark() ? ThemeMode::Dark : ThemeMode::Light;
+    applyTheme();
+    saveSettings();
+    relayoutAndPaint();
+    setTransientMessage("主题: " + theme_.activeThemeName());
+}
+
+void MainWindow::cycleTheme() {
+    // GUI-SYS-03: cycle the five built-in themes (system/light/dark plus the
+    // three v2 palettes); named selections are persisted in appearance.themeName.
+    const std::vector<std::string> themes = theme_.availableThemes();
+    if (themes.empty()) return;
+    const std::string current = theme_.activeThemeName();
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < themes.size(); ++i) {
+        if (themes[i] == current) {
+            next = (i + 1) % themes.size();
+            break;
+        }
+    }
+    applyThemeName(themes[next]);
 }
 
 void MainWindow::zoomBy(int steps) {
@@ -709,6 +701,15 @@ void MainWindow::updateStatusBar() {
                            : "制表符";
     }
     state.toolchainLabel = buildToolchainStatusText();
+    // GUI status-bar safety dot: pass the active toolchain's trust tier through
+    // (1 = L1 official/system, 2 = L2 user-approved, 3 = L3 manual high risk).
+    if (const ToolchainInfo* toolchain = activeToolchainInfo(); toolchain != nullptr) {
+        switch (toolchain->trust) {
+            case TrustLevel::L1System: state.toolchainTrust = 1; break;
+            case TrustLevel::L2User: state.toolchainTrust = 2; break;
+            case TrustLevel::L3Untrusted: state.toolchainTrust = 3; break;
+        }
+    }
     state.building = building_;
     state.canRun = !lastBuiltExecutable_.empty();
     state.trusted = workspaceTrusted();
@@ -719,9 +720,8 @@ void MainWindow::updateStatusBar() {
     statusBar_.setState(std::move(state));
 }
 
-std::string MainWindow::buildToolchainStatusText() {
-    if (toolchainSnapshot_ == nullptr) return "工具链: 未检测";
-    std::string name;
+const ToolchainInfo* MainWindow::activeToolchainInfo() {
+    if (toolchainSnapshot_ == nullptr) return nullptr;
     const ToolchainInfo* selected = nullptr;
     if (!activeToolchainId_.empty()) selected = toolchainSnapshot_->findById(activeToolchainId_);
     if (selected == nullptr && services_->buildManager != nullptr) {
@@ -738,6 +738,12 @@ std::string MainWindow::buildToolchainStatusText() {
             }
         }
     }
+    return selected;
+}
+
+std::string MainWindow::buildToolchainStatusText() {
+    if (toolchainSnapshot_ == nullptr) return "工具链: 未检测";
+    const ToolchainInfo* selected = activeToolchainInfo();
     if (selected == nullptr) {
         if (toolchainSnapshot_->toolchains.empty()) return "工具链: 无可用";
         return "工具链: 仅 L3";
@@ -774,23 +780,20 @@ void MainWindow::onStatusRegionClick(int region) {
         case StatusBar::RegionEncoding: {
             TabState* tab = activeTab();
             if (tab == nullptr || !tab->document) return;
-            HMENU menu = ::CreatePopupMenu();
-            if (menu == nullptr) return;
             const EncodingKind kinds[] = {EncodingKind::Utf8, EncodingKind::Utf8Bom,
                                           EncodingKind::Utf16LE, EncodingKind::Utf16BE,
                                           EncodingKind::Gb18030, EncodingKind::Ansi};
+            std::vector<ThemedMenuItem> items;
             int index = 1;
             for (const auto kind : kinds) {
-                AddMenuItem(menu, static_cast<UINT_PTR>(index),
-                            ToWide(std::string(ToString(kind)) + "（下次保存转换）"),
-                            tab->document->encoding() == kind);
+                items.push_back(ThemedMenuItem{
+                    ToWide(std::string(ToString(kind)) + "（下次保存转换）"), L"",
+                    static_cast<UINT>(index), false, tab->document->encoding() == kind, true});
                 ++index;
             }
             POINT anchor = statusRegionAnchor(StatusBar::RegionEncoding);
-            const int selected = static_cast<int>(::TrackPopupMenu(
-                menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
-                hwnd_, nullptr));
-            ::DestroyMenu(menu);
+            const int selected =
+                static_cast<int>(showThemedMenu(std::move(items), anchor, true));
             if (selected > 0) {
                 tab->document->setEncoding(kinds[selected - 1]);
                 setTransientMessage("编码已设为 " +
@@ -803,21 +806,18 @@ void MainWindow::onStatusRegionClick(int region) {
         case StatusBar::RegionLineEnding: {
             TabState* tab = activeTab();
             if (tab == nullptr || !tab->document) return;
-            HMENU menu = ::CreatePopupMenu();
-            if (menu == nullptr) return;
             const LineEnding endings[] = {LineEnding::Crlf, LineEnding::Lf, LineEnding::Cr};
+            std::vector<ThemedMenuItem> items;
             int index = 1;
             for (const auto ending : endings) {
-                AddMenuItem(menu, static_cast<UINT_PTR>(index),
-                            ToWide(std::string(ToString(ending)) + "（下次保存转换）"),
-                            tab->document->lineEnding() == ending);
+                items.push_back(ThemedMenuItem{
+                    ToWide(std::string(ToString(ending)) + "（下次保存转换）"), L"",
+                    static_cast<UINT>(index), false, tab->document->lineEnding() == ending, true});
                 ++index;
             }
             POINT anchor = statusRegionAnchor(StatusBar::RegionLineEnding);
-            const int selected = static_cast<int>(::TrackPopupMenu(
-                menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
-                hwnd_, nullptr));
-            ::DestroyMenu(menu);
+            const int selected =
+                static_cast<int>(showThemedMenu(std::move(items), anchor, true));
             if (selected > 0) {
                 tab->document->setLineEnding(endings[selected - 1]);
                 setTransientMessage("行尾已设为 " +
@@ -830,20 +830,18 @@ void MainWindow::onStatusRegionClick(int region) {
         case StatusBar::RegionLanguage: {
             TabState* tab = activeTab();
             if (tab == nullptr || !tab->document) return;
-            HMENU menu = ::CreatePopupMenu();
-            if (menu == nullptr) return;
-            int index = 1;
             const auto languages = LanguageRegistry::all();
+            std::vector<ThemedMenuItem> items;
+            int index = 1;
             for (const auto language : languages) {
-                AddMenuItem(menu, static_cast<UINT_PTR>(index), ToWide(DisplayName(language)),
-                            tab->document->language() == language);
+                items.push_back(ThemedMenuItem{ToWide(DisplayName(language)), L"",
+                                               static_cast<UINT>(index), false,
+                                               tab->document->language() == language, true});
                 ++index;
             }
             POINT anchor = statusRegionAnchor(StatusBar::RegionLanguage);
-            const int selected = static_cast<int>(::TrackPopupMenu(
-                menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0,
-                hwnd_, nullptr));
-            ::DestroyMenu(menu);
+            const int selected =
+                static_cast<int>(showThemedMenu(std::move(items), anchor, true));
             if (selected > 0 && selected - 1 < static_cast<int>(languages.size())) {
                 const LanguageId language = languages[static_cast<std::size_t>(selected - 1)];
                 tab->document->setLanguage(language);
@@ -1157,31 +1155,29 @@ void MainWindow::showQuickFixMenu() {
         setTransientMessage("当前没有可用的快速修复");
         return;
     }
-    HMENU menu = ::CreatePopupMenu();
-    if (menu == nullptr) return;
+    std::vector<ThemedMenuItem> items;
     int index = 1;
     for (const auto& fix : fixes) {
-        AddMenuItem(menu, static_cast<UINT_PTR>(index), ToWide(fix.title) +
-                                                           (fix.requiresPreview ? L"  (需预览)" : L""));
+        // SB-UI-S03: the "(需预览)" marker must survive the theme-popup switch.
+        items.push_back(ThemedMenuItem{
+            ToWide(fix.title) + (fix.requiresPreview ? L"  (需预览)" : L""), L"",
+            static_cast<UINT>(index), false, false, true});
         ++index;
     }
     POINT anchor{static_cast<LONG>(editor_.caretRect().left * scale()),
                  static_cast<LONG>(editor_.caretRect().bottom * scale())};
     ::ClientToScreen(hwnd_, &anchor);
-    const int selected = static_cast<int>(::TrackPopupMenu(
-        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, anchor.x, anchor.y, 0, hwnd_, nullptr));
-    ::DestroyMenu(menu);
+    const int selected = static_cast<int>(showThemedMenu(std::move(items), anchor, false));
     if (selected > 0 && selected - 1 < static_cast<int>(fixes.size())) {
         const QuickFix& fix = fixes[static_cast<std::size_t>(selected - 1)];
         // SB-D01 / RED-10: destructive multi-line rewrites require an explicit
-        // difference preview before they touch the buffer.
+        // difference preview before they touch the buffer. The self-drawn card
+        // defaults its focus to cancel (SB-UI-S03 / USV-10); only its explicit
+        // apply button returns true, then the edits land as ONE undo group.
         if (fix.requiresPreview) {
-            const std::string preview =
-                BuildQuickFixPreview(tab->document->buffer().text(), fix);
-            const std::wstring title = L"差异预览 — 确认应用此修复？";
-            const int answer = ::MessageBoxW(hwnd_, Utf8ToWide(preview).c_str(), title.c_str(),
-                                             MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2);
-            if (answer != IDOK) return;
+            const std::vector<QuickFixDiffLine> diff =
+                BuildQuickFixDiffLines(tab->document->buffer().text(), fix);
+            if (!ShowQuickFixPreviewCard(hwnd_, fix.title, diff)) return;
         }
         tab->document->beginUndoGroup();
         tab->document->applyEdits(fix.edits, true);
@@ -1200,12 +1196,14 @@ void MainWindow::showQuickFixMenu() {
 void MainWindow::showGoToLinePrompt() {
     TabState* tab = activeTab();
     if (tab == nullptr || !tab->document) return;
-    const std::optional<int> line = PromptLineNumber(
-        hwnd_, static_cast<int>(editor_.caret().position.line) + 1);
-    if (!line.has_value()) return;
-    const Size targetLine =
-        static_cast<Size>(std::clamp(*line - 1, 0, static_cast<int>(tab->document->lineCount()) - 1));
-    editor_.gotoPosition(Position{targetLine, 0}, false);
+    const int currentLine = static_cast<int>(editor_.caret().position.line) + 1;
+    const int totalLines = static_cast<int>(tab->document->lineCount());
+    const std::optional<Position> target =
+        PromptLinePosition(hwnd_, currentLine, totalLines);
+    if (!target.has_value()) return;
+    const Size targetLine = static_cast<Size>(
+        std::clamp(static_cast<int>(target->line), 0, std::max(0, totalLines - 1)));
+    editor_.gotoPosition(Position{targetLine, target->column}, false);
     editor_.ensureCaretVisible();
     invalidateAll();
 }
@@ -1383,6 +1381,10 @@ void MainWindow::triggerCompletion(Size offset, bool explicitRequest) {
         return;
     }
     const std::vector<CompletionItem> localCopy = localItems;
+    // U3.4: highlight the already-typed identifier prefix and hide the detail
+    // card for read-only large files (document preview would be costly/noisy).
+    intelliSense_.setTypedPrefix(std::string(prefix));
+    intelliSense_.setDetailCardEnabled(!tab->readOnlyLarge);
     if (intelliSense_.visible()) {
         intelliSense_.setItems(std::move(localItems));
     } else {
@@ -1916,26 +1918,31 @@ void MainWindow::onEditorSelectionChanged() { updateStatusBar(); }
 void MainWindow::onEditorScrollChanged() { /* paint already covers status */ }
 
 void MainWindow::onEditorContextMenu(PointF clientPoint, bool fromKeyboard) {
-    HMENU menu = ::CreatePopupMenu();
-    if (menu == nullptr) return;
-    AddMenuItem(menu, 1, L"撤销\tCtrl+Z", false, commands_.canExecute(Command::Undo));
-    AddMenuItem(menu, 2, L"重做\tCtrl+Y", false, commands_.canExecute(Command::Redo));
-    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AddMenuItem(menu, 3, L"剪切\tCtrl+X");
-    AddMenuItem(menu, 4, L"复制\tCtrl+C");
-    AddMenuItem(menu, 5, L"粘贴\tCtrl+V");
-    AddMenuItem(menu, 6, L"全选\tCtrl+A");
-    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AddMenuItem(menu, 7, L"快速修复…\tCtrl+.");
-    AddMenuItem(menu, 8, L"转到定义\tF12");
-    AddMenuItem(menu, 9, L"在文件夹中查找…\tCtrl+Shift+F");
-    POINT anchor{static_cast<LONG>(clientPoint.x * scale()),
-                 static_cast<LONG>(clientPoint.y * scale())};
+    // GUI-TAB-02: theme-drawn editor context menu (no native white popup).
+    POINT anchor{static_cast<LONG>(std::lround(clientPoint.x * scale())),
+                 static_cast<LONG>(std::lround(clientPoint.y * scale()))};
     ::ClientToScreen(hwnd_, &anchor);
-    (void)fromKeyboard;
-    const int selected = static_cast<int>(::TrackPopupMenu(
-        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, anchor.x, anchor.y, 0, hwnd_, nullptr));
-    ::DestroyMenu(menu);
+    if (fromKeyboard) {
+        // Keyboard-invoked menus appear at the caret instead of the mouse point.
+        const POINT caret = editor_.compositionCaretPoint();
+        anchor = caret;
+        ::ClientToScreen(hwnd_, &anchor);
+    }
+    std::vector<ThemedMenuItem> items;
+    items.push_back(ThemedMenuItem{L"撤销", L"Ctrl+Z", 1, false, false,
+                                   commands_.canExecute(Command::Undo)});
+    items.push_back(ThemedMenuItem{L"重做", L"Ctrl+Y", 2, false, false,
+                                   commands_.canExecute(Command::Redo)});
+    items.push_back(ThemedMenuItem{L"", L"", 0, true});
+    items.push_back(ThemedMenuItem{L"剪切", L"Ctrl+X", 3});
+    items.push_back(ThemedMenuItem{L"复制", L"Ctrl+C", 4});
+    items.push_back(ThemedMenuItem{L"粘贴", L"Ctrl+V", 5});
+    items.push_back(ThemedMenuItem{L"全选", L"Ctrl+A", 6});
+    items.push_back(ThemedMenuItem{L"", L"", 0, true});
+    items.push_back(ThemedMenuItem{L"快速修复…", L"Ctrl+.", 7});
+    items.push_back(ThemedMenuItem{L"转到定义", L"F12", 8});
+    items.push_back(ThemedMenuItem{L"在文件夹中查找…", L"Ctrl+Shift+F", 9});
+    const UINT selected = showThemedMenu(std::move(items), anchor, false);
     switch (selected) {
         case 1: commands_.execute(Command::Undo); break;
         case 2: commands_.execute(Command::Redo); break;
@@ -2084,27 +2091,20 @@ void MainWindow::applyToolchainProfile() {
 // ---------------------------------------------------------------- dialogs
 
 void MainWindow::showAbout() {
-    const std::wstring message =
-        L"NotePad-LiteIDE " + Utf8ToWide(NPIDE_VERSION_STRING) +
-        L"\n"
-        L"轻量化集成开发环境 / Lightweight native IDE\n\n"
-        L"C++20 · Win32 · Direct2D/DirectWrite · DWM Mica\n"
-        L"独立洁净室实现，与 Microsoft 无关，MIT License。\n"
-        L"第三方组件：tree-sitter (MIT)、nlohmann/json (MIT)、PCRE2 (BSD-3)、Catch2 (BSL-1.0)";
-    ::MessageBoxW(hwnd_, message.c_str(), L"关于 NotePad-LiteIDE", MB_ICONINFORMATION);
+    // v1.1.0 U3.5: self-drawn about card instead of a native MessageBox.
+    ShowAboutCard(hwnd_, NPIDE_VERSION_STRING);
 }
 
 void MainWindow::showShortcuts() {
-    std::wstring text = L"常用快捷键：\n\n";
+    // v1.1.0 U3.5: self-drawn shortcut reference card (display, command name).
+    std::vector<std::pair<std::string, std::string>> rows;
+    rows.reserve(commands_.shortcuts().size());
     for (const auto& entry : commands_.shortcuts()) {
         if (entry.display.empty()) continue;
-        text += entry.display;
-        text += L"  ";
-        text += CommandController::DisplayName(entry.command);
-        text += L"\n";
+        rows.emplace_back(WideToUtf8(entry.display),
+                          WideToUtf8(CommandController::DisplayName(entry.command)));
     }
-    text += L"\nCtrl+滚轮 缩放编辑器，F11 专注模式，Ctrl+B 文件树，Ctrl+J 输出面板。";
-    ::MessageBoxW(hwnd_, text.c_str(), L"键盘快捷方式", MB_ICONINFORMATION);
+    ShowShortcutsCard(hwnd_, rows);
 }
 
 }  // namespace npide::ui

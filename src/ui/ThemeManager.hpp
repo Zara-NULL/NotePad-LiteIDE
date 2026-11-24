@@ -45,6 +45,27 @@ struct Theme {
     bool dark = false;
     bool builtIn = true;
 
+    // ---- Theme v2 surface elevation (GUI-SYS-02) -----------------------
+    // 4-step surface ladder: base (canvas/shell) -> raised (panels) ->
+    // elevated (cards/menus) -> overlay (dialogs/tooltips). Parsed from the
+    // "window" JSON object; v1 theme files that omit them keep these defaults.
+    D2D1_COLOR_F surfaceBase = ColorHex(0xF3F3F3);
+    D2D1_COLOR_F surfaceRaised = ColorHex(0xFAFAFA);
+    D2D1_COLOR_F surfaceElevated = ColorHex(0xFFFFFF);
+    D2D1_COLOR_F surfaceOverlay = ColorHex(0xFFFFFF);
+    // Hairline highlight drawn inside raised surfaces (Fluent inner stroke).
+    D2D1_COLOR_F strokeInnerBorder = ColorHex(0x000000, 0.08f);
+    // Keyboard focus ring (2 DIP accent ring, GUI-UX-05).
+    D2D1_COLOR_F focusRing = ColorHex(0x0067C0);
+    // Trust badges L1 (verified) / L2 (known install) / L3 (manual high risk).
+    D2D1_COLOR_F badgeL1 = ColorHex(0x0F7B0F);
+    D2D1_COLOR_F badgeL2 = ColorHex(0x0067C0);
+    D2D1_COLOR_F badgeL3 = ColorHex(0xB86E00);
+    // External-file-change banner uses calm information blue (GUI-PNL-06).
+    D2D1_COLOR_F bannerInfoBackground = ColorHex(0xEAF3FF);
+    D2D1_COLOR_F bannerInfoForeground = ColorHex(0x1B1B1B);
+    D2D1_COLOR_F bannerInfoAccent = ColorHex(0x0067C0);
+
     // Window chrome and shell.
     D2D1_COLOR_F windowBackground = ColorHex(0xF3F3F3);
     D2D1_COLOR_F windowBorder = ColorHex(0xE5E5E5);
@@ -167,6 +188,13 @@ public:
 
     std::vector<std::string> availableThemes() const;
     std::vector<std::string> availableCodeThemes() const;
+    // Theme v2 named built-ins (GUI-SYS-03): "Soft Slate Dark",
+    // "Warm Paper Light", "High Contrast". Returns false for unknown names.
+    bool setThemeByName(std::string_view name);
+    // Copy of a named theme (for Settings theme preview cards).
+    Theme themeByName(std::string_view name) const;
+    const std::string& activeThemeName() const { return activeThemeName_; }
+    static constexpr std::size_t kBuiltInThemeCount = 5;
     // Loads (or reloads) a single theme JSON file, merging over a built-in base.
     bool loadThemeFile(const std::filesystem::path& file, std::string* error);
     const std::filesystem::path& themeDirectory() const { return themeDirectory_; }
@@ -179,9 +207,16 @@ private:
     void applyCodeTokens(CodeThemeTokens* target, const CodeThemeTokens& source) const;
     const Theme* findTheme(std::string_view name) const;
     bool loadThemeDirectory(const std::filesystem::path& directory, std::string* error);
+    static void clampThemeVisibility(Theme* theme);
+    static void ensureThemeContrast(Theme* theme);
 
     Theme light_ = MakeNotepadLightTheme();
     Theme dark_ = MakeIdeDarkTheme();
+    Theme softSlateDark_ = MakeSoftSlateDarkTheme();
+    Theme warmPaperLight_ = MakeWarmPaperLightTheme();
+    Theme highContrast_ = MakeHighContrastTheme();
+    std::string namedTheme_;       // non-empty when a named v2 theme is active
+    std::string activeThemeName_ = "Notepad Light";
     std::vector<Theme> external_;
     bool embedOnly_ = false;  // NPIDE_STANDALONE_EMBED_ONLY product
     Theme active_;
@@ -194,6 +229,9 @@ private:
 public:
     static Theme MakeNotepadLightTheme();
     static Theme MakeIdeDarkTheme();
+    static Theme MakeSoftSlateDarkTheme();
+    static Theme MakeWarmPaperLightTheme();
+    static Theme MakeHighContrastTheme();
 };
 
 }  // namespace npide::ui

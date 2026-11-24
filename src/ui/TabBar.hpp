@@ -44,6 +44,8 @@ public:
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
     void setDelegate(Delegate delegate) { delegate_ = std::move(delegate); }
     void setBounds(const RectF& bounds);
+    // GUI-TAB-01: window-focused chrome opacity (1.0 focused, 0.65 unfocused).
+    void setChromeOpacity(float opacity) { chromeOpacity_ = opacity; }
     const RectF& bounds() const { return bounds_; }
 
     void setTabs(std::vector<TabVisualInfo> tabs);
@@ -68,6 +70,11 @@ private:
     RectF tabRect(int index) const;
     RectF closeRect(int index) const;
     RectF newTabRect() const;
+    RectF prevPageRect() const;
+    RectF nextPageRect() const;
+    float tabAreaRight() const;
+    float contentWidth() const;
+    void updateOverflow();
     float tabWidth(const TabVisualInfo& tab) const;
     void ensureIndexVisible(int index);
 
@@ -87,6 +94,10 @@ private:
     bool dragMoved_ = false;
     PointF dragStart_{};
     float scrollOffset_ = 0.0f;
+    bool overflow_ = false;
+    bool prevPageHover_ = false;
+    bool nextPageHover_ = false;
+    float chromeOpacity_ = 1.0f;
 };
 
 }  // namespace npide::ui

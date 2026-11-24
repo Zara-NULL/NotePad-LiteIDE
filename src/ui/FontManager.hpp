@@ -33,15 +33,17 @@ public:
     void shutdown();
 
     float dpiScale() const { return dpiScale_; }
-    static float PointsToDip(float points, float dpiScale) {
-        return points * (96.0f / 72.0f) * dpiScale;
-    }
+    // GUI-SYS-01 / U0.1: fonts are authored in DIPs. DirectWrite text formats
+    // already render through the target's DPI matrix, so converting points must
+    // NOT multiply by dpiScale again (that double-scaled every UI label at
+    // 150%/200%). 12 pt -> 16.0 DIP, 10.5 pt -> 14.0 DIP.
+    static float PointsToDip(float points) { return points * (96.0f / 72.0f); }
 
-    // ---- ready-to-use formats -------------------------------------------
-    IDWriteTextFormat* ui();        // 12 pt UI label
-    IDWriteTextFormat* uiSmall();   // 10.5 pt secondary label
-    IDWriteTextFormat* uiBold();    // 12 pt semibold
-    IDWriteTextFormat* editor();    // configured editor font
+    // ---- ready-to-use formats (Win11-like compact desktop density) ------
+    IDWriteTextFormat* ui();        // 13.5 DIP primary UI label (~10 pt)
+    IDWriteTextFormat* uiSmall();   // 12.0 DIP secondary label (~9 pt)
+    IDWriteTextFormat* uiBold();    // 13.5 DIP semibold
+    IDWriteTextFormat* editor();    // configured editor font (points -> DIP)
     IDWriteTextFormat* icon();      // Segoe Fluent Icons fallback chain
     IDWriteTextFormat* mono(float dipSize, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL);
     IDWriteTextFormat* font(float dipSize, bool monospace,

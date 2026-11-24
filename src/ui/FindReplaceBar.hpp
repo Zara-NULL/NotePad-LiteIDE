@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Inline find / replace bar (FR-04 / W2.6): case / whole-word / regex toggles,
-// match counter, next / previous navigation, replace one / replace all.
+// Inline find / replace bar (FR-04 / W2.6 / v1.1.0 GUI-DLG-02): case / whole
+// word / regex / preserve-case toggles, match counter with a red "no result"
+// pill, rounded focused inputs with a soft focus ring, collapsible replacement
+// row and fixed (non-ghosted) previous / next chevrons.
 #pragma once
 
 #include <windows.h>
@@ -51,6 +53,11 @@ public:
     float preferredHeight() const;
     RectF preferredBounds(const RectF& editorBounds) const;
 
+    // Replacement-row collapse toggle (GUI-DLG-02). The bar grows/shrinks in
+    // place; the host window re-applies preferredBounds() on the next layout.
+    void setReplaceRowExpanded(bool expanded);
+    bool replaceRowExpanded() const { return replaceRowExpanded_; }
+
     void paint(D2DContext& context);
     bool handleKeyDown(WPARAM wParam);
     bool handleChar(wchar_t character);
@@ -69,6 +76,8 @@ private:
         RegionNext = 6,
         RegionReplaceOne = 7,
         RegionReplaceAll = 8,
+        RegionPreserveCase = 9,
+        RegionReplaceToggle = 10,
         RegionPatternField = 20,
         RegionReplacementField = 21,
     };
@@ -77,6 +86,11 @@ private:
     std::string* activeText();
     std::size_t* activeCaret();
     float rowHeight() const;
+    bool hasNoResult() const;
+    void adjustBoundsToHeight();
+    void drawField(D2DContext& context, const RectF& rect, const char* label,
+                   const std::string& text, const std::string& placeholder, bool focused,
+                   std::size_t caret, bool selected, int region);
 
     FontManager* fonts_ = nullptr;
     ThemeManager* theme_ = nullptr;
@@ -85,6 +99,7 @@ private:
     RectF bounds_;
     bool visible_ = false;
     bool replaceMode_ = false;
+    bool replaceRowExpanded_ = true;
     int field_ = FieldPattern;
     std::string pattern_;
     std::string replacement_;

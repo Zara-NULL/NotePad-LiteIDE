@@ -3,6 +3,8 @@
 #include "core/Settings.hpp"
 
 #include <cstdint>
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -36,6 +38,28 @@ void SetDoubleIfChanged(ConfigStore& config, std::string_view key, double value)
     if (!(config.getDouble(key, missingSentinel) == value)) {
         config.setDouble(key, value);
     }
+}
+
+// v1.1.0 layout size clamps (GUI-NFR-02): applied on read and on write so an
+// out-of-range config never reaches the UI and is normalised on the next save.
+constexpr double kSidebarWidthMin = 200.0;
+constexpr double kSidebarWidthMax = 460.0;
+constexpr double kPanelHeightMin = 110.0;
+constexpr double kPanelHeightMax = 2000.0;
+
+float ClampLayoutValue(double value, double fallback, double minimum, double maximum) {
+    if (!std::isfinite(value)) {
+        value = fallback;
+    }
+    return static_cast<float>(std::clamp(value, minimum, maximum));
+}
+
+float ClampSidebarWidth(double value) {
+    return ClampLayoutValue(value, 250.0, kSidebarWidthMin, kSidebarWidthMax);
+}
+
+float ClampPanelHeight(double value) {
+    return ClampLayoutValue(value, 220.0, kPanelHeightMin, kPanelHeightMax);
 }
 
 std::string ReadToolchainActiveId(const ConfigStore& config) {
@@ -201,6 +225,14 @@ AppSettings AppSettings::FromConfig(const ConfigStore& config) {
     settings.defaultLineEnding =
         config.getString("app.defaultLineEnding", settings.defaultLineEnding);
     settings.recentFilesMax = Clamp(config.getInt("app.recentFilesMax", 15), 1, 1000);
+    settings.sidebarWidth =
+        ClampSidebarWidth(config.getDouble("layout.sidebarWidth", settings.sidebarWidth));
+    settings.panelHeight =
+        ClampPanelHeight(config.getDouble("layout.panelHeight", settings.panelHeight));
+    settings.overlayScrollbars =
+        config.getBool("editor.overlayScrollbars", settings.overlayScrollbars);
+    settings.experimentalMica =
+        config.getBool("appearance.experimentalMica", settings.experimentalMica);
     return settings;
 }
 
@@ -246,6 +278,12 @@ void AppSettings::SaveTo(ConfigStore& config) const {
         ReadManualToolchainPaths(config) != manualToolchainPaths) {
         WriteManualToolchainPaths(config, manualToolchainPaths);
     }
+    SetDoubleIfChanged(config, "layout.sidebarWidth",
+                       static_cast<double>(ClampSidebarWidth(sidebarWidth)));
+    SetDoubleIfChanged(config, "layout.panelHeight",
+                       static_cast<double>(ClampPanelHeight(panelHeight)));
+    SetBoolIfChanged(config, "editor.overlayScrollbars", overlayScrollbars);
+    SetBoolIfChanged(config, "appearance.experimentalMica", experimentalMica);
 }
 
 bool AppSettings::materializeConfig(ConfigStore& config, std::string* error) {

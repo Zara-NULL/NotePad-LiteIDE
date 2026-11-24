@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# End-to-end verification for the v1.0.3 remediation (RAC-19..RAC-25).
+# End-to-end verification for the v1.1.0 GUI milestone (GUI-AC-01..12).
 # Builds Debug + Release + ASan, runs every test target, then exercises the
 # config lifecycle / CLI / single-instance self-checks, captures the visual
 # evidence set (including the reported OpenSettings scenario) and finally
@@ -63,7 +63,7 @@ log ""
 log "=== CLI contract (DOC-R4-01 / BR-23) ==="
 if [ -f "$RELEASE_EXE" ]; then
     log "--print-version: $("$RELEASE_EXE" --print-version 2>&1 | head -2 | tr '\n' ' ')"
-    log "--print-help contains '1.0.3': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.0\.3')"
+    log "--print-help contains '1.1.0': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.1\.0')"
 fi
 
 log ""
@@ -92,27 +92,36 @@ if [ -f "$RELEASE_EXE" ]; then
 fi
 
 log ""
-log "=== Visual evidence v1.0.3 (HWND renderer, DPI-aware PrintWindow) ==="
-if [ -f "$PYTHON" ] && [ -f "$DEBUG_EXE" ]; then
-    capture() {
-        local out="$1"; shift
-        "$PYTHON" tools/capture_window.py --exe "$DEBUG_EXE" --out "$out" --smoke-ms 5000 "$@" 2>&1 | tee -a "$SUMMARY"
+log "=== GUI smoke matrix (v1.1.0 debug switches, hidden windows) ==="
+if [ -f "$DEBUG_EXE" ]; then
+    gui() { # args...
+        powershell -NoProfile -Command "taskkill /F /IM NotePadLiteIDE.exe 2>\$null; \$env:NPIDE_RENDERER='hwnd'; \$p=Start-Process -FilePath '$DEBUG_EXE' -ArgumentList '$*' -PassThru -WindowStyle Hidden; \$p.WaitForExit(20000) | Out-Null; Write-Host ('smoke[' + '$*' + ']=' + \$p.ExitCode)" 2>/dev/null | tee -a "$SUMMARY" | tail -1
     }
-    capture docs/screenshots/v103-workspace.png \
-        --extra "$ROOT/samples"
-    capture docs/screenshots/v103-single-file.png \
-        --file "$ROOT/samples/broken.lua"
-    capture docs/screenshots/v103-dpi150.png \
-        --file "$ROOT/samples/demo.lua" --env NPIDE_DEBUG_DPI=150
-    capture docs/screenshots/v103-dpi200.png \
-        --file "$ROOT/samples/config.jsonc" --env NPIDE_DEBUG_DPI=200
-    capture docs/screenshots/v103-settings.png \
-        --extra "--open-settings"
+    gui "--smoke 4000"
+    gui "--open-settings --smoke 4000"
+    gui "--open-panel output --smoke 4000"
+    gui "--open-panel problems --smoke 4000"
+    gui "--open-panel search --smoke 4000"
+    gui "--open-toolchain --smoke 4000"
+    gui "--open-find --smoke 4000"
+    gui "--menu-capture 0 --smoke 4000"
+    gui "--self-test-single-instance"
+    gui "--self-test-config-lifecycle"
+else
+    log "debug exe missing"
+fi
+
+log ""
+log "=== Visual evidence v1.1.0 (DPI-aware PrintWindow matrix) ==="
+if [ -f "$PYTHON" ] && [ -f "$DEBUG_EXE" ]; then
+    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v110_matrix.sh 2>&1 | tee -a "$SUMMARY" | tail -22
+else
+    log "python or debug exe missing; screenshot matrix skipped"
 fi
 
 log ""
 log "=== Packaged-product E2E: reported OpenSettings crash scenario (RAC-19) ==="
-STANDALONE_EXE="dist/NotePad-LiteIDE-1.0.3-standalone/NotePadLiteIDE.exe"
+STANDALONE_EXE="dist/NotePad-LiteIDE-1.1.0-standalone/NotePadLiteIDE.exe"
 if [ -f "$STANDALONE_EXE" ]; then
     E2E_DIR="_logs/e2e-standalone"
     rm -rf "$E2E_DIR"

@@ -1,5 +1,5 @@
 {
-  "$schema": "https://notepad-liteide.local/schemas/theme-v1.json",
+  "$schema": "https://notepad-liteide.local/schemas/theme-v2.json",
   "name": "Notepad Light",
   "dark": false,
   "window": {
@@ -45,11 +45,11 @@
     "popupSelectionBackground": "#E0EEFF",
     "popupSelectionForeground": "#1B1B1B",
     "popupShadow": "#24000000",
-    "bannerBackground": "#EAF3FF",
-    "bannerForeground": "#1B1B1B",
-    "bannerAccent": "#0067C0",
+    "bannerBackground": "#FFF8E6",
+    "bannerForeground": "#3A2E12",
+    "bannerAccent": "#B86E00",
     "bannerButtonBackground": "#FFFFFF",
-    "bannerButtonForeground": "#005A9E",
+    "bannerButtonForeground": "#8A5200",
     "accent": "#0067C0",
     "accentHover": "#1975C5",
     "accentPressed": "#005BA1",
@@ -74,7 +74,19 @@
     "squiggleWarning": "#C58B00",
     "scrollbarThumb": "#C8C8C8",
     "scrollbarThumbHover": "#A8A8A8",
-    "scrollbarTrack": "#F3F3F3"
+    "scrollbarTrack": "#F3F3F3",
+    "surfaceBase": "#F3F3F3",
+    "surfaceRaised": "#FAFAFA",
+    "surfaceElevated": "#FFFFFF",
+    "surfaceOverlay": "#FFFFFF",
+    "strokeInnerBorder": "#14000000",
+    "focusRing": "#0067C0",
+    "badgeL1": "#0F7B0F",
+    "badgeL2": "#0067C0",
+    "badgeL3": "#B86E00",
+    "bannerInfoBackground": "#EAF3FF",
+    "bannerInfoForeground": "#1B2A3A",
+    "bannerInfoAccent": "#0067C0"
   },
   "code": {
     "editorBackground": "#FFFFFF",

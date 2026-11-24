@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Status bar rendering / hit testing.
+// Status bar rendering / hit testing (v1.1.0 GUI-UX-02): hairline grouped
+// segments with right padding, trust safety dot in front of the toolchain
+// capsule, smooth build pulse (only while building), filled Run pill vs
+// outlined Build pill.
 #include "ui/StatusBar.hpp"
 
 #include <algorithm>
@@ -14,8 +17,27 @@ namespace {
 
 constexpr float kSegmentPadding = 9.0f;
 constexpr float kSeparatorGap = 1.0f;
+constexpr float kRightPadding = 8.0f;
+constexpr float kDotSize = 8.0f;
 
 std::wstring ToWide(std::string_view text) { return D2DContext::Utf8ToWideText(text); }
+
+D2D1_COLOR_F TrustDotColor(const Theme& theme, int trust) {
+    switch (trust) {
+        case 1: return theme.badgeL1;
+        case 2: return theme.badgeL2;
+        case 3: return theme.badgeL3;
+        default: return theme.statusBarForeground;
+    }
+}
+
+// Fallback when the host has not yet filled StatusState::toolchainTrust: the
+// "仅 L3" capsule text is an unambiguous L3-only signal.
+int TrustFromLabel(const StatusState& state) {
+    if (state.toolchainTrust != 0) return state.toolchainTrust;
+    if (state.toolchainLabel.find("仅 L3") != std::string::npos) return 3;
+    return 0;
+}
 
 }  // namespace
 
@@ -30,7 +52,7 @@ void StatusBar::addRegion(int id, const RectF& rect) {
 }
 
 void StatusBar::paint(D2DContext& context) {
-    if (bounds_.empty()) return;
+    if (bounds_.empty() || fonts_ == nullptr) return;
     const Theme& theme = theme_->theme();
     regions_.clear();
     context.fillRect(bounds_, theme.statusBarBackground);
@@ -42,12 +64,7 @@ void StatusBar::paint(D2DContext& context) {
     const float textHeight = fonts_->uiLineHeight();
     const float top = centerY - textHeight * 0.5f;
 
-    // ---- right side: RAC-16 priority ----
-    // Run/build pills keep the far-right slots, the toolchain capsule is never
-    // dropped on narrow layouts (it gets an ellipsis and a compact minimum
-    // width), and only the low-priority segments (LSP/language/EOL/encoding/
-    // indent) may be sacrificed to make room. Left-side caret/diagnostics/trust
-    // information is reserved up front so nothing overlaps.
+    // ---- right side: RAC-16 priority ------------------------------------
     struct RightSegment {
         std::string text;
         int region;
@@ -72,8 +89,7 @@ void StatusBar::paint(D2DContext& context) {
                     14.0f + 4.0f + kSeparatorGap;
     }
     if (state_.readOnly) {
-        leftNeed += fonts_->measureWidth(L"只读", format) + kSegmentPadding * 2.0f +
-                    kSeparatorGap;
+        leftNeed += fonts_->measureWidth(L"只读", format) + kSegmentPadding * 2.0f + kSeparatorGap;
     }
     if (state_.degraded) {
         // Large-file protection indicator is critical information: keep room
@@ -82,8 +98,8 @@ void StatusBar::paint(D2DContext& context) {
                     kSeparatorGap;
     }
     if (!state_.trusted) {
-        leftNeed += 16.0f + fonts_->measureWidth(L"受限模式", format) +
-                    kSegmentPadding * 2.0f + kSeparatorGap;
+        leftNeed += 16.0f + fonts_->measureWidth(L"受限模式", format) + kSegmentPadding * 2.0f +
+                    kSeparatorGap;
     }
     const float leftReserve = std::min(leftNeed + 6.0f, bounds_.width() * 0.58f);
     const bool narrow = bounds_.width() < 820.0f;
@@ -106,26 +122,54 @@ void StatusBar::paint(D2DContext& context) {
     const RightSegment& buildSegment = compactPills ? buildCompact : buildNormal;
     const RightSegment& runSegment = compactPills ? runCompact : runNormal;
 
-    float rightX = bounds_.right - 4.0f;
+    float rightX = bounds_.right - kRightPadding;
     const auto drawRightSegment = [&](const RightSegment& segment, float width) {
         if (width <= 1.0f) return;
         rightX -= width;
         const RectF rect =
             RectF::FromXYWH(rightX, bounds_.top + 2.0f, width, bounds_.height() - 4.0f);
         const bool hot = hoverRegion_ == segment.region;
-        const bool accentButton = segment.region == RegionBuild || segment.region == RegionRun;
-        if (hot || accentButton) {
-            context.fillRoundedRect(rect.inset(2.0f, 3.0f), 4.0f,
-                                    accentButton ? theme.statusBarPillBackground
-                                                 : theme.statusBarHoverBackground);
+        const bool isRun = segment.region == RegionRun;
+        const bool isBuild = segment.region == RegionBuild;
+        if (isRun) {
+            // Run (F5) is the primary action: accent-filled pill.
+            context.fillRoundedRect(rect.inset(1.0f, 3.0f), 5.0f,
+                                    hot ? WithAlpha(theme.accent, 0.85f) : theme.accent);
+        } else if (isBuild) {
+            // Build (F7) stays an outlined pill; while building it turns red.
+            if (hoverRegion_ == RegionBuild) {
+                context.fillRoundedRect(rect.inset(1.0f, 3.0f), 5.0f, theme.statusBarHoverBackground);
+            }
+            context.strokeRoundedRect(rect.inset(1.0f, 3.0f), 5.0f,
+                                      state_.building ? theme.badgeError
+                                                      : WithAlpha(theme.accent, 0.75f),
+                                      1.0f);
+        } else if (hot) {
+            context.fillRoundedRect(rect.inset(1.0f, 3.0f), 4.0f, theme.statusBarHoverBackground);
         }
         float textLeft = rect.left + kSegmentPadding;
-        if (segment.iconWidth > 0.0f) {
+        if (segment.region == RegionToolchain) {
+            // Safety dot: L1 green / L2 blue / L3 amber before the capsule text.
+            const int trust = TrustFromLabel(state_);
+            const D2D1_COLOR_F dot = TrustDotColor(theme, trust);
+            context.fillCircle({rect.left + 6.0f, centerY}, kDotSize * 0.5f, dot);
+            if (trust == 3) {
+                context.strokeCircle({rect.left + 6.0f, centerY}, kDotSize * 0.5f + 1.5f,
+                                     WithAlpha(theme.badgeL3, 0.55f), 1.0f);
+            }
+            textLeft = rect.left + 14.0f;
+        } else if (segment.iconWidth > 0.0f) {
             const RectF iconBox = RectF::FromXYWH(rect.left + 4.0f, centerY - 6.0f, 12.0f, 12.0f);
-            icons_->draw(context, segment.icon, iconBox,
-                         accentButton ? theme.accent : theme.statusBarForeground);
+            D2D1_COLOR_F iconColor = theme.statusBarForeground;
+            if (isRun) iconColor = theme.accentForeground;
+            if (isBuild) iconColor = state_.building ? theme.badgeError : theme.accent;
+            icons_->draw(context, segment.icon, iconBox, iconColor);
             textLeft += segment.iconWidth - 4.0f;
         }
+        const D2D1_COLOR_F textColor =
+            isRun ? theme.accentForeground
+                  : (isBuild ? (state_.building ? theme.badgeError : theme.accent)
+                             : theme.statusBarForeground);
         const float textWidth = std::max(1.0f, rect.right - textLeft - kSegmentPadding * 0.5f);
         if (segment.region == RegionToolchain) {
             // RAC-16: always ellipsised ("MSVC 19.51…" / "…") instead of a hard cut.
@@ -136,9 +180,9 @@ void StatusBar::paint(D2DContext& context) {
                                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         } else {
             context.drawText(ToWide(segment.text), format,
-                             RectF::FromXYWH(textLeft, top, textWidth, textHeight),
-                             theme.statusBarForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+                             RectF::FromXYWH(textLeft, top, textWidth, textHeight), textColor,
+                             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                             false, true);
         }
         addRegion(segment.region, rect);
         rightX -= kSeparatorGap;
@@ -148,12 +192,12 @@ void StatusBar::paint(D2DContext& context) {
     drawRightSegment(buildSegment, segmentWidth(buildSegment));
     drawRightSegment(runSegment, segmentWidth(runSegment));
 
-    // 2) Toolchain capsule: keep it visible with an ellipsis; add an extra 4 DIP
-    //    so the gap to the Run pill is >=8 DIP.
+    // 2) Toolchain capsule: keep it visible with an ellipsis.
     rightX -= 4.0f;
     const RightSegment toolchainSegment{state_.toolchainLabel, RegionToolchain, 16.0f,
                                         IconId::Toolchain};
-    const float toolchainWanted = std::min(segmentWidth(toolchainSegment), 280.0f);
+    const float toolchainWanted =
+        std::min(segmentWidth(toolchainSegment) + 4.0f, 280.0f);
     const float toolchainAvailable = rightX - (bounds_.left + leftReserve);
     if (toolchainWanted > 1.0f) {
         const float toolchainWidth = std::min(toolchainWanted, toolchainAvailable);
@@ -186,7 +230,9 @@ void StatusBar::paint(D2DContext& context) {
             fonts_->measureWidth(wide, format) + kSegmentPadding * 2.0f + extraWidth;
         if (x + width > leftLimit) return 0.0f;
         const RectF rect = RectF::FromXYWH(x, bounds_.top + 2.0f, width, bounds_.height() - 4.0f);
-        if (hoverRegion_ == region) context.fillRoundedRect(rect, 4.0f, theme.statusBarHoverBackground);
+        if (hoverRegion_ == region) {
+            context.fillRoundedRect(rect, 4.0f, theme.statusBarHoverBackground);
+        }
         // UI-NEW-02: leave room for the leading badge/shield glyph and keep a
         // >=4 DIP gap before the first character, so icons never overprint text.
         const float iconReserve = extraWidth > 0.0f ? extraWidth + 4.0f : 0.0f;
@@ -201,15 +247,29 @@ void StatusBar::paint(D2DContext& context) {
         addRegion(region, rect);
         return width;
     };
+    // Hairline group separators between left-hand information groups.
+    const auto drawSeparator = [&](float x) {
+        if (x <= bounds_.left + 2.0f || x >= leftLimit - 2.0f) return;
+        context.drawLine({x, bounds_.top + 5.0f}, {x, bounds_.bottom - 5.0f},
+                         WithAlpha(theme.panelBorder, 0.85f), 1.0f);
+    };
     float x = bounds_.left + 4.0f;
     char buffer[160]{};
     std::snprintf(buffer, sizeof(buffer), "Ln %zu, Col %zu", state_.line, state_.column);
     float drawn = drawLeft(x, buffer, 0.0f, RegionPosition);
-    if (drawn > 0.0f) x += drawn + kSeparatorGap;
+    if (drawn > 0.0f) {
+        x += drawn + kSeparatorGap;
+        drawSeparator(x);
+        x += kSeparatorGap + 1.0f;
+    }
     if (state_.selectionChars > 0) {
         std::snprintf(buffer, sizeof(buffer), "已选 %zu 字符", state_.selectionChars);
         drawn = drawLeft(x, buffer, 0.0f, RegionSelection);
-        if (drawn > 0.0f) x += drawn + kSeparatorGap;
+        if (drawn > 0.0f) {
+            x += drawn + kSeparatorGap;
+            drawSeparator(x);
+            x += kSeparatorGap + 1.0f;
+        }
     }
     if ((state_.errorCount > 0 || state_.warningCount > 0) && x + 24.0f < leftLimit) {
         const RectF badge = RectF::FromXYWH(x + kSegmentPadding, centerY - 5.0f, 10.0f, 10.0f);
@@ -220,6 +280,8 @@ void StatusBar::paint(D2DContext& context) {
             icons_->drawStatusDot(context, badge,
                                   state_.errorCount > 0 ? theme.error : theme.warning);
             x += drawn + kSeparatorGap;
+            drawSeparator(x);
+            x += kSeparatorGap + 1.0f;
         }
     }
     if (state_.readOnly) {
@@ -243,6 +305,22 @@ void StatusBar::paint(D2DContext& context) {
         drawLeft(x, message_, 0.0f, RegionMessage);
     }
     context.popClip();
+
+    // ---- build progress pulse (only while building) ----------------------
+    // A soft accent highlight travels along the bottom hairline; the host
+    // window only has to repaint while needsAnimation() is true.
+    if (state_.building) {
+        const float barY = bounds_.bottom - 2.5f;
+        context.fillRect(RectF::FromXYWH(bounds_.left, barY, bounds_.width(), 2.5f),
+                         WithAlpha(theme.accent, 0.12f));
+        const float pulseWidth = std::max(80.0f, bounds_.width() * 0.22f);
+        const double phase = static_cast<double>(::GetTickCount64() % 2400) / 2400.0;
+        const float travel = bounds_.width() + pulseWidth;
+        const float start =
+            bounds_.left - pulseWidth + static_cast<float>(phase) * travel;
+        context.fillRect(RectF::FromXYWH(start, barY, pulseWidth, 2.5f),
+                         WithAlpha(theme.accent, 0.75f));
+    }
 }
 
 bool StatusBar::regionRect(int region, RectF* out) const {

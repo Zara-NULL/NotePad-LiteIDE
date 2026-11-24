@@ -28,3 +28,6 @@ layout-debug.txt
 # build trees of the dual-product presets and lead scratch
 /build*/
 /userdata/
+
+# python bytecode from the visual-verification helpers
+__pycache__/

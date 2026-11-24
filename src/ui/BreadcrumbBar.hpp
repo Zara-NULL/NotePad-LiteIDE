@@ -50,6 +50,9 @@ public:
     // Screen-space anchor for the popup under a path segment.
     POINT pathAnchor(HWND owner, int pathIndex) const;
     POINT symbolAnchor(HWND owner, int symbolIndex) const;
+    // U4.3: hover tooltip text for the segment under the cursor (empty when the
+    // hovered segment does not need one; ellipsis explains the collapsed middle).
+    std::wstring tooltipTextForHovered() const;
 
 private:
     struct LaidOutSegment {

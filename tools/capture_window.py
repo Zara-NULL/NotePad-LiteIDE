@@ -58,6 +58,60 @@ def find_window(pid, timeout_s):
     return found[0] if found else None
 
 
+def find_window_by_class(pid, class_substring, timeout_s):
+    """Find a visible top-level window of our own process by class-name substring.
+
+    Used for the themed popup menu windows: they are separate WS_POPUP windows so
+    PrintWindow on the main window cannot include them.
+    """
+    user32 = ctypes.windll.user32
+    found = []
+    lowered = class_substring.lower()
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def enum_proc(hwnd, _lparam):
+        owner_pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+        if owner_pid.value != pid or not user32.IsWindowVisible(hwnd):
+            return True
+        buffer = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, buffer, 256)
+        if lowered in buffer.value.lower():
+            found.append(hwnd)
+            return False
+        return True
+
+    deadline = time.time() + timeout_s
+    while time.time() < deadline and not found:
+        user32.EnumWindows(enum_proc, 0)
+        if not found:
+            time.sleep(0.05)
+    return found[0] if found else None
+
+
+def click_client_dip(hwnd, spec):
+    """Post a synthetic left click at DIP client coordinates (x,y)."""
+    user32 = ctypes.windll.user32
+    try:
+        x_dip, y_dip = (float(part) for part in spec.split(",", 1))
+    except ValueError:
+        print(f"CLICK SKIPPED invalid --click {spec!r}")
+        return
+    dpi = 96
+    try:
+        dpi = user32.GetDpiForWindow(hwnd) or 96
+    except Exception:
+        pass
+    scale = dpi / 96.0
+    x = int(round(x_dip * scale))
+    y = int(round(y_dip * scale))
+    lparam = (y << 16) | (x & 0xFFFF)
+    user32.PostMessageW(hwnd, 0x0200, 0, lparam)  # WM_MOUSEMOVE
+    user32.PostMessageW(hwnd, 0x0201, 1, lparam)  # WM_LBUTTONDOWN (MK_LBUTTON)
+    user32.PostMessageW(hwnd, 0x0202, 0, lparam)  # WM_LBUTTONUP
+    print(f"CLICKED client=({x_dip},{y_dip}) dip scale={scale:.2f}")
+
+
 def capture(hwnd, out_path):
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
@@ -120,6 +174,27 @@ def capture(hwnd, out_path):
     return width, height, ok
 
 
+def image_is_blank(path):
+    """Detect an all-one-colour capture (PrintWindow raced the first paint)."""
+    try:
+        with Image.open(path) as image:
+            extrema = image.convert("L").getextrema()
+            return extrema[1] - extrema[0] <= 2
+    except Exception:
+        return True
+
+
+def capture_settled(hwnd, out_path, attempts=4, settle_s=0.6):
+    """Capture with retries while the window has not painted real content yet."""
+    result = None
+    for attempt in range(attempts):
+        result = capture(hwnd, out_path)
+        if not image_is_blank(out_path):
+            return result
+        time.sleep(settle_s)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", default="build/release/Release/NotePadLiteIDE.exe")
@@ -135,6 +210,13 @@ def main():
     parser.add_argument("--no-hwnd-renderer", action="store_true",
                         help="do not force NPIDE_RENDERER=hwnd (DirectComposition content "
                              "usually cannot be captured via PrintWindow)")
+    parser.add_argument("--popup-class", default="",
+                        help="also capture a same-process popup window whose class name "
+                             "contains this substring (e.g. ThemedPopupMenu); saved next to "
+                             "--out with a -popup suffix")
+    parser.add_argument("--click", default="",
+                        help="click inside the main window before capture, in DIP client "
+                             "coordinates 'x,y' (used to open themed popup menus)")
     args = parser.parse_args()
 
     awareness = set_dpi_awareness()
@@ -159,8 +241,20 @@ def main():
         if hwnd is None:
             raise RuntimeError("application window never appeared")
         time.sleep(args.delay_ms / 1000.0)
-        width, height, ok = capture(hwnd, args.out)
+        if args.click:
+            click_client_dip(hwnd, args.click)
+            time.sleep(0.35)
+        width, height, ok = capture_settled(hwnd, args.out)
         print(f"CAPTURED {args.out} {width}x{height} printwindow={ok} dpi={awareness}")
+        if args.popup_class:
+            popup = find_window_by_class(proc.pid, args.popup_class, args.timeout_s)
+            if popup is not None:
+                stem, ext = os.path.splitext(args.out)
+                popup_out = f"{stem}-popup{ext}"
+                pw, ph, pok = capture_settled(popup, popup_out)
+                print(f"CAPTURED {popup_out} {pw}x{ph} printwindow={pok} dpi={awareness}")
+            else:
+                print(f"POPUP NOT FOUND class~={args.popup_class}")
     finally:
         try:
             proc.wait(timeout=8)

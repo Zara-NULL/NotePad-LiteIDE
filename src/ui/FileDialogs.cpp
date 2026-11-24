@@ -1,131 +1,82 @@
 // SPDX-License-Identifier: MIT
-// Common controls based file/folder dialogs + a runtime go-to-line dialog.
+// Common file/folder dialogs + self-drawn modal cards (v1.1.0 GUI-DLG-05).
 #include "ui/FileDialogs.hpp"
 
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "core/Encoding.hpp"
 #include "core/StringUtil.hpp"
+#include "ui/ModalCard.hpp"
 
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
 
 namespace npide::ui {
 namespace {
 
-constexpr int kIdEdit = 1001;
+std::wstring Wide(std::string_view text) { return Utf8ToWide(text); }
 
-struct GoToLineState {
-    int result = 0;
+// Snapshot / restore guards: FOS_NOCHANGEDIR already prevents the shell dialog
+// from moving the process CWD; the restore below is belt-and-braces so a future
+// Windows regression can never leave the host process in a browsed directory.
+struct WorkingDirectoryGuard {
+    wchar_t original[MAX_PATH * 2]{};
+    bool captured = false;
+
+    WorkingDirectoryGuard() {
+        captured = ::GetCurrentDirectoryW(static_cast<DWORD>(std::size(original)), original) != 0;
+    }
+    ~WorkingDirectoryGuard() {
+        if (!captured) return;
+        wchar_t current[MAX_PATH * 2]{};
+        if (::GetCurrentDirectoryW(static_cast<DWORD>(std::size(current)), current) == 0) return;
+        if (std::wcscmp(current, original) != 0) {
+            ::SetCurrentDirectoryW(original);
+        }
+    }
 };
 
-INT_PTR CALLBACK GoToLineProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    auto* state = reinterpret_cast<GoToLineState*>(::GetWindowLongPtrW(dialog, GWLP_USERDATA));
-    switch (message) {
-        case WM_INITDIALOG: {
-            state = reinterpret_cast<GoToLineState*>(lParam);
-            ::SetWindowLongPtrW(dialog, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
-            if (state != nullptr) {
-                ::SetDlgItemInt(dialog, kIdEdit, static_cast<UINT>(std::max(1, state->result)),
-                                FALSE);
-                ::SendDlgItemMessageW(dialog, kIdEdit, EM_SETSEL, 0, -1);
-                ::SetFocus(::GetDlgItem(dialog, kIdEdit));
-            }
-            return FALSE;
-        }
-        case WM_COMMAND: {
-            const int id = LOWORD(wParam);
-            if (id == IDOK) {
-                BOOL translated = FALSE;
-                const UINT value = ::GetDlgItemInt(dialog, kIdEdit, &translated, FALSE);
-                if (state != nullptr) state->result = translated ? static_cast<int>(value) : 0;
-                if (state != nullptr && state->result <= 0) {
-                    ::MessageBoxW(dialog, L"请输入有效的行号（大于 0）。", L"转到行",
-                                  MB_ICONWARNING);
-                    return TRUE;
-                }
-                ::EndDialog(dialog, IDOK);
-                return TRUE;
-            }
-            if (id == IDCANCEL) {
-                if (state != nullptr) state->result = 0;
-                ::EndDialog(dialog, IDCANCEL);
-                return TRUE;
-            }
-            return FALSE;
-        }
-        default:
-            return FALSE;
+struct ComInitializer {
+    bool ownsApartment = false;
+    ComInitializer() {
+        const HRESULT result = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        // S_FALSE still means we incremented the per-thread init count and must
+        // pair it with CoUninitialize; RPC_E_CHANGED_MODE means another
+        // apartment already owns the thread and must not be uninitialised here.
+        ownsApartment = SUCCEEDED(result);
     }
+    ~ComInitializer() {
+        if (ownsApartment) ::CoUninitialize();
+    }
+};
+
+// Exception-free positive integer parser for the "行[:列]" prompt.
+bool ParsePositiveInt(std::string_view text, int* out) {
+    if (text.empty() || out == nullptr) return false;
+    int value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') return false;
+        value = value * 10 + (ch - '0');
+        if (value > 100000000) return false;
+    }
+    *out = value;
+    return true;
 }
 
-// Builds a minimal DLGTEMPLATE in memory: one static label, one edit, two buttons.
-std::vector<unsigned char> BuildGoToLineTemplate() {
-    std::vector<unsigned char> buffer;
-    const auto align = [&buffer]() {
-        while ((buffer.size() % 4) != 0) buffer.push_back(0);
-    };
-    const auto appendWord = [&buffer](std::uint16_t value) {
-        buffer.push_back(static_cast<unsigned char>(value & 0xFF));
-        buffer.push_back(static_cast<unsigned char>((value >> 8) & 0xFF));
-    };
-    const auto appendDword = [&buffer](std::uint32_t value) {
-        for (int i = 0; i < 4; ++i) {
-            buffer.push_back(static_cast<unsigned char>((value >> (i * 8)) & 0xFF));
-        }
-    };
-    const auto appendWideZ = [&buffer](const wchar_t* text) {
-        const std::size_t length = std::wcslen(text);
-        for (std::size_t i = 0; i <= length; ++i) {
-            const std::uint16_t unit = static_cast<std::uint16_t>(text[i]);
-            buffer.push_back(static_cast<unsigned char>(unit & 0xFF));
-            buffer.push_back(static_cast<unsigned char>((unit >> 8) & 0xFF));
-        }
-    };
-    const auto appendItem = [&](DWORD style, DWORD exStyle, short x, short y, short cx, short cy,
-                                std::uint16_t id, const wchar_t* windowClass,
-                                const wchar_t* title) {
-        align();
-        appendDword(style);
-        appendDword(exStyle);
-        appendWord(static_cast<std::uint16_t>(x));
-        appendWord(static_cast<std::uint16_t>(y));
-        appendWord(static_cast<std::uint16_t>(cx));
-        appendWord(static_cast<std::uint16_t>(cy));
-        appendWord(id);
-        appendWord(0xFFFF);  // ordinal class
-        appendWord(static_cast<std::uint16_t>(reinterpret_cast<std::uintptr_t>(windowClass)));
-        appendWideZ(title);
-        appendWord(0);  // no creation data
-    };
-
-    // DLGTEMPLATE header.
-    appendDword(DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU);
-    appendDword(WS_EX_DLGMODALFRAME);
-    appendWord(4);   // item count
-    appendWord(0);   // x
-    appendWord(0);   // y
-    appendWord(220); // cx
-    appendWord(90);  // cy
-    appendWord(0);   // no menu
-    appendWord(0);   // default class
-    appendWideZ(L"转到行");
-
-    appendItem(SS_LEFT, 0, 10, 8, 200, 12, static_cast<std::uint16_t>(-1), L"\x0082",
-               L"输入行号（1 起）：");
-    appendItem(WS_BORDER | WS_TABSTOP | ES_NUMBER, 0, 10, 24, 200, 14,
-               static_cast<std::uint16_t>(kIdEdit), L"\x0081", L"");
-    appendItem(BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 60, 52, 60, 20,
-               static_cast<std::uint16_t>(IDOK), L"\x0080", L"确定");
-    appendItem(BS_PUSHBUTTON | WS_TABSTOP, 0, 128, 52, 60, 20,
-               static_cast<std::uint16_t>(IDCANCEL), L"\x0080", L"取消");
-    return buffer;
+ModalCardSpec BaseSpec(std::string title) {
+    ModalCardSpec spec;
+    spec.title = std::move(title);
+    spec.footerHint = "Tab 切换焦点    Enter 确认    Esc 取消";
+    return spec;
 }
 
 }  // namespace
@@ -180,32 +131,148 @@ bool ShowSaveFileDialog(HWND owner, const std::filesystem::path& initialPath,
 }
 
 bool ShowFolderPicker(HWND owner, std::filesystem::path* outPath) {
-    BROWSEINFOW browse{};
-    browse.hwndOwner = owner;
-    browse.lpszTitle = L"打开文件夹作为工作区";
-    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    PIDLIST_ABSOLUTE item = ::SHBrowseForFolderW(&browse);
-    if (item == nullptr) return false;
-    wchar_t buffer[MAX_PATH * 2]{};
-    const bool ok = ::SHGetPathFromIDListW(item, buffer) != FALSE;
-    ::CoTaskMemFree(item);
-    if (!ok) return false;
-    *outPath = std::filesystem::path(std::wstring(buffer));
-    return true;
+    if (outPath == nullptr) return false;
+    WorkingDirectoryGuard cwdGuard;
+    ComInitializer com;
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dialog))) ||
+        dialog == nullptr) {
+        return false;
+    }
+    DWORD options = 0;
+    bool picked = false;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        options |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+        dialog->SetOptions(options);
+    }
+    dialog->SetTitle(L"打开文件夹作为工作区");
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+            PWSTR filePath = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &filePath)) &&
+                filePath != nullptr) {
+                *outPath = std::filesystem::path(std::wstring(filePath));
+                ::CoTaskMemFree(filePath);
+                picked = true;
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return picked;
 }
 
 std::optional<int> PromptLineNumber(HWND owner, int currentLine) {
-    static bool dialogClassReady = false;
-    (void)dialogClassReady;
-    std::vector<unsigned char> dialogTemplate = BuildGoToLineTemplate();
-    GoToLineState state;
-    state.result = std::max(1, currentLine);
-    const INT_PTR result = ::DialogBoxIndirectParamW(
-        ::GetModuleHandleW(nullptr),
-        reinterpret_cast<const DLGTEMPLATE*>(dialogTemplate.data()), owner, &GoToLineProc,
-        reinterpret_cast<LPARAM>(&state));
-    if (result == IDOK && state.result > 0) return state.result;
-    return std::nullopt;
+    const std::optional<Position> position = PromptLinePosition(owner, currentLine, 0);
+    if (!position.has_value()) return std::nullopt;
+    return static_cast<int>(position->line) + 1;
+}
+
+std::optional<Position> PromptLinePosition(HWND owner, int currentLine, int totalLines) {
+    ModalCardSpec spec = BaseSpec("转到行");
+    if (totalLines > 0) {
+        spec.lines.push_back({"当前文档共 " + std::to_string(totalLines) + " 行，输入行号或 行:列。",
+                              ModalLineStyle::Muted});
+    } else {
+        spec.lines.push_back({"输入行号，或使用 行:列 精确定位。", ModalLineStyle::Muted});
+    }
+    spec.hasInput = true;
+    spec.inputInitial = std::to_string(std::max(1, currentLine));
+    spec.inputPlaceholder = "例如 42 或 42:8";
+    spec.footerHint = "Enter 跳转    Esc 取消";
+    spec.width = 420.0f;
+    spec.buttons = {{1, "跳转", true, false, false}, {0, "取消", false, true, false}};
+    const int result = ModalCard::show(owner, spec);
+    if (result != 1) return std::nullopt;
+    const std::string input = ModalCard::lastInput();
+    // Parse "line" or "line:column".
+    // Trim surrounding whitespace, then parse "line" / "line:column".
+    const auto trimmed = [](std::string_view text) {
+        std::size_t begin = 0;
+        std::size_t end = text.size();
+        while (begin < end && (text[begin] == ' ' || text[begin] == '	')) ++begin;
+        while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '	')) --end;
+        return text.substr(begin, end - begin);
+    };
+    const std::string_view trimmedInput = trimmed(input);
+    int line = 0;
+    int column = 0;
+    const std::size_t separator = trimmedInput.find(':');
+    const std::string_view linePart = separator == std::string_view::npos
+                                          ? trimmedInput
+                                          : trimmedInput.substr(0, separator);
+    const std::string_view columnPart = separator == std::string_view::npos
+                                            ? std::string_view()
+                                            : trimmedInput.substr(separator + 1);
+    if (!ParsePositiveInt(linePart, &line) || line <= 0) return std::nullopt;
+    if (!columnPart.empty() && !ParsePositiveInt(columnPart, &column)) return std::nullopt;
+    if (totalLines > 0) line = std::min(line, totalLines);
+    if (column < 0) column = 0;
+    return Position{static_cast<Size>(line - 1), static_cast<Size>(column > 0 ? column - 1 : 0)};
+}
+
+void ShowAboutCard(HWND owner, std::string_view version) {
+    ModalCardSpec spec = BaseSpec("关于 NotePad-LiteIDE");
+    spec.width = 560.0f;
+    spec.footerHint = "Esc 关闭";
+    spec.lines = {
+        {std::string("NotePad-LiteIDE ") + std::string(version), ModalLineStyle::Heading},
+        {"轻量化集成开发环境 / Lightweight native IDE", ModalLineStyle::Normal},
+        {"C++20 · Win32 · Direct2D/DirectWrite · DWM Mica", ModalLineStyle::Mono},
+        {"独立洁净室实现，与 Microsoft 无关，MIT License。", ModalLineStyle::Normal},
+        {"第三方组件：tree-sitter (MIT)、nlohmann/json (MIT)、PCRE2 (BSD-3)、Catch2 (BSL-1.0)",
+         ModalLineStyle::Muted},
+    };
+    spec.buttons = {{0, "关闭", false, true, false}};
+    ModalCard::show(owner, spec);
+}
+
+void ShowShortcutsCard(HWND owner,
+                       const std::vector<std::pair<std::string, std::string>>& rows) {
+    ModalCardSpec spec = BaseSpec("键盘快捷方式");
+    spec.width = 560.0f;
+    spec.maxLines = 200;
+    spec.footerHint = "Esc 关闭";
+    spec.lines.push_back({"常用快捷键", ModalLineStyle::Heading});
+    char buffer[512]{};
+    std::size_t added = 0;
+    for (const auto& [shortcut, command] : rows) {
+        if (shortcut.empty()) continue;
+        std::snprintf(buffer, sizeof(buffer), "%-26s %s", shortcut.c_str(), command.c_str());
+        spec.lines.push_back({buffer, ModalLineStyle::Mono});
+        if (++added >= 36) {
+            spec.lines.push_back({"…（其余快捷键省略）", ModalLineStyle::Muted});
+            break;
+        }
+    }
+    spec.lines.push_back({"Ctrl+滚轮 缩放编辑器，F11 专注模式，Ctrl+B 文件树，Ctrl+J 输出面板。",
+                          ModalLineStyle::Muted});
+    spec.buttons = {{0, "关闭", false, true, false}};
+    ModalCard::show(owner, spec);
+}
+
+bool ShowQuickFixPreviewCard(HWND owner, std::string_view fixTitle,
+                             const std::vector<QuickFixDiffLine>& lines) {
+    ModalCardSpec spec = BaseSpec("差异预览 — 确认应用此修复？");
+    spec.width = 640.0f;
+    spec.maxLines = 120;
+    // Deliberate safety focus: Enter and the initial focus stay on 取消 so a
+    // stray key press can never rewrite source code (SB-UI-S03 / USV-10).
+    spec.footerHint = "Tab 切换焦点    默认焦点在“取消”    Esc 取消";
+    spec.lines.push_back({"修复: " + std::string(fixTitle), ModalLineStyle::Heading});
+    spec.lines.push_back({"以下修改将作为一个可撤销步骤应用：", ModalLineStyle::Muted});
+    if (lines.empty()) {
+        spec.lines.push_back({"(无可预览的修改)", ModalLineStyle::Muted});
+    }
+    for (const auto& line : lines) {
+        spec.lines.push_back({line.text, line.removal ? ModalLineStyle::Removal
+                                                      : (line.addition ? ModalLineStyle::Addition
+                                                                       : ModalLineStyle::Mono)});
+    }
+    spec.buttons = {{1, "应用修复", true, false, false}, {0, "取消", false, true, true}};
+    return ModalCard::show(owner, spec) == 1;
 }
 
 }  // namespace npide::ui

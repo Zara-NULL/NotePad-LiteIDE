@@ -20,6 +20,15 @@ constexpr float kTabPaddingRight = 8.0f;
 constexpr float kTabSpacing = 2.0f;
 constexpr float kCloseButtonWidth = 24.0f;
 constexpr float kNewTabWidth = 34.0f;
+constexpr float kPageButtonWidth = 18.0f;
+constexpr float kPageAreaWidth = kPageButtonWidth * 2.0f + 2.0f;
+constexpr float kFileTypeIconWidth = 13.0f;
+constexpr float kActiveTopRadius = 8.0f;
+
+D2D1_COLOR_F DimColor(D2D1_COLOR_F color, float opacity) {
+    color.a *= std::clamp(opacity, 0.0f, 1.0f);
+    return color;
+}
 
 }  // namespace
 
@@ -43,11 +52,40 @@ void TabBar::setTabs(std::vector<TabVisualInfo> tabs) {
 
 float TabBar::tabWidth(const TabVisualInfo& tab) const {
     if (fonts_ == nullptr) return kTabMinWidth;
-    const float textWidth = fonts_->measureWidth(tab.title, fonts_->uiSmall());
+    const float textWidth = fonts_->measureWidth(tab.title, fonts_->uiSmall()) +
+                            kFileTypeIconWidth;
     float width = kTabPaddingLeft + textWidth + 10.0f;
     if (tab.errorCount > 0 || tab.warningCount > 0) width += 16.0f;
     width += kCloseButtonWidth + kTabPaddingRight;
     return std::clamp(width, kTabMinWidth, kTabMaxWidth);
+}
+
+float TabBar::contentWidth() const {
+    float width = kTabSpacing;
+    for (const auto& tab : tabs_) width += tabWidth(tab) + kTabSpacing;
+    width += kNewTabWidth;
+    return width;
+}
+
+float TabBar::tabAreaRight() const {
+    return overflow_ ? bounds_.right - kPageAreaWidth : bounds_.right;
+}
+
+void TabBar::updateOverflow() {
+    const bool overflow = contentWidth() > bounds_.width() - 4.0f;
+    if (overflow == overflow_) return;
+    overflow_ = overflow;
+    if (!overflow_) scrollOffset_ = 0.0f;
+}
+
+RectF TabBar::prevPageRect() const {
+    return RectF::FromXYWH(bounds_.right - kPageAreaWidth + 1.0f, bounds_.top + 6.0f,
+                           kPageButtonWidth, bounds_.height() - 12.0f);
+}
+
+RectF TabBar::nextPageRect() const {
+    return RectF::FromXYWH(bounds_.right - kPageButtonWidth - 2.0f, bounds_.top + 6.0f,
+                           kPageButtonWidth, bounds_.height() - 12.0f);
 }
 
 RectF TabBar::tabRect(int index) const {
@@ -89,12 +127,13 @@ bool TabBar::isInteractive(PointF point) const {
 }
 
 void TabBar::ensureIndexVisible(int index) {
+    updateOverflow();
     const RectF tab = tabRect(index);
     if (tab.empty()) return;
     if (tab.left < bounds_.left) {
         scrollOffset_ -= (bounds_.left - tab.left) + 4.0f;
-    } else if (tab.right > bounds_.right) {
-        scrollOffset_ += (tab.right - bounds_.right) + 4.0f;
+    } else if (tab.right > tabAreaRight()) {
+        scrollOffset_ += (tab.right - tabAreaRight()) + 4.0f;
     }
     if (scrollOffset_ < 0.0f) scrollOffset_ = 0.0f;
 }
@@ -104,7 +143,9 @@ void TabBar::paint(D2DContext& context) {
     const Theme& theme = theme_->theme();
     // Tab strip background inherits the title bar gradient from the shell; just
     // paint a subtle translucent tint so the Mica-like gradient shows through.
-    context.fillRect(bounds_, WithAlpha(theme.tabBarBackground, 0.55f));
+    updateOverflow();
+    const float dim = chromeOpacity_;
+    context.fillRect(bounds_, WithAlpha(theme.tabBarBackground, 0.55f * dim));
     context.pushClip(bounds_);
 
     for (std::size_t i = 0; i < tabs_.size(); ++i) {
@@ -114,23 +155,48 @@ void TabBar::paint(D2DContext& context) {
         const bool hovered = static_cast<int>(i) == hoverIndex_;
         const bool pressed = static_cast<int>(i) == pressedIndex_ && hovered;
         if (tab.active) {
-            context.fillRoundedRect(rect, 8.0f, theme.tabActiveBackground);
-            context.fillRect(RectF::FromXYWH(rect.left, rect.bottom - 8.0f, rect.width(), 8.0f),
-                             theme.tabActiveBackground);
-            context.fillRect(RectF::FromXYWH(rect.left + 8.0f, rect.bottom - 2.0f,
-                                             std::max(0.0f, rect.width() - 16.0f), 2.0f),
-                             theme.tabAccent);
+            // Win11-style top-rounded card that melts into the work surface.
+            const D2D1_COLOR_F tabFill = DimColor(theme.tabActiveBackground, dim);
+            context.fillRoundedRect(rect, kActiveTopRadius, tabFill);
+            context.fillRect(RectF::FromXYWH(rect.left, rect.bottom - kActiveTopRadius,
+                                             rect.width(), kActiveTopRadius),
+                             tabFill);
+            // Inner top highlight + accent underline spanning the whole card.
+            context.drawLine({rect.left + kActiveTopRadius, rect.top + 0.5f},
+                             {rect.right - kActiveTopRadius, rect.top + 0.5f},
+                             DimColor(theme.strokeInnerBorder, dim), 1.0f);
+            context.fillRect(RectF::FromXYWH(rect.left, rect.bottom - 2.0f, rect.width(), 2.0f),
+                             DimColor(theme.tabAccent, dim));
         } else if (hovered) {
             context.fillRoundedRect(rect.inset(0.0f, 4.0f, 0.0f, 6.0f), 7.0f,
-                                    pressed ? theme.tabCloseHoverBackground : theme.tabHoverBackground);
+                                    DimColor(pressed ? theme.tabCloseHoverBackground
+                                                     : theme.tabHoverBackground,
+                                             dim));
+        } else if (i > 0 && !tabs_[i - 1].active) {
+            // Half-height soft separator between two inactive tabs.
+            const float separatorX = rect.left - kTabSpacing * 0.5f;
+            const float half = rect.height() * 0.5f;
+            context.drawLine({separatorX, rect.center().y - half * 0.5f},
+                             {separatorX, rect.center().y + half * 0.5f},
+                             DimColor(theme.tabBorder, 0.7f * dim), 1.0f);
         }
 
-        const D2D1_COLOR_F foreground = tab.active ? theme.tabActiveForeground : theme.tabInactiveForeground;
+        const D2D1_COLOR_F foreground = DimColor(
+            tab.active ? theme.tabActiveForeground : theme.tabInactiveForeground, dim);
+        // Colored per-file-type micro icon (GUI-TAB-01) before the title.
+        const D2D1_COLOR_F typeColor =
+            DimColor(icons_->fileTypeColor(tab.title, theme.dark), tab.active ? dim : dim * 0.9f);
+        icons_->draw(context, IconId::FileCode,
+                     RectF::FromXYWH(rect.left + kTabPaddingLeft, rect.center().y - 6.0f, 12.0f,
+                                     12.0f),
+                     typeColor);
         float textRight = rect.right - kCloseButtonWidth - kTabPaddingRight * 0.5f;
         if (tab.errorCount > 0 || tab.warningCount > 0) textRight -= 16.0f;
-        const RectF textRect = RectF::FromXYWH(rect.left + kTabPaddingLeft, rect.top,
-                                               std::max(4.0f, textRight - rect.left - kTabPaddingLeft),
-                                               rect.height());
+        const RectF textRect =
+            RectF::FromXYWH(rect.left + kTabPaddingLeft + kFileTypeIconWidth, rect.top,
+                            std::max(4.0f, textRight - rect.left - kTabPaddingLeft -
+                                               kFileTypeIconWidth),
+                            rect.height());
         context.drawText(tab.title, fonts_->uiSmall(), textRect, foreground,
                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
                          true);
@@ -144,7 +210,7 @@ void TabBar::paint(D2DContext& context) {
 
         const RectF close = closeRect(static_cast<int>(i));
         if (hovered && closeHoverIndex_ == static_cast<int>(i)) {
-            context.fillRoundedRect(close, 4.0f, theme.tabCloseHoverBackground);
+            context.fillRoundedRect(close, 4.0f, DimColor(theme.tabCloseHoverBackground, dim));
         }
         if (tab.modified && closeHoverIndex_ != static_cast<int>(i)) {
             const float dot = 7.0f;
@@ -157,11 +223,48 @@ void TabBar::paint(D2DContext& context) {
     }
 
     const RectF newTab = newTabRect();
-    if (newTab.right < bounds_.right) {
+    if (newTab.right < tabAreaRight()) {
         if (newTabHover_) {
-            context.fillRoundedRect(newTab, 6.0f, theme.tabHoverBackground);
+            context.fillRoundedRect(newTab, 6.0f, DimColor(theme.tabHoverBackground, dim));
         }
-        icons_->draw(context, IconId::Plus, newTab.inset(6.0f), theme.tabInactiveForeground);
+        icons_->draw(context, IconId::Plus, newTab.inset(6.0f),
+                     DimColor(theme.tabInactiveForeground, dim));
+    }
+    // GUI-TAB-01: drag insertion caret.
+    if (dragIndex_ >= 0 && dragMoved_ && dragTarget_ >= 0 &&
+        dragTarget_ < static_cast<int>(tabs_.size())) {
+        const RectF target = tabRect(dragTarget_);
+        if (!target.empty()) {
+            const float x = dragTarget_ > dragIndex_ ? target.right : target.left;
+            context.fillRect(RectF::FromXYWH(x - 1.0f, target.top + 4.0f, 2.0f,
+                                             target.height() - 8.0f),
+                             DimColor(theme.tabAccent, dim));
+        }
+    }
+    // GUI-TAB-01: overflow paging micro buttons.
+    if (overflow_) {
+        const RectF prev = prevPageRect();
+        const RectF next = nextPageRect();
+        for (int which = 0; which < 2; ++which) {
+            const RectF button = which == 0 ? prev : next;
+            const bool hovered = which == 0 ? prevPageHover_ : nextPageHover_;
+            if (hovered) {
+                context.fillRoundedRect(button, 4.0f, DimColor(theme.tabHoverBackground, dim));
+            }
+            const float cx = button.center().x;
+            const float cy = button.center().y;
+            if (which == 0) {
+                context.drawLine({cx + 2.0f, cy - 4.0f}, {cx - 2.0f, cy},
+                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
+                context.drawLine({cx - 2.0f, cy}, {cx + 2.0f, cy + 4.0f},
+                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
+            } else {
+                context.drawLine({cx - 2.0f, cy - 4.0f}, {cx + 2.0f, cy},
+                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
+                context.drawLine({cx + 2.0f, cy}, {cx - 2.0f, cy + 4.0f},
+                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
+            }
+        }
     }
     context.popClip();
 }
@@ -174,9 +277,16 @@ bool TabBar::onMouseMove(PointF point) {
         const RectF close = closeRect(hit);
         if (close.inset(-3.0f).contains(point)) closeHover = hit;
     }
-    const bool newTabHover = hit < 0 && newTabRect().contains(point);
-    const bool changed =
-        hit != hoverIndex_ || closeHover != closeHoverIndex_ || newTabHover != newTabHover_;
+    const bool prevHover = overflow_ && prevPageRect().contains(point);
+    const bool nextHover = overflow_ && nextPageRect().contains(point);
+    if (prevHover != prevPageHover_ || nextHover != nextPageHover_) {
+        prevPageHover_ = prevHover;
+        nextPageHover_ = nextHover;
+    }
+    const bool newTabHover = hit < 0 && newTabRect().contains(point) &&
+                             !prevHover && !nextHover;
+    const bool changed = hit != hoverIndex_ || closeHover != closeHoverIndex_ ||
+                         newTabHover != newTabHover_;
     hoverIndex_ = hit;
     closeHoverIndex_ = closeHover;
     newTabHover_ = newTabHover;
@@ -194,6 +304,18 @@ bool TabBar::onMouseMove(PointF point) {
 
 bool TabBar::onMouseDown(PointF point, MouseButton button) {
     if (bounds_.empty() || !bounds_.contains(point)) return false;
+    if (button == MouseButton::Left && overflow_) {
+        if (prevPageRect().contains(point)) {
+            scrollOffset_ = std::max(0.0f, scrollOffset_ - 140.0f);
+            return true;
+        }
+        if (nextPageRect().contains(point)) {
+            const float maxScroll =
+                std::max(0.0f, contentWidth() + 2.0f - (bounds_.width() - 4.0f));
+            scrollOffset_ = std::min(maxScroll, scrollOffset_ + 140.0f);
+            return true;
+        }
+    }
     const int hit = hitTest(point);
     if (button == MouseButton::Middle) {
         if (hit >= 0 && delegate_.onClose) delegate_.onClose(hit);
@@ -253,8 +375,11 @@ bool TabBar::onMouseUp(PointF point, MouseButton button) {
 
 bool TabBar::onMouseWheel(PointF point, float delta) {
     if (!bounds_.contains(point)) return false;
-    scrollOffset_ -= delta * 0.6f;
-    if (scrollOffset_ < 0.0f) scrollOffset_ = 0.0f;
+    updateOverflow();
+    const float maxScroll = overflow_
+                                ? std::max(0.0f, contentWidth() + 2.0f - (bounds_.width() - 4.0f))
+                                : 0.0f;
+    scrollOffset_ = std::clamp(scrollOffset_ - delta * 0.6f * 30.0f, 0.0f, maxScroll);
     return true;
 }
 

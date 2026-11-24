@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <exception>
 #include <fstream>
 #include <sstream>
@@ -37,6 +38,20 @@ D2D1_COLOR_F JColor(const nlohmann::json& object, const char* key, D2D1_COLOR_F 
 void ApplyWindowTokens(const nlohmann::json& object, Theme* theme) {
     if (!object.is_object()) return;
     Theme& t = *theme;
+    // Theme v2 elevation ladder + semantic tokens (GUI-SYS-02). v1 theme files
+    // simply omit these keys and keep the built-in defaults.
+    t.surfaceBase = JColor(object, "surfaceBase", t.surfaceBase);
+    t.surfaceRaised = JColor(object, "surfaceRaised", t.surfaceRaised);
+    t.surfaceElevated = JColor(object, "surfaceElevated", t.surfaceElevated);
+    t.surfaceOverlay = JColor(object, "surfaceOverlay", t.surfaceOverlay);
+    t.strokeInnerBorder = JColor(object, "strokeInnerBorder", t.strokeInnerBorder);
+    t.focusRing = JColor(object, "focusRing", t.focusRing);
+    t.badgeL1 = JColor(object, "badgeL1", t.badgeL1);
+    t.badgeL2 = JColor(object, "badgeL2", t.badgeL2);
+    t.badgeL3 = JColor(object, "badgeL3", t.badgeL3);
+    t.bannerInfoBackground = JColor(object, "bannerInfoBackground", t.bannerInfoBackground);
+    t.bannerInfoForeground = JColor(object, "bannerInfoForeground", t.bannerInfoForeground);
+    t.bannerInfoAccent = JColor(object, "bannerInfoAccent", t.bannerInfoAccent);
     t.windowBackground = JColor(object, "windowBackground", t.windowBackground);
     t.windowBorder = JColor(object, "windowBorder", t.windowBorder);
     t.titleBarTop = JColor(object, "titleBarTop", t.titleBarTop);
@@ -160,7 +175,59 @@ std::string LowerCopy(std::string_view text) {
     return out;
 }
 
+// SB-UI-T02 / USV-04: colour utilities used to keep external themes visible.
+float LinearChannel(float value) {
+    const float c = std::clamp(value, 0.0f, 1.0f);
+    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+float RelativeLuminance(const D2D1_COLOR_F& color) {
+    return 0.2126f * LinearChannel(color.r) + 0.7152f * LinearChannel(color.g) +
+           0.0722f * LinearChannel(color.b);
+}
+
+float ContrastRatio(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
+    const float la = RelativeLuminance(a) + 0.05f;
+    const float lb = RelativeLuminance(b) + 0.05f;
+    return la > lb ? la / lb : lb / la;
+}
+
+void ClampMinAlpha(D2D1_COLOR_F* color, float minimum) {
+    if (color->a < minimum) color->a = minimum;
+}
+
+void NudgeForegroundForContrast(D2D1_COLOR_F* foreground, const D2D1_COLOR_F& background,
+                                float minimumRatio) {
+    if (ContrastRatio(*foreground, background) >= minimumRatio) return;
+    const bool darkBackground = RelativeLuminance(background) < 0.5f;
+    D2D1_COLOR_F candidate = *foreground;
+    for (int step = 1; step <= 10; ++step) {
+        const float mix = static_cast<float>(step) / 10.0f;
+        candidate.r = foreground->r + ((darkBackground ? 1.0f : 0.0f) - foreground->r) * mix;
+        candidate.g = foreground->g + ((darkBackground ? 1.0f : 0.0f) - foreground->g) * mix;
+        candidate.b = foreground->b + ((darkBackground ? 1.0f : 0.0f) - foreground->b) * mix;
+        candidate.a = 1.0f;
+        if (ContrastRatio(candidate, background) >= minimumRatio) {
+            *foreground = candidate;
+            return;
+        }
+    }
+    *foreground = candidate;
+}
+
+constexpr std::size_t kMaxThemeFileBytes = 512u * 1024u;   // SB-UI-T03
+constexpr std::size_t kMaxThemeFilesPerDirectory = 32u;    // SB-UI-T03
+
 bool ReadThemeFileBytes(const std::filesystem::path& file, std::string* out, std::string* error) {
+    std::error_code sizeError;
+    const std::uintmax_t size = std::filesystem::file_size(file, sizeError);
+    if (sizeError || size > kMaxThemeFileBytes) {
+        if (error) {
+            *error = "theme file rejected (too large or unreadable): " +
+                     npide::path::PathToUtf8(file);
+        }
+        return false;
+    }
     std::ifstream stream(file, std::ios::binary);
     if (!stream) {
         if (error) *error = "cannot open theme file: " + npide::path::PathToUtf8(file);
@@ -169,6 +236,11 @@ bool ReadThemeFileBytes(const std::filesystem::path& file, std::string* out, std
     std::ostringstream buffer;
     buffer << stream.rdbuf();
     *out = buffer.str();
+    if (out->size() > kMaxThemeFileBytes) {
+        if (error) *error = "theme file rejected (too large)";
+        out->clear();
+        return false;
+    }
     return true;
 }
 
@@ -220,6 +292,339 @@ Theme ThemeManager::MakeNotepadLightTheme() {
         ColorHex(0xE13B2E),  // Invalid
     };
     for (std::size_t i = 0; i < kStyleCount; ++i) code.syntax[i] = syntax[i];
+    return t;
+}
+
+void ThemeManager::clampThemeVisibility(Theme* theme) {
+    if (theme == nullptr) return;
+    Theme& t = *theme;
+    D2D1_COLOR_F* const surfaces[] = {&t.surfaceBase,  &t.surfaceRaised, &t.surfaceElevated,
+                                      &t.surfaceOverlay, &t.panelBackground, &t.panelHeaderBackground,
+                                      &t.popupBackground, &t.menuBarBackground, &t.tabActiveBackground,
+                                      &t.controlBackground, &t.bannerBackground,
+                                      &t.bannerInfoBackground, &t.bannerButtonBackground};
+    for (D2D1_COLOR_F* color : surfaces) ClampMinAlpha(color, 0.92f);  // SB-UI-T02
+    D2D1_COLOR_F* const warnings[] = {&t.error,    &t.warning,   &t.badgeError,
+                                      &t.badgeWarning, &t.badgeL1, &t.badgeL2,
+                                      &t.badgeL3, &t.squiggleError, &t.squiggleWarning,
+                                      &t.bannerAccent, &t.bannerInfoAccent};
+    for (D2D1_COLOR_F* color : warnings) ClampMinAlpha(color, 0.85f);  // SB-UI-T02
+}
+
+void ThemeManager::ensureThemeContrast(Theme* theme) {
+    if (theme == nullptr) return;
+    Theme& t = *theme;
+    constexpr float kBodyText = 4.5f;
+    NudgeForegroundForContrast(&t.popupForeground, t.popupBackground, kBodyText);
+    NudgeForegroundForContrast(&t.panelForeground, t.panelBackground, kBodyText);
+    NudgeForegroundForContrast(&t.menuForeground, t.menuBarBackground, kBodyText);
+    NudgeForegroundForContrast(&t.titleBarForeground, t.titleBarBottom, kBodyText);
+    NudgeForegroundForContrast(&t.statusBarForeground, t.statusBarBackground, kBodyText);
+    NudgeForegroundForContrast(&t.breadcrumbForeground, t.breadcrumbBackground, kBodyText);
+    NudgeForegroundForContrast(&t.bannerForeground, t.bannerBackground, kBodyText);
+    NudgeForegroundForContrast(&t.bannerInfoForeground, t.bannerInfoBackground, kBodyText);
+    NudgeForegroundForContrast(&t.bannerButtonForeground, t.bannerButtonBackground, kBodyText);
+    NudgeForegroundForContrast(&t.accentForeground, t.accent, 3.0f);
+    NudgeForegroundForContrast(&t.tabActiveForeground, t.tabActiveBackground, kBodyText);
+    NudgeForegroundForContrast(&t.tabInactiveForeground, t.tabBarBackground, 3.0f);
+    // Control border must stay visible against its own fill (>= 3.0:1).
+    if (ContrastRatio(t.controlBorder, t.controlBackground) < 3.0f) {
+        NudgeForegroundForContrast(&t.controlBorder, t.controlBackground, 3.0f);
+    }
+}
+
+Theme ThemeManager::MakeSoftSlateDarkTheme() {
+    Theme t = MakeIdeDarkTheme();
+    t.name = "Soft Slate Dark";
+    t.dark = true;
+    t.builtIn = true;
+    t.surfaceBase = ColorHex(0x22262B);
+    t.surfaceRaised = ColorHex(0x282D33);
+    t.surfaceElevated = ColorHex(0x2F353C);
+    t.surfaceOverlay = ColorHex(0x363D45);
+    t.strokeInnerBorder = ColorRGBA(0x14FFFFFF);
+    t.focusRing = ColorHex(0x7CB8F2);
+    t.windowBackground = ColorHex(0x22262B);
+    t.windowBorder = ColorHex(0x1A1E22);
+    t.titleBarTop = ColorHex(0x272C32);
+    t.titleBarBottom = ColorHex(0x22262B);
+    t.titleBarForeground = ColorHex(0xE4E8EC);
+    t.tabBarBackground = ColorHex(0x22262B);
+    t.tabActiveBackground = ColorHex(0x2F353C);
+    t.tabHoverBackground = ColorHex(0x2A3036);
+    t.tabActiveForeground = ColorHex(0xE8ECEF);
+    t.tabInactiveForeground = ColorHex(0x98A2AC);
+    t.tabAccent = ColorHex(0x7CB8F2);
+    t.tabDirtyDot = ColorHex(0x7CB8F2);
+    t.tabBorder = ColorHex(0x1A1E22);
+    t.tabCloseHoverBackground = ColorHex(0x3B434C);
+    t.menuBarBackground = ColorHex(0x22262B);
+    t.menuForeground = ColorHex(0xE4E8EC);
+    t.menuHoverBackground = ColorHex(0x333A42);
+    t.menuSeparator = ColorHex(0x3B434C);
+    t.panelBackground = ColorHex(0x1F2328);
+    t.panelHeaderBackground = ColorHex(0x272C32);
+    t.panelBorder = ColorHex(0x353C44);
+    t.panelForeground = ColorHex(0xD2D8DE);
+    t.panelMutedForeground = ColorHex(0x98A2AC);
+    t.panelHoverBackground = ColorHex(0x2C3238);
+    t.panelSelectionBackground = ColorHex(0x28445C);
+    t.popupBackground = ColorHex(0x2B3138);
+    t.popupBorder = ColorHex(0x424A53);
+    t.popupForeground = ColorHex(0xE8ECEF);
+    t.popupMutedForeground = ColorHex(0x98A2AC);
+    t.popupSelectionBackground = ColorHex(0x34506B);
+    t.popupSelectionForeground = ColorHex(0xFFFFFF);
+    t.popupShadow = ColorRGBA(0x80000000);
+    t.bannerBackground = ColorHex(0x2B261A);
+    t.bannerForeground = ColorHex(0xF2E6C8);
+    t.bannerAccent = ColorHex(0xE0A94A);
+    t.bannerButtonBackground = ColorHex(0x3A3320);
+    t.bannerButtonForeground = ColorHex(0xF2D9A0);
+    t.bannerInfoBackground = ColorHex(0x17242F);
+    t.bannerInfoForeground = ColorHex(0xD8E6F2);
+    t.bannerInfoAccent = ColorHex(0x7CB8F2);
+    t.accent = ColorHex(0x7CB8F2);
+    t.accentHover = ColorHex(0x95C8F7);
+    t.accentPressed = ColorHex(0x5FA3E0);
+    t.accentForeground = ColorHex(0x14202A);
+    t.controlBackground = ColorHex(0x2F353C);
+    t.controlHoverBackground = ColorHex(0x3A424B);
+    t.controlBorder = ColorHex(0x56606B);
+    t.badgeL1 = ColorHex(0x7BC97B);
+    t.badgeL2 = ColorHex(0x7CB8F2);
+    t.badgeL3 = ColorHex(0xE0A94A);
+    t.statusBarBackground = ColorHex(0x1B1F23);
+    t.statusBarForeground = ColorHex(0xC2C9D1);
+    t.statusBarHoverBackground = ColorHex(0x2C3238);
+    t.statusBarPillBackground = ColorHex(0x2F353C);
+    t.breadcrumbBackground = ColorHex(0x1F2328);
+    t.breadcrumbForeground = ColorHex(0xAAB4BE);
+    t.breadcrumbHoverBackground = ColorHex(0x2C3238);
+    t.breadcrumbSeparator = ColorHex(0x6E7882);
+    t.breadcrumbSymbolForeground = ColorHex(0x7CB8F2);
+    t.error = ColorHex(0xF29B8F);
+    t.warning = ColorHex(0xD9BB6E);
+    t.info = ColorHex(0x7CB8F2);
+    t.hint = ColorHex(0x98A2AC);
+    t.squiggleError = ColorHex(0xF29B8F);
+    t.squiggleWarning = ColorHex(0xD9BB6E);
+    t.scrollbarThumb = ColorHex(0x4A525B);
+    t.scrollbarThumbHover = ColorHex(0x626C77);
+    t.scrollbarTrack = ColorHex(0x1F2328);
+    CodeThemeTokens& code = t.code;
+    code.editorBackground = ColorHex(0x1F2328);
+    code.editorForeground = ColorHex(0xD2D8DE);
+    code.gutterBackground = ColorHex(0x1F2328);
+    code.gutterForeground = ColorHex(0x6E7882);
+    code.gutterActiveForeground = ColorHex(0xD2D8DE);
+    code.currentLineBackground = ColorHex(0x282D33);
+    code.selectionBackground = ColorHex(0x2F4C63);
+    code.selectionInactiveBackground = ColorHex(0x353C44);
+    code.caret = ColorHex(0xE0E6EB);
+    code.indentGuide = ColorHex(0x353C44);
+    code.bracketMatchBackground = ColorHex(0x3A4650);
+    code.findMatchBackground = ColorHex(0x5A4A1E);
+    code.findCurrentMatchBackground = ColorHex(0x8A6A24);
+    code.imeUnderline = ColorHex(0x7CB8F2);
+    return t;
+}
+
+Theme ThemeManager::MakeWarmPaperLightTheme() {
+    Theme t = MakeNotepadLightTheme();
+    t.name = "Warm Paper Light";
+    t.dark = false;
+    t.builtIn = true;
+    t.surfaceBase = ColorHex(0xF6F1E7);
+    t.surfaceRaised = ColorHex(0xFBF7EF);
+    t.surfaceElevated = ColorHex(0xFFFDF8);
+    t.surfaceOverlay = ColorHex(0xFFFFFF);
+    t.strokeInnerBorder = ColorRGBA(0x14000000);
+    t.focusRing = ColorHex(0x8A5200);
+    t.windowBackground = ColorHex(0xF6F1E7);
+    t.windowBorder = ColorHex(0xE4DCCB);
+    t.titleBarTop = ColorHex(0xFBF7EF);
+    t.titleBarBottom = ColorHex(0xF4EEE2);
+    t.titleBarForeground = ColorHex(0x2B2418);
+    t.captionButtonHover = ColorHex(0xEDE5D6);
+    t.captionButtonPressed = ColorHex(0xE2D8C6);
+    t.tabBarBackground = ColorHex(0xF6F1E7);
+    t.tabActiveBackground = ColorHex(0xFFFDF8);
+    t.tabHoverBackground = ColorHex(0xEDE5D6);
+    t.tabActiveForeground = ColorHex(0x2B2418);
+    t.tabInactiveForeground = ColorHex(0x6B6152);
+    t.tabAccent = ColorHex(0x8A5200);
+    t.tabDirtyDot = ColorHex(0x8A5200);
+    t.tabBorder = ColorHex(0xE4DCCB);
+    t.tabCloseHoverBackground = ColorHex(0xE2D8C6);
+    t.menuBarBackground = ColorHex(0xF6F1E7);
+    t.menuForeground = ColorHex(0x2B2418);
+    t.menuHoverBackground = ColorHex(0xEDE5D6);
+    t.menuSeparator = ColorHex(0xDCD3C2);
+    t.panelBackground = ColorHex(0xFBF7EF);
+    t.panelHeaderBackground = ColorHex(0xF2ECDF);
+    t.panelBorder = ColorHex(0xE0D7C5);
+    t.panelForeground = ColorHex(0x2B2418);
+    t.panelMutedForeground = ColorHex(0x6B6152);
+    t.panelHoverBackground = ColorHex(0xF0E9DB);
+    t.panelSelectionBackground = ColorHex(0xF2E2C4);
+    t.popupBackground = ColorHex(0xFFFDF8);
+    t.popupBorder = ColorHex(0xDCD3C2);
+    t.popupForeground = ColorHex(0x2B2418);
+    t.popupMutedForeground = ColorHex(0x6B6152);
+    t.popupSelectionBackground = ColorHex(0xF2E2C4);
+    t.popupSelectionForeground = ColorHex(0x2B2418);
+    t.popupShadow = ColorRGBA(0x24000000);
+    t.bannerBackground = ColorHex(0xFFF8E6);
+    t.bannerForeground = ColorHex(0x3A2E12);
+    t.bannerAccent = ColorHex(0xB86E00);
+    t.bannerButtonBackground = ColorHex(0xFFFFFF);
+    t.bannerButtonForeground = ColorHex(0x8A5200);
+    t.bannerInfoBackground = ColorHex(0xEAF3FF);
+    t.bannerInfoForeground = ColorHex(0x1B2A3A);
+    t.bannerInfoAccent = ColorHex(0x0067C0);
+    t.accent = ColorHex(0x8A5200);
+    t.accentHover = ColorHex(0x9E6208);
+    t.accentPressed = ColorHex(0x744500);
+    t.accentForeground = ColorHex(0xFFFDF8);
+    t.controlBackground = ColorHex(0xFFFDF8);
+    t.controlHoverBackground = ColorHex(0xF6EFE2);
+    t.controlBorder = ColorHex(0xD8CFBD);
+    t.badgeL1 = ColorHex(0x2F6B2F);
+    t.badgeL2 = ColorHex(0x1F5D91);
+    t.badgeL3 = ColorHex(0x9A5B00);
+    t.statusBarBackground = ColorHex(0xF4EEE2);
+    t.statusBarForeground = ColorHex(0x4A4234);
+    t.statusBarHoverBackground = ColorHex(0xEDE5D6);
+    t.statusBarPillBackground = ColorHex(0xECE4D4);
+    t.breadcrumbBackground = ColorHex(0xFBF7EF);
+    t.breadcrumbForeground = ColorHex(0x4A4234);
+    t.breadcrumbHoverBackground = ColorHex(0xEDE5D6);
+    t.breadcrumbSeparator = ColorHex(0x8A8070);
+    t.breadcrumbSymbolForeground = ColorHex(0x8A5200);
+    t.error = ColorHex(0xB22A1C);
+    t.warning = ColorHex(0x8A5B00);
+    t.info = ColorHex(0x1F5D91);
+    t.hint = ColorHex(0x6B6152);
+    t.squiggleError = ColorHex(0xC42B1C);
+    t.squiggleWarning = ColorHex(0xA87000);
+    t.scrollbarThumb = ColorHex(0xCFC5B2);
+    t.scrollbarThumbHover = ColorHex(0xB5A992);
+    t.scrollbarTrack = ColorHex(0xF6F1E7);
+    CodeThemeTokens& code = t.code;
+    code.editorBackground = ColorHex(0xFFFDF8);
+    code.editorForeground = ColorHex(0x2B2418);
+    code.gutterBackground = ColorHex(0xFFFDF8);
+    code.gutterForeground = ColorHex(0x9A9080);
+    code.gutterActiveForeground = ColorHex(0x2B2418);
+    code.currentLineBackground = ColorHex(0xF8F1E4);
+    code.selectionBackground = ColorHex(0xF2D9A8);
+    code.selectionInactiveBackground = ColorHex(0xEEE6D6);
+    code.caret = ColorHex(0x2B2418);
+    code.indentGuide = ColorHex(0xEAE2D2);
+    code.bracketMatchBackground = ColorHex(0xF6E7C8);
+    code.findMatchBackground = ColorHex(0xFFE9A8);
+    code.findCurrentMatchBackground = ColorHex(0xFFC400);
+    code.imeUnderline = ColorHex(0x8A5200);
+    return t;
+}
+
+Theme ThemeManager::MakeHighContrastTheme() {
+    Theme t = MakeNotepadLightTheme();
+    t.name = "High Contrast";
+    t.dark = true;
+    t.builtIn = true;
+    t.surfaceBase = ColorHex(0x000000);
+    t.surfaceRaised = ColorHex(0x000000);
+    t.surfaceElevated = ColorHex(0x000000);
+    t.surfaceOverlay = ColorHex(0x000000);
+    t.strokeInnerBorder = ColorHex(0xFFFFFF);
+    t.focusRing = ColorHex(0xFFD700);
+    t.windowBackground = ColorHex(0x000000);
+    t.windowBorder = ColorHex(0xFFFFFF);
+    t.titleBarTop = ColorHex(0x000000);
+    t.titleBarBottom = ColorHex(0x000000);
+    t.titleBarForeground = ColorHex(0xFFFFFF);
+    t.captionButtonHover = ColorHex(0x1A1A1A);
+    t.captionButtonPressed = ColorHex(0x333333);
+    t.tabBarBackground = ColorHex(0x000000);
+    t.tabActiveBackground = ColorHex(0x000000);
+    t.tabHoverBackground = ColorHex(0x1A1A1A);
+    t.tabActiveForeground = ColorHex(0xFFFFFF);
+    t.tabInactiveForeground = ColorHex(0xD0D0D0);
+    t.tabAccent = ColorHex(0xFFD700);
+    t.tabDirtyDot = ColorHex(0xFFD700);
+    t.tabBorder = ColorHex(0xFFFFFF);
+    t.tabCloseHoverBackground = ColorHex(0x333333);
+    t.menuBarBackground = ColorHex(0x000000);
+    t.menuForeground = ColorHex(0xFFFFFF);
+    t.menuHoverBackground = ColorHex(0x1A1A1A);
+    t.menuSeparator = ColorHex(0xFFFFFF);
+    t.panelBackground = ColorHex(0x000000);
+    t.panelHeaderBackground = ColorHex(0x000000);
+    t.panelBorder = ColorHex(0xFFFFFF);
+    t.panelForeground = ColorHex(0xFFFFFF);
+    t.panelMutedForeground = ColorHex(0xD0D0D0);
+    t.panelHoverBackground = ColorHex(0x1A1A1A);
+    t.panelSelectionBackground = ColorHex(0x003B6F);
+    t.popupBackground = ColorHex(0x000000);
+    t.popupBorder = ColorHex(0xFFFFFF);
+    t.popupForeground = ColorHex(0xFFFFFF);
+    t.popupMutedForeground = ColorHex(0xD0D0D0);
+    t.popupSelectionBackground = ColorHex(0x003B6F);
+    t.popupSelectionForeground = ColorHex(0xFFFFFF);
+    t.popupShadow = ColorRGBA(0xF0000000);
+    t.bannerBackground = ColorHex(0x2B2516);
+    t.bannerForeground = ColorHex(0xFFFFFF);
+    t.bannerAccent = ColorHex(0xFFD700);
+    t.bannerButtonBackground = ColorHex(0x000000);
+    t.bannerButtonForeground = ColorHex(0xFFD700);
+    t.bannerInfoBackground = ColorHex(0x001B33);
+    t.bannerInfoForeground = ColorHex(0xFFFFFF);
+    t.bannerInfoAccent = ColorHex(0xFFD700);
+    t.accent = ColorHex(0xFFD700);
+    t.accentHover = ColorHex(0xFFE45C);
+    t.accentPressed = ColorHex(0xE0BE00);
+    t.accentForeground = ColorHex(0x000000);
+    t.controlBackground = ColorHex(0x000000);
+    t.controlHoverBackground = ColorHex(0x1A1A1A);
+    t.controlBorder = ColorHex(0xFFFFFF);
+    t.badgeL1 = ColorHex(0x00FF00);
+    t.badgeL2 = ColorHex(0x00BFFF);
+    t.badgeL3 = ColorHex(0xFFD700);
+    t.statusBarBackground = ColorHex(0x000000);
+    t.statusBarForeground = ColorHex(0xFFFFFF);
+    t.statusBarHoverBackground = ColorHex(0x1A1A1A);
+    t.statusBarPillBackground = ColorHex(0x1A1A1A);
+    t.breadcrumbBackground = ColorHex(0x000000);
+    t.breadcrumbForeground = ColorHex(0xFFFFFF);
+    t.breadcrumbHoverBackground = ColorHex(0x1A1A1A);
+    t.breadcrumbSeparator = ColorHex(0xFFFFFF);
+    t.breadcrumbSymbolForeground = ColorHex(0xFFD700);
+    t.error = ColorHex(0xFF6B6B);
+    t.warning = ColorHex(0xFFD700);
+    t.info = ColorHex(0x6BCBFF);
+    t.hint = ColorHex(0xD0D0D0);
+    t.squiggleError = ColorHex(0xFF6B6B);
+    t.squiggleWarning = ColorHex(0xFFD700);
+    t.scrollbarThumb = ColorHex(0xFFFFFF);
+    t.scrollbarThumbHover = ColorHex(0xFFD700);
+    t.scrollbarTrack = ColorHex(0x000000);
+    CodeThemeTokens& code = t.code;
+    code.editorBackground = ColorHex(0x000000);
+    code.editorForeground = ColorHex(0xFFFFFF);
+    code.gutterBackground = ColorHex(0x000000);
+    code.gutterForeground = ColorHex(0xC8C8C8);
+    code.gutterActiveForeground = ColorHex(0xFFD700);
+    code.currentLineBackground = ColorHex(0x1A1A1A);
+    code.selectionBackground = ColorHex(0x003B6F);
+    code.selectionInactiveBackground = ColorHex(0x262626);
+    code.caret = ColorHex(0xFFFFFF);
+    code.indentGuide = ColorHex(0x4A4A4A);
+    code.bracketMatchBackground = ColorHex(0x003B6F);
+    code.findMatchBackground = ColorHex(0x6B5600);
+    code.findCurrentMatchBackground = ColorHex(0xFFD700);
+    code.imeUnderline = ColorHex(0xFFD700);
     return t;
 }
 
@@ -300,6 +705,24 @@ Theme ThemeManager::MakeIdeDarkTheme() {
     t.scrollbarThumb = ColorHex(0x424242);
     t.scrollbarThumbHover = ColorHex(0x5A5A5A);
     t.scrollbarTrack = ColorHex(0x1E1E1E);
+    // Theme v2 elevation + semantic tokens.
+    t.surfaceBase = ColorHex(0x202020);
+    t.surfaceRaised = ColorHex(0x262626);
+    t.surfaceElevated = ColorHex(0x2D2D2D);
+    t.surfaceOverlay = ColorHex(0x333333);
+    t.strokeInnerBorder = ColorRGBA(0x14FFFFFF);
+    t.focusRing = ColorHex(0x4CC2FF);
+    t.badgeL1 = ColorHex(0x6FBF73);
+    t.badgeL2 = ColorHex(0x4CC2FF);
+    t.badgeL3 = ColorHex(0xE0A94A);
+    t.bannerBackground = ColorHex(0x2B2516);
+    t.bannerForeground = ColorHex(0xF2E6C8);
+    t.bannerAccent = ColorHex(0xE0A94A);
+    t.bannerButtonBackground = ColorHex(0x3A3220);
+    t.bannerButtonForeground = ColorHex(0xF2D9A0);
+    t.bannerInfoBackground = ColorHex(0x17242F);
+    t.bannerInfoForeground = ColorHex(0xD8E6F2);
+    t.bannerInfoAccent = ColorHex(0x4CC2FF);
     CodeThemeTokens& code = t.code;
     code.editorBackground = ColorHex(0x1E1E1E);
     code.editorForeground = ColorHex(0xD4D4D4);
@@ -348,6 +771,10 @@ bool ThemeManager::initialize(const std::filesystem::path& themesDirectory, std:
     themeDirectory_ = themesDirectory;
     light_ = MakeNotepadLightTheme();
     dark_ = MakeIdeDarkTheme();
+    softSlateDark_ = MakeSoftSlateDarkTheme();
+    warmPaperLight_ = MakeWarmPaperLightTheme();
+    highContrast_ = MakeHighContrastTheme();
+    namedTheme_.clear();
     external_.clear();
     std::string osDarkError;
     systemDark_ = systemUsesDarkTheme();
@@ -371,9 +798,12 @@ bool ThemeManager::loadThemeDirectory(const std::filesystem::path& directory, st
     if (!std::filesystem::is_directory(directory, ec)) return false;
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
-        if (!entry.is_regular_file()) continue;
+        std::error_code statusError;
+        const auto status = entry.symlink_status(statusError);
+        if (statusError || !std::filesystem::is_regular_file(status)) continue;
         if (entry.path().extension() != ".json") continue;
         files.push_back(entry.path());
+        if (files.size() >= kMaxThemeFilesPerDirectory) break;  // SB-UI-T03
     }
     std::sort(files.begin(), files.end());
     for (const auto& file : files) {
@@ -397,6 +827,9 @@ const Theme* ThemeManager::findTheme(std::string_view name) const {
     }
     if (LowerCopy(light_.name) == lower) return &light_;
     if (LowerCopy(dark_.name) == lower) return &dark_;
+    if (LowerCopy(softSlateDark_.name) == lower) return &softSlateDark_;
+    if (LowerCopy(warmPaperLight_.name) == lower) return &warmPaperLight_;
+    if (LowerCopy(highContrast_.name) == lower) return &highContrast_;
     if (embedOnly_) {
         for (const auto& theme : external_) {
             if (LowerCopy(theme.name) == lower) return &theme;
@@ -412,15 +845,11 @@ bool ThemeManager::loadThemeFile(const std::filesystem::path& file, std::string*
         if (error) *error = readError;
         return false;
     }
-    nlohmann::json doc;
-    try {
-        doc = nlohmann::json::parse(bytes, nullptr, true, true);
-    } catch (const std::exception& ex) {
-        if (error) *error = std::string("theme JSON parse failed: ") + ex.what();
-        return false;
-    }
-    if (!doc.is_object()) {
-        if (error) *error = "theme JSON root must be an object";
+    // SB-UI-T03: no-throw parsing; a malformed external theme is skipped and
+    // the built-in palettes keep working.
+    const nlohmann::json doc = nlohmann::json::parse(bytes, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) {
+        if (error) *error = "theme JSON rejected (malformed or non-object root)";
         return false;
     }
     std::string name = doc.value("name", std::string());
@@ -440,6 +869,10 @@ bool ThemeManager::loadThemeFile(const std::filesystem::path& file, std::string*
     if (doc.contains("window")) ApplyWindowTokens(doc["window"], &base);
     if (doc.contains("code")) ApplyCodeTokens(doc["code"], &base.code);
     if (doc.contains("syntax")) ApplySyntaxTokens(doc["syntax"], &base.code);
+    // SB-UI-T02 / USV-04: an untrusted theme may never hide UI elements or
+    // degrade warning text below a readable contrast.
+    clampThemeVisibility(&base);
+    ensureThemeContrast(&base);
     if (LowerCopy(light_.name) == LowerCopy(name) && !dark) {
         light_ = base;
     } else if (LowerCopy(dark_.name) == LowerCopy(name)) {
@@ -461,6 +894,20 @@ bool ThemeManager::loadThemeFile(const std::filesystem::path& file, std::string*
 
 void ThemeManager::rebuildActive() {
     const Theme* window = nullptr;
+    if (!namedTheme_.empty()) {
+        window = findTheme(namedTheme_);
+        if (window != nullptr) {
+            active_ = *window;
+            const Theme* codeTheme = nullptr;
+            if (!codeTheme_.empty() && codeTheme_ != "auto") codeTheme = findTheme(codeTheme_);
+            if (codeTheme == nullptr) codeTheme = window;
+            active_.code = codeTheme->code;
+            activeThemeName_ = active_.name;
+            ++generation_;
+            return;
+        }
+        namedTheme_.clear();
+    }
     switch (mode_) {
         case ThemeMode::Light:
             window = &light_;
@@ -478,10 +925,33 @@ void ThemeManager::rebuildActive() {
     if (!codeTheme_.empty() && codeTheme_ != "auto") codeTheme = findTheme(codeTheme_);
     if (codeTheme == nullptr) codeTheme = window;
     active_.code = codeTheme->code;
+    activeThemeName_ = active_.name;
     ++generation_;
 }
 
+Theme ThemeManager::themeByName(std::string_view name) const {
+    const Theme* theme = findTheme(name);
+    return theme != nullptr ? *theme : active_;
+}
+
+bool ThemeManager::setThemeByName(std::string_view name) {
+    const Theme* theme = findTheme(name);
+    if (theme == nullptr) return false;
+    namedTheme_ = std::string(name);
+    switch (theme->dark) {
+        case true:
+            mode_ = ThemeMode::Dark;
+            break;
+        case false:
+            mode_ = ThemeMode::Light;
+            break;
+    }
+    rebuildActive();
+    return true;
+}
+
 void ThemeManager::setMode(ThemeMode mode) {
+    namedTheme_.clear();
     if (mode_ == mode) {
         rebuildActive();
         return;
@@ -517,10 +987,22 @@ bool ThemeManager::systemUsesDarkTheme() {
     return *value == 0;
 }
 
+namespace {
+void AppendThemeName(std::vector<std::string>* names, const Theme& theme) {
+    for (const std::string& existing : *names) {
+        if (existing == theme.name) return;
+    }
+    names->push_back(theme.name);
+}
+}  // namespace
+
 std::vector<std::string> ThemeManager::availableThemes() const {
     std::vector<std::string> names;
     names.push_back(light_.name);
     if (dark_.name != light_.name) names.push_back(dark_.name);
+    AppendThemeName(&names, softSlateDark_);
+    AppendThemeName(&names, warmPaperLight_);
+    AppendThemeName(&names, highContrast_);
     for (const auto& theme : external_) {
         if (std::find(names.begin(), names.end(), theme.name) == names.end()) {
             names.push_back(theme.name);

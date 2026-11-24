@@ -27,6 +27,9 @@ struct StatusState {
     std::string language = "Plain Text";
     std::string indent = "Spaces: 4";
     std::string toolchainLabel = "未检测工具链";
+    // 0 = unknown, 1 = L1 official/system, 2 = L2 user-approved, 3 = L3 manual
+    // (high risk). Drives the safety dot in front of the toolchain capsule.
+    int toolchainTrust = 0;
     std::string lspLabel;
     int errorCount = 0;
     int warningCount = 0;
@@ -70,6 +73,9 @@ public:
     const std::string& transientMessage() const { return message_; }
 
     void paint(D2DContext& context);
+    // True while the smooth build pulse needs periodic repaints (the host
+    // window may drive a low-frequency timer only while this is true).
+    bool needsAnimation() const { return state_.building; }
     bool onMouseMove(PointF point);
     bool onMouseDown(PointF point);
     bool contains(PointF point) const { return bounds_.contains(point); }

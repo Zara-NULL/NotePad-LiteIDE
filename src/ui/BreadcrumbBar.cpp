@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/Encoding.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
 #include "ui/ImageAssets.hpp"
@@ -18,6 +19,26 @@ constexpr float kSeparatorWidth = 16.0f;
 constexpr float kSegmentPadding = 4.0f;
 constexpr float kIconWidth = 16.0f;
 constexpr char kEllipsis[] = "\xE2\x80\xA6";
+
+// U1.3: AST symbol segments get a semantic icon + tint (same palette as the
+// problems list / outline) before their label.
+IconId SymbolIconFor(std::string_view kind) {
+    if (kind == "class" || kind == "type") return IconId::Class;
+    if (kind == "struct" || kind == "union") return IconId::Struct;
+    if (kind == "function" || kind == "method") return IconId::Function;
+    if (kind == "variable" || kind == "property" || kind == "field") return IconId::Variable;
+    if (kind == "namespace" || kind == "module" || kind == "table") return IconId::Namespace;
+    if (kind == "heading" || kind == "label") return IconId::Keyword;
+    if (kind == "json-object" || kind == "json-array" || kind == "json-index") {
+        return IconId::Symbol;
+    }
+    return IconId::Symbol;
+}
+
+// Fully rounded "pill" for a hovered segment (radius = half the inset height).
+float SegmentPillRadius(const RectF& rect) {
+    return std::max(2.0f, (rect.height() - 8.0f) * 0.5f);
+}
 
 }  // namespace
 
@@ -61,7 +82,7 @@ void BreadcrumbBar::layout() {
     // 1. Keep the deepest symbol segments (innermost scope matters most).
     float symbolWidth = 0.0f;
     for (auto it = symbolSegments_.rbegin(); it != symbolSegments_.rend(); ++it) {
-        const float width = separatorSpace + segmentWidth(*it, false);
+        const float width = separatorSpace + segmentWidth(*it, true);
         if (symbolWidth + width > available * 0.60f) break;
         symbolWidth += width;
         symbols.insert(symbols.begin(), *it);
@@ -119,7 +140,7 @@ void BreadcrumbBar::layout() {
     }
     for (const auto& symbol : symbols) {
         x += kSeparatorWidth;
-        const float width = segmentWidth(symbol, false);
+        const float width = segmentWidth(symbol, true);
         laidOut_.push_back(
             LaidOutSegment{symbol, RectF::FromXYWH(x, bounds_.top, width, bounds_.height()), true,
                            false});
@@ -143,21 +164,41 @@ void BreadcrumbBar::paint(D2DContext& context) {
                                                   bounds_.center().y - 5.0f, 10.0f, 10.0f);
             icons_->draw(context, IconId::ChevronRight, chevron, theme.breadcrumbSeparator);
         }
-        const bool hovered = static_cast<int>(i) == hoverIndex_ && item.isSymbol == hoverSymbol_ &&
-                             item.segment.index >= 0;
+        const bool hovered = static_cast<int>(i) == hoverIndex_ && item.isSymbol == hoverSymbol_;
+        const bool isEllipsis = item.segment.kind == "ellipsis";
+        if (isEllipsis) {
+            // Collapsed-middle pill: always visible so the truncation reads as a
+            // control instead of a stray glyph.
+            context.fillRoundedRect(item.rect.inset(1.0f, 4.0f), SegmentPillRadius(item.rect),
+                                    theme.statusBarPillBackground);
+        }
         if (hovered) {
-            context.fillRoundedRect(item.rect.inset(1.0f, 4.0f), 4.0f,
+            // U1.3: full pill hover background + accent outline.
+            const RectF pill = item.rect.inset(1.0f, 3.0f);
+            context.fillRoundedRect(pill, SegmentPillRadius(item.rect),
                                     theme.breadcrumbHoverBackground);
+            context.strokeRoundedRect(pill, SegmentPillRadius(item.rect),
+                                      WithAlpha(theme.focusRing, 0.65f), 1.0f);
         }
         float textLeft = item.rect.left + kSegmentPadding;
-        if (item.isLastPath) {
+        if (item.isSymbol && item.segment.kind != "ellipsis") {
+            const IconId symbolIcon = SymbolIconFor(item.segment.kind);
+            const D2D1_COLOR_F symbolColor =
+                ImageAssets::symbolKindColor(item.segment.kind, theme.dark);
+            icons_->draw(context, symbolIcon,
+                         RectF::FromXYWH(textLeft, bounds_.center().y - 7.0f, 14.0f, 14.0f),
+                         symbolColor);
+            textLeft += kIconWidth + 2.0f;
+        } else if (item.isLastPath) {
             icons_->draw(context, IconId::FileCode,
                          RectF::FromXYWH(textLeft, bounds_.center().y - 7.0f, 14.0f, 14.0f),
                          theme.breadcrumbForeground);
             textLeft += kIconWidth + 2.0f;
         }
         const D2D1_COLOR_F color =
-            item.isSymbol ? theme.breadcrumbSymbolForeground : theme.breadcrumbForeground;
+            isEllipsis ? theme.breadcrumbSeparator
+                       : (item.isSymbol ? theme.breadcrumbSymbolForeground
+                                        : theme.breadcrumbForeground);
         const float textWidth = std::max(1.0f, item.rect.right - textLeft - kSegmentPadding);
         context.drawText(item.segment.label, fonts_->uiSmall(),
                          RectF::FromXYWH(textLeft, bounds_.top, textWidth, bounds_.height()), color,
@@ -173,10 +214,34 @@ void BreadcrumbBar::paint(D2DContext& context) {
     context.popClip();
 }
 
+std::wstring BreadcrumbBar::tooltipTextForHovered() const {
+    if (hoverIndex_ < 0 || hoverIndex_ >= static_cast<int>(laidOut_.size())) return {};
+    const LaidOutSegment& item = laidOut_[static_cast<std::size_t>(hoverIndex_)];
+    if (item.segment.kind == "ellipsis") {
+        return L"路径中间部分已折叠，点击可查看完整路径";
+    }
+    if (!item.isSymbol) return {};
+    const std::string& kind = item.segment.kind;
+    std::wstring kindLabel;
+    if (kind == "class") kindLabel = L"类";
+    else if (kind == "struct" || kind == "union") kindLabel = L"结构体";
+    else if (kind == "function") kindLabel = L"函数";
+    else if (kind == "method") kindLabel = L"方法";
+    else if (kind == "namespace") kindLabel = L"命名空间";
+    else if (kind == "module") kindLabel = L"模块";
+    else if (kind == "variable" || kind == "property" || kind == "field") kindLabel = L"变量";
+    else kindLabel = Utf8ToWide(kind);
+    std::wstring text = Utf8ToWide(item.segment.label);
+    if (!kindLabel.empty()) text += L"（" + kindLabel + L"）";
+    return text;
+}
+
 int BreadcrumbBar::hitTest(PointF point, bool* isSymbol) const {
     for (int i = static_cast<int>(laidOut_.size()) - 1; i >= 0; --i) {
         const LaidOutSegment& item = laidOut_[static_cast<std::size_t>(i)];
-        if (item.segment.index < 0) continue;
+        // The collapsed-middle pill has no click target (index -1) but still
+        // needs hover tracking so it can show its U4.3 tooltip.
+        if (item.segment.index < 0 && item.segment.kind != "ellipsis") continue;
         if (item.rect.contains(point)) {
             if (isSymbol != nullptr) *isSymbol = item.isSymbol;
             return i;
@@ -201,6 +266,8 @@ bool BreadcrumbBar::onMouseDown(PointF point) {
     const int hit = hitTest(point, &symbol);
     if (hit < 0) return bounds_.contains(point);
     const BreadcrumbSegment& segment = laidOut_[static_cast<std::size_t>(hit)].segment;
+    // Collapsed-middle pill: hover/tooltip only, clicking it does nothing.
+    if (segment.index < 0) return true;
     if (symbol) {
         if (delegate_.onSymbolClicked) delegate_.onSymbolClicked(segment.index);
     } else {

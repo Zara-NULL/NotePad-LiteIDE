@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
+#include <string>
 
 #include "ui/D2DContext.hpp"
 
@@ -274,6 +276,105 @@ void ImageAssets::draw(D2DContext& context, IconId id, const RectF& boxIn, D2D1_
                                stroke * 0.8f);
             break;
         }
+        case IconId::ChevronUp: {
+            context.drawLine({px(0.24f), py(0.62f)}, {px(0.50f), py(0.36f)}, color, stroke);
+            context.drawLine({px(0.50f), py(0.36f)}, {px(0.76f), py(0.62f)}, color, stroke);
+            break;
+        }
+        case IconId::CollapseAll: {
+            for (int row = 0; row < 3; ++row) {
+                const float y = 0.30f + static_cast<float>(row) * 0.20f;
+                context.drawLine({px(0.20f), py(y)}, {px(0.78f), py(y)}, color, stroke);
+            }
+            context.drawLine({px(0.36f), py(0.76f)}, {px(0.64f), py(0.76f)}, color, stroke * 1.2f);
+            break;
+        }
+        case IconId::LocateFile: {
+            context.strokeCircle({px(0.46f), py(0.44f)}, w * 0.24f, color, stroke);
+            context.drawLine({px(0.64f), py(0.62f)}, {px(0.82f), py(0.82f)}, color, stroke);
+            context.drawLine({px(0.46f), py(0.30f)}, {px(0.46f), py(0.58f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.32f), py(0.44f)}, {px(0.60f), py(0.44f)}, color, stroke * 0.8f);
+            break;
+        }
+        case IconId::Filter: {
+            context.drawLine({px(0.18f), py(0.24f)}, {px(0.82f), py(0.24f)}, color, stroke);
+            context.drawLine({px(0.28f), py(0.48f)}, {px(0.72f), py(0.48f)}, color, stroke);
+            context.drawLine({px(0.38f), py(0.72f)}, {px(0.62f), py(0.72f)}, color, stroke);
+            break;
+        }
+        case IconId::Lock: {
+            const RectF body = RectF::FromXYWH(px(0.24f), py(0.46f), w * 0.52f, h * 0.40f);
+            context.strokeRoundedRect(body, w * 0.08f, color, stroke);
+            context.drawLine({px(0.36f), py(0.46f)}, {px(0.36f), py(0.32f)}, color, stroke);
+            context.drawLine({px(0.36f), py(0.32f)}, {px(0.64f), py(0.32f)}, color, stroke);
+            context.drawLine({px(0.64f), py(0.32f)}, {px(0.64f), py(0.46f)}, color, stroke);
+            context.fillCircle({px(0.50f), py(0.66f)}, w * 0.06f, color);
+            break;
+        }
+        case IconId::Copy: {
+            context.strokeRoundedRect(RectF::FromXYWH(px(0.30f), py(0.14f), w * 0.48f, h * 0.48f),
+                                      w * 0.06f, color, stroke * 0.85f);
+            context.strokeRoundedRect(RectF::FromXYWH(px(0.18f), py(0.32f), w * 0.48f, h * 0.48f),
+                                      w * 0.06f, color, stroke * 0.85f);
+            break;
+        }
+        case IconId::Clear: {
+            context.drawLine({px(0.26f), py(0.26f)}, {px(0.74f), py(0.74f)}, color, stroke * 1.1f);
+            context.drawLine({px(0.74f), py(0.26f)}, {px(0.26f), py(0.74f)}, color, stroke * 1.1f);
+            break;
+        }
+        case IconId::Class:
+        case IconId::Struct: {
+            // Blueprint-style boxed type glyph.
+            context.strokeRoundedRect(RectF::FromXYWH(px(0.18f), py(0.22f), w * 0.64f, h * 0.56f),
+                                      w * 0.08f, color, stroke);
+            context.drawLine({px(0.18f), py(0.40f)}, {px(0.82f), py(0.40f)}, color, stroke * 0.7f);
+            context.fillCircle({px(0.28f), py(0.31f)}, w * 0.035f, color);
+            context.fillCircle({px(0.38f), py(0.31f)}, w * 0.035f, color);
+            break;
+        }
+        case IconId::Function: {
+            context.drawLine({px(0.28f), py(0.30f)}, {px(0.72f), py(0.30f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.50f), py(0.30f)}, {px(0.40f), py(0.78f)}, color, stroke);
+            context.drawLine({px(0.34f), py(0.50f)}, {px(0.62f), py(0.50f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.66f), py(0.78f)}, {px(0.78f), py(0.78f)}, color, stroke * 0.8f);
+            break;
+        }
+        case IconId::Variable: {
+            context.drawLine({px(0.24f), py(0.48f)}, {px(0.76f), py(0.48f)}, color, stroke);
+            context.strokeCircle({px(0.30f), py(0.30f)}, w * 0.06f, color, stroke * 0.8f);
+            context.strokeCircle({px(0.70f), py(0.66f)}, w * 0.06f, color, stroke * 0.8f);
+            break;
+        }
+        case IconId::Keyword: {
+            context.strokeRoundedRect(RectF::FromXYWH(px(0.16f), py(0.30f), w * 0.68f, h * 0.40f),
+                                      w * 0.10f, color, stroke);
+            context.drawLine({px(0.32f), py(0.46f)}, {px(0.68f), py(0.46f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.32f), py(0.58f)}, {px(0.56f), py(0.58f)}, color, stroke * 0.8f);
+            break;
+        }
+        case IconId::Snippet: {
+            context.strokeRoundedRect(RectF::FromXYWH(px(0.18f), py(0.16f), w * 0.64f, h * 0.68f),
+                                      w * 0.08f, color, stroke * 0.85f);
+            context.drawLine({px(0.30f), py(0.38f)}, {px(0.70f), py(0.38f)}, color, stroke * 0.7f);
+            context.drawLine({px(0.30f), py(0.52f)}, {px(0.62f), py(0.52f)}, color, stroke * 0.7f);
+            context.drawLine({px(0.30f), py(0.66f)}, {px(0.54f), py(0.66f)}, color, stroke * 0.7f);
+            break;
+        }
+        case IconId::Namespace: {
+            context.strokeRoundedRect(RectF::FromXYWH(px(0.18f), py(0.18f), w * 0.64f, h * 0.64f),
+                                      w * 0.10f, color, stroke);
+            context.fillCircle({px(0.50f), py(0.50f)}, w * 0.10f, color);
+            break;
+        }
+        case IconId::Macro: {
+            context.drawLine({px(0.24f), py(0.40f)}, {px(0.38f), py(0.28f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.24f), py(0.40f)}, {px(0.38f), py(0.52f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.76f), py(0.60f)}, {px(0.62f), py(0.72f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.76f), py(0.60f)}, {px(0.62f), py(0.48f)}, color, stroke * 0.8f);
+            context.drawLine({px(0.30f), py(0.64f)}, {px(0.70f), py(0.36f)}, color, stroke * 0.9f);
+            break;
+        }
         case IconId::NewFile: {
             const RectF page = RectF::FromXYWH(px(0.22f), py(0.10f), w * 0.48f, h * 0.80f);
             context.strokeRoundedRect(page, w * 0.06f, color, stroke);
@@ -284,6 +385,48 @@ void ImageAssets::draw(D2DContext& context, IconId id, const RectF& boxIn, D2D1_
         default:
             break;
     }
+}
+
+namespace {
+std::string LowerExtension(std::string_view nameOrExtension) {
+    std::string ext(nameOrExtension);
+    const std::size_t dot = ext.find_last_of('.');
+    if (dot != std::string::npos) ext = ext.substr(dot + 1);
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return ext;
+}
+}  // namespace
+
+D2D1_COLOR_F ImageAssets::fileTypeColor(std::string_view fileNameOrExtension, bool dark) {
+    const std::string ext = LowerExtension(fileNameOrExtension);
+    const auto pick = [dark](std::uint32_t light, std::uint32_t darkColor) {
+        return ColorHex(dark ? darkColor : light);
+    };
+    if (ext == "c" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "h" ||
+        ext == "hpp" || ext == "hxx") {
+        return pick(0x2B6CB0, 0x6FAEFF);
+    }
+    if (ext == "lua") return pick(0x6941C6, 0xB69CFF);
+    if (ext == "json" || ext == "jsonc") return pick(0x8A5B00, 0xE0B45C);
+    if (ext == "bat" || ext == "cmd" || ext == "ps1") return pick(0x276749, 0x7FD39B);
+    if (ext == "md" || ext == "markdown" || ext == "txt") return pick(0x4A5568, 0xAAB4BE);
+    if (ext == "sh" || ext == "cmake" || ext == "ninja") return pick(0x5A4A1E, 0xD9C690);
+    return pick(0x6B7280, 0xA3ACB8);
+}
+
+D2D1_COLOR_F ImageAssets::symbolKindColor(std::string_view kind, bool dark) {
+    const auto pick = [dark](std::uint32_t light, std::uint32_t darkColor) {
+        return ColorHex(dark ? darkColor : light);
+    };
+    if (kind == "class" || kind == "struct" || kind == "type") return pick(0x267F99, 0x6FC7E0);
+    if (kind == "function" || kind == "method") return pick(0x795E26, 0xE0C071);
+    if (kind == "variable" || kind == "property" || kind == "field") {
+        return pick(0x1F5D91, 0x86C2F2);
+    }
+    if (kind == "namespace" || kind == "module") return pick(0x8A5B00, 0xE0B45C);
+    if (kind == "keyword") return pick(0x5A4A1E, 0xD9C690);
+    if (kind == "snippet") return pick(0x276749, 0x7FD39B);
+    return pick(0x6B7280, 0xA3ACB8);
 }
 
 void ImageAssets::drawStatusDot(D2DContext& context, const RectF& box, D2D1_COLOR_F color) {

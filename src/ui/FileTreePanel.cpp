@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Workspace file tree implementation.
+// Workspace file tree implementation (v1.1.0 GUI-PNL-02).
 #include "ui/FileTreePanel.hpp"
 
 #include <algorithm>
@@ -19,11 +19,33 @@ namespace {
 constexpr float kHeaderHeight = 30.0f;
 constexpr float kRowHeight = 22.0f;
 constexpr float kIndentStep = 14.0f;
+constexpr float kIndentBase = 8.0f;
 constexpr Size kMaxEntriesPerDirectory = 5000;
 
 bool IsCodeExtension(const std::filesystem::path& path) {
     const LanguageId language = LanguageFromPath(npide::path::PathToUtf8(path));
     return language != LanguageId::PlainText;
+}
+
+bool EqualsAsciiIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// VCS metadata / generated output directories: shown dimmed (GUI-PNL-02).
+bool IsMutedName(std::string_view name) {
+    static const char* kMuted[] = {".git",  ".svn",     ".hg",      "build", "Build", "_logs",
+                                   "_cache", ".cache",  "node_modules", "out", "obj", ".vs"};
+    for (const char* candidate : kMuted) {
+        if (EqualsAsciiIgnoreCase(name, candidate)) return true;
+    }
+    return false;
 }
 
 bool CompareEntries(const std::filesystem::directory_entry& a,
@@ -60,11 +82,13 @@ RectF FileTreePanel::headerRect() const {
     return RectF::FromXYWH(bounds_.left, bounds_.top, bounds_.width(), kHeaderHeight);
 }
 
-RectF FileTreePanel::refreshRect() const {
+RectF FileTreePanel::headerButtonRect(int slot) const {
+    // Slot 0 = refresh (right most), 1 = locate current file, 2 = collapse all.
     const RectF header = headerRect();
     const float size = 18.0f;
-    return RectF::FromXYWH(header.right - size - 8.0f, header.top + (header.height() - size) * 0.5f,
-                           size, size);
+    float right = header.right - 8.0f;
+    for (int i = 0; i < slot; ++i) right -= size + 3.0f;
+    return RectF::FromXYWH(right - size, header.top + (header.height() - size) * 0.5f, size, size);
 }
 
 void FileTreePanel::clear() {
@@ -73,6 +97,7 @@ void FileTreePanel::clear() {
     selected_.clear();
     scrollY_ = 0.0f;
     hoverRow_ = -1;
+    hoverButton_ = -1;
     entryCount_ = 0;
     root_.clear();
 }
@@ -90,12 +115,16 @@ void FileTreePanel::refresh() {
         clear();
         return;
     }
+    nodes_.clear();
+    rows_.clear();
+    entryCount_ = 0;
     Node rootNode;
     rootNode.path = root_;
     rootNode.name = npide::path::PathToUtf8(root_.filename());
     if (rootNode.name.empty()) rootNode.name = npide::path::PathToUtf8(root_);
     rootNode.directory = true;
     rootNode.depth = 0;
+    rootNode.muted = false;
     nodes_.push_back(std::move(rootNode));
     loadChildren(0);
     if (!nodes_.empty() && !nodes_[0].expanded) {
@@ -111,6 +140,7 @@ void FileTreePanel::loadChildren(std::size_t index) {
     // would invalidate a Node& reference held across the loop).
     const std::filesystem::path directory = nodes_[index].path;
     const int depth = nodes_[index].depth;
+    const bool parentMuted = nodes_[index].muted;
     nodes_[index].loaded = true;
     std::error_code ec;
     std::vector<std::filesystem::directory_entry> entries;
@@ -134,6 +164,7 @@ void FileTreePanel::loadChildren(std::size_t index) {
         if (child.name == ".git" || child.name == ".svn" || child.name == ".hg") {
             child.directory = true;
         }
+        child.muted = parentMuted || IsMutedName(child.name);
         childIndices.push_back(nodes_.size());
         nodes_.push_back(std::move(child));
     }
@@ -151,6 +182,13 @@ void FileTreePanel::collapseNode(std::size_t index) {
     if (index >= nodes_.size()) return;
     nodes_[index].expanded = false;
     rebuildRows();
+}
+
+void FileTreePanel::collapseAll() {
+    for (std::size_t i = 1; i < nodes_.size(); ++i) nodes_[i].expanded = false;
+    if (!nodes_.empty()) nodes_[0].expanded = true;
+    rebuildRows();
+    scrollY_ = 0.0f;
 }
 
 void FileTreePanel::rebuildRows() {
@@ -173,7 +211,6 @@ void FileTreePanel::reveal(const std::filesystem::path& file) {
     const std::filesystem::path relative = std::filesystem::relative(file, root_, ec);
     if (ec) return;
     std::size_t index = 0;
-    std::filesystem::path current = root_;
     for (const auto& part : relative) {
         loadChildren(index);
         bool found = false;
@@ -185,20 +222,23 @@ void FileTreePanel::reveal(const std::filesystem::path& file) {
             }
         }
         if (!found) return;
-        current /= part;
         if (nodes_[index].directory) nodes_[index].expanded = true;
     }
     rebuildRows();
+    ensureSelectedVisible();
+}
+
+void FileTreePanel::ensureSelectedVisible() {
+    if (selected_.empty()) return;
     for (std::size_t row = 0; row < rows_.size(); ++row) {
-        if (rows_[row] == index) {
-            const float top = static_cast<float>(row) * rowHeight();
-            const float viewHeight = std::max(1.0f, bounds_.height() - headerRect().height());
-            if (top < scrollY_) scrollY_ = top;
-            if (top + rowHeight() > scrollY_ + viewHeight) {
-                scrollY_ = top + rowHeight() - viewHeight;
-            }
-            break;
+        if (nodes_[rows_[row]].path != selected_) continue;
+        const float top = static_cast<float>(row) * rowHeight();
+        const float viewHeight = std::max(1.0f, bounds_.height() - headerRect().height());
+        if (top < scrollY_) scrollY_ = top;
+        if (top + rowHeight() > scrollY_ + viewHeight) {
+            scrollY_ = top + rowHeight() - viewHeight;
         }
+        break;
     }
 }
 
@@ -213,6 +253,24 @@ int FileTreePanel::rowAtY(float y) const {
     return row;
 }
 
+void FileTreePanel::paintHeaderButton(D2DContext& context, int slot, D2D1_COLOR_F color) {
+    const RectF rect = headerButtonRect(slot);
+    if (hoverButton_ == slot) {
+        context.fillRoundedRect(rect.inset(-1.0f), 4.0f, theme_->theme().panelHoverBackground);
+    }
+    switch (slot) {
+        case 0:
+            icons_->draw(context, IconId::Refresh, rect.inset(2.5f), color);
+            break;
+        case 1:
+            icons_->draw(context, IconId::LocateFile, rect.inset(2.5f), color);
+            break;
+        default:
+            icons_->draw(context, IconId::CollapseAll, rect.inset(2.5f), color);
+            break;
+    }
+}
+
 void FileTreePanel::paint(D2DContext& context) {
     if (!visible_ || bounds_.empty()) return;
     const Theme& theme = theme_->theme();
@@ -220,17 +278,21 @@ void FileTreePanel::paint(D2DContext& context) {
     context.drawLine({bounds_.right - 0.5f, bounds_.top}, {bounds_.right - 0.5f, bounds_.bottom},
                      theme.panelBorder, 1.0f);
 
+    // ---- header -----------------------------------------------------------
     const RectF header = headerRect();
     context.fillRect(header, theme.panelHeaderBackground);
     context.drawText("资源管理器", fonts_->uiSmall(),
                      RectF::FromXYWH(header.left + 10.0f, header.top,
-                                     header.width() - 60.0f, header.height()),
+                                     std::max(20.0f, header.width() - 90.0f), header.height()),
                      theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    icons_->draw(context, IconId::Refresh, refreshRect(), theme.panelMutedForeground);
+    paintHeaderButton(context, 2, theme.panelMutedForeground);
+    paintHeaderButton(context, 1, theme.panelMutedForeground);
+    paintHeaderButton(context, 0, theme.panelMutedForeground);
     context.drawLine({header.left, header.bottom - 0.5f}, {header.right, header.bottom - 0.5f},
                      theme.panelBorder, 1.0f);
 
+    // ---- rows -------------------------------------------------------------
     context.pushClip(RectF{bounds_.left, header.bottom, bounds_.right, bounds_.bottom});
     const float rowH = rowHeight();
     const int firstRow = std::max(0, static_cast<int>(scrollY_ / rowH));
@@ -244,16 +306,33 @@ void FileTreePanel::paint(D2DContext& context) {
         if (rowRect.bottom < header.bottom || rowRect.top > bounds_.bottom) continue;
         const bool selected = !selected_.empty() && selected_ == node.path;
         if (selected) {
-            context.fillRect(rowRect, theme.panelSelectionBackground);
+            context.fillRoundedRect(rowRect.inset(2.0f, 1.0f), 4.0f,
+                                    theme.panelSelectionBackground);
+            // 3 DIP accent bar on the left edge of the selection row.
+            context.fillRoundedRect(
+                RectF::FromXYWH(rowRect.left + 1.0f, rowRect.top + 2.0f, 3.0f,
+                                rowRect.height() - 4.0f),
+                1.5f, theme.accent);
         } else if (row == hoverRow_) {
-            context.fillRect(rowRect, theme.panelHoverBackground);
+            context.fillRoundedRect(rowRect.inset(2.0f, 1.0f), 4.0f, theme.panelHoverBackground);
         }
-        const float indent = 8.0f + static_cast<float>(node.depth) * kIndentStep;
+        // Hierarchical indent guides: one hair-line per ancestor level so deep
+        // trees stay readable (GUI-PNL-02).
+        if (node.depth > 0) {
+            const D2D1_COLOR_F guide = WithAlpha(theme.panelBorder, theme.dark ? 0.75f : 0.9f);
+            for (int level = 1; level < node.depth; ++level) {
+                const float x = bounds_.left + kIndentBase + static_cast<float>(level) * kIndentStep -
+                                kIndentStep * 0.5f;
+                context.drawLine({x, rowRect.top}, {x, rowRect.bottom}, guide, 1.0f);
+            }
+        }
+        const float indent = kIndentBase + static_cast<float>(node.depth) * kIndentStep;
         if (node.directory) {
             const RectF chevron = RectF::FromXYWH(bounds_.left + indent, top + rowH * 0.5f - 6.0f,
                                                   12.0f, 12.0f);
             icons_->draw(context, node.expanded ? IconId::ChevronDown : IconId::ChevronRight,
-                         chevron, theme.panelMutedForeground);
+                         chevron, node.muted ? WithAlpha(theme.panelMutedForeground, 0.7f)
+                                             : theme.panelMutedForeground);
         }
         const RectF iconBox =
             RectF::FromXYWH(bounds_.left + indent + 14.0f, top + rowH * 0.5f - 7.0f, 14.0f, 14.0f);
@@ -263,16 +342,15 @@ void FileTreePanel::paint(D2DContext& context) {
         } else if (IsCodeExtension(node.path)) {
             icon = IconId::FileCode;
         }
-        icons_->draw(context, icon, iconBox,
-                     node.directory ? theme.panelForeground : theme.panelMutedForeground);
-        // UI-NEW-01: RectF is {left, top, right, bottom}; the old aggregate
-        // initialiser passed (width, rowHeight) as (right, bottom), which
-        // produced a negative-height rectangle and hid every tree label.
+        D2D1_COLOR_F iconColor = node.directory ? theme.panelForeground : theme.panelMutedForeground;
+        if (node.muted) iconColor = WithAlpha(iconColor, 0.55f);
+        icons_->draw(context, icon, iconBox, iconColor);
         const RectF label = RectF::FromXYWH(
             bounds_.left + indent + 32.0f, top,
             std::max(8.0f, bounds_.width() - indent - 40.0f), rowH);
-        // Long names / deep nesting are clipped with a trailing ellipsis.
-        context.drawTextEllipsis(node.name, fonts_->uiSmall(), label, theme.panelForeground,
+        const D2D1_COLOR_F labelColor =
+            node.muted ? WithAlpha(theme.panelMutedForeground, 0.75f) : theme.panelForeground;
+        context.drawTextEllipsis(node.name, fonts_->uiSmall(), label, labelColor,
                                  DWRITE_TEXT_ALIGNMENT_LEADING,
                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
@@ -285,37 +363,65 @@ void FileTreePanel::paint(D2DContext& context) {
         const float thumbTop =
             header.bottom + (viewHeight - thumbHeight) * std::clamp(scrollY_ / maxScroll, 0.0f, 1.0f);
         context.fillRoundedRect(
-            RectF::FromXYWH(bounds_.right - 7.0f, thumbTop, 4.0f, thumbHeight), 2.0f,
-            theme.scrollbarThumb);
+            RectF::FromXYWH(bounds_.right - 6.0f, thumbTop, 4.0f, thumbHeight), 2.0f,
+            WithAlpha(theme.scrollbarThumb, 0.8f));
     }
     context.popClip();
 }
 
 bool FileTreePanel::onMouseMove(PointF point) {
     if (!contains(point)) {
-        const bool changed = hoverRow_ != -1;
+        const bool changed = hoverRow_ != -1 || hoverButton_ != -1;
         hoverRow_ = -1;
+        hoverButton_ = -1;
         return changed;
     }
-    const int row = rowAtY(point.y);
-    const bool changed = row != hoverRow_;
-    hoverRow_ = row;
-    return changed;
+    int previousButton = hoverButton_;
+    int previousRow = hoverRow_;
+    hoverButton_ = -1;
+    hoverRow_ = -1;
+    if (headerRect().contains(point)) {
+        for (int slot = 0; slot < 3; ++slot) {
+            if (headerButtonRect(slot).inset(-2.0f).contains(point)) {
+                hoverButton_ = slot;
+                break;
+            }
+        }
+    } else {
+        hoverRow_ = rowAtY(point.y);
+    }
+    return hoverRow_ != previousRow || hoverButton_ != previousButton;
 }
 
 bool FileTreePanel::onMouseDown(PointF point, MouseButton button) {
     if (!contains(point)) return false;
-    if (button != MouseButton::Left) return true;
     if (headerRect().contains(point)) {
-        if (refreshRect().contains(point) && delegate_.onRefreshRequested) {
-            delegate_.onRefreshRequested();
+        if (button != MouseButton::Left) return true;
+        for (int slot = 0; slot < 3; ++slot) {
+            if (!headerButtonRect(slot).inset(-2.0f).contains(point)) continue;
+            switch (slot) {
+                case 0:
+                    if (delegate_.onRefreshRequested) delegate_.onRefreshRequested();
+                    break;
+                case 1:
+                    if (delegate_.onLocateCurrentRequested) delegate_.onLocateCurrentRequested();
+                    break;
+                default: collapseAll(); break;
+            }
+            return true;
         }
         return true;
     }
     const int row = rowAtY(point.y);
-    if (row < 0) return true;
+    if (row < 0) return button != MouseButton::Right;
     const std::size_t index = rows_[static_cast<std::size_t>(row)];
-    Node& node = nodes_[index];
+    const Node& node = nodes_[index];
+    if (button == MouseButton::Right) {
+        if (delegate_.onContextMenu) delegate_.onContextMenu(node.path, point);
+        return true;
+    }
+    if (button != MouseButton::Left) return true;
+    selected_ = node.path;
     if (node.directory) {
         if (node.expanded) {
             collapseNode(index);
@@ -323,9 +429,8 @@ bool FileTreePanel::onMouseDown(PointF point, MouseButton button) {
             expandNode(index);
         }
         if (delegate_.onOpenFolder) delegate_.onOpenFolder(node.path);
-    } else {
-        selected_ = node.path;
-        if (delegate_.onOpenFile) delegate_.onOpenFile(node.path);
+    } else if (delegate_.onOpenFile) {
+        delegate_.onOpenFile(node.path);
     }
     return true;
 }

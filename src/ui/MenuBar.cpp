@@ -18,6 +18,7 @@ constexpr float kMenuPadding = 11.0f;
 void MenuBar::initialize(FontManager* fonts, ThemeManager* theme) {
     fonts_ = fonts;
     theme_ = theme;
+    popup_.initialize(fonts_, theme_, nullptr);
 }
 
 float MenuBar::labelWidth(std::size_t index) const {
@@ -102,33 +103,55 @@ POINT MenuBar::screenAnchor(HWND owner, int index) const {
     return point;
 }
 
-void MenuBar::openMenu(HWND owner, int index) {
-    if (owner == nullptr || index < 0 || index >= static_cast<int>(menus_.size())) return;
+std::vector<ThemedMenuItem> MenuBar::buildMenuItems(int index) const {
+    std::vector<ThemedMenuItem> items;
+    if (index < 0 || index >= static_cast<int>(menus_.size())) return items;
     const MenuDefinition& definition = menus_[static_cast<std::size_t>(index)];
-    HMENU menu = ::CreatePopupMenu();
-    if (menu == nullptr) return;
-    for (const auto& item : definition.items) {
-        if (item.separator) {
-            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    items.reserve(definition.items.size());
+    for (const auto& definitionItem : definition.items) {
+        ThemedMenuItem item;
+        if (definitionItem.separator) {
+            item.separator = true;
+            items.push_back(std::move(item));
             continue;
         }
-        UINT flags = MF_STRING;
-        if (delegate_.isChecked && delegate_.isChecked(item.command)) flags |= MF_CHECKED;
-        if (delegate_.isEnabled && !delegate_.isEnabled(item.command)) flags |= MF_GRAYED;
-        std::wstring label = item.label;
-        if (label.empty()) label = CommandController::DisplayName(item.command);
-        ::AppendMenuW(menu, flags, static_cast<UINT_PTR>(item.command), label.c_str());
+        std::wstring label = definitionItem.label;
+        if (label.empty()) label = CommandController::DisplayName(definitionItem.command);
+        const std::size_t tab = label.find(L'\t');
+        if (tab != std::wstring::npos) {
+            item.shortcut = label.substr(tab + 1);
+            label.resize(tab);
+        }
+        item.label = std::move(label);
+        item.id = static_cast<UINT>(definitionItem.command);
+        item.checked = delegate_.isChecked && delegate_.isChecked(definitionItem.command);
+        item.enabled = !delegate_.isEnabled || delegate_.isEnabled(definitionItem.command);
+        items.push_back(std::move(item));
     }
+    return items;
+}
+
+void MenuBar::openMenu(HWND owner, int index) {
+    if (owner == nullptr || index < 0 || index >= static_cast<int>(menus_.size())) return;
+    if (!popup_.initialized()) return;
+    std::vector<ThemedMenuItem> items = buildMenuItems(index);
     const POINT anchor = screenAnchor(owner, index);
     openIndex_ = index;
-    const int selected = ::TrackPopupMenuEx(
-        menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON, anchor.x, anchor.y,
-        owner, nullptr);
-    ::DestroyMenu(menu);
+    const UINT selected = popup_.show(owner, std::move(items), anchor, false);
     openIndex_ = -1;
     if (selected != 0 && delegate_.onCommand) {
         delegate_.onCommand(static_cast<Command>(selected));
     }
+}
+
+void MenuBar::openMenuForCapture(HWND owner, int index) {
+    // --menu-capture (debug/screenshot only): no nested loop, no command fired.
+    if (owner == nullptr || index < 0 || index >= static_cast<int>(menus_.size())) return;
+    if (!popup_.initialized()) return;
+    std::vector<ThemedMenuItem> items = buildMenuItems(index);
+    const POINT anchor = screenAnchor(owner, index);
+    openIndex_ = index;
+    popup_.showForCapture(owner, std::move(items), anchor, false);
 }
 
 }  // namespace npide::ui

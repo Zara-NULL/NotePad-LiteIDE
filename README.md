@@ -3,13 +3,33 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.0.3`（配置闭环/工具链与交互加固版）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.1.0`（GUI 美化与全子集选项卡体验优化版）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
 ---
+
+## 0.0 v1.1.0 GUI 美化要点（Win11 Fluent Craft × 极简轻量 IDE 锐度）
+
+- **视觉系统**：Theme v2 四级表面色阶（base/raised/elevated/overlay）+ 内高光描边 + 焦点环 + L1/L2/L3
+  信任徽章色；内置 5 套原创主题（Notepad Light / IDE Dark / Soft Slate Dark / Warm Paper Light /
+  High Contrast），外部主题 512 KB/文件数/Alpha/对比度安全钳位。
+- **全自绘 chrome**：Win11 融合圆角标签卡、`ThemedPopupMenu`（顶部 8 菜单 + 标签/编辑右键 + 状态栏
+  编码/行尾/语言 + Quick Fix 全量替换，公开 DWM 圆角 + D2D，无 uxtheme 私有序号）。
+- **图形化设置**：`工具→设置…` 打开嵌入式“设置”选项卡（外观与主题/编辑器排版/智能感知与会话/
+  工具链与构建 4 子页，主题色卡 + 关键词过滤 + `打开 config.json`），控件修改即时原子写盘并热应用。
+- **欢迎页与工作区**：空态欢迎页（品牌徽标 + 快捷卡 + 最近文件 + 快捷键）；侧栏/底板可拖拽并记忆；
+  文件树缩进参考线/选中强调条/构建目录灰显/右键菜单；底部面板“输出/问题/搜索结果”3 子选项卡
+  （ANSI 剥离、语义着色、过滤药丸、错误码胶囊、命中高亮与折叠）。
+- **浮层与对话框**：工具链管理器 3 子区全主题化自绘；查找替换条、QuickJump 4 模式、IntelliSense
+  类型徽章/前缀高亮/`1/N` 底栏；`IFileOpenDialog` 现代目录选择 + `ModalCard`（转到行/关于/快捷键/
+  红绿 Quick Fix diff，默认安全焦点“取消”）。
+- **视口与状态栏**：叠加式细滚动条（4↔10 DIP，可切回常驻）、Gutter 当前行高亮/悬停折叠箭头、
+  平滑波浪线 + 诊断悬停卡、L1/L2/L3 安全圆点、构建脉冲、主题化 Tooltip。
+- 验收截图见 `docs/screenshots/v110-*.png`；整改记录见 `docs/REMEDIATION-REPORT.md` §8，
+  验收矩阵见 `docs/ACCEPTANCE.md` §1.3（`GUI-AC-01`–`12`）。
 
 ## 0 文档索引
 
@@ -217,7 +237,7 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 
 ---
 
-## 6 已知限制（v1.0.3）
+## 6 已知限制（v1.1.0）
 
 - P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
 - **渲染与内存**：产品默认使用 **HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、

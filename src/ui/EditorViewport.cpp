@@ -130,6 +130,16 @@ void EditorViewport::setFocused(bool focused) {
 
 void EditorViewport::setReadOnly(bool readOnly) { readOnly_ = readOnly; }
 
+void EditorViewport::setOverlayScrollbars(bool enabled) {
+    if (overlayScrollbars_ == enabled) return;
+    overlayScrollbars_ = enabled;
+    metricsDirty_ = true;
+    wrapMapDirty_ = true;
+    invalidateLayout();
+}
+
+float EditorViewport::scrollbarInset() const { return overlayScrollbars_ ? 0.0f : kScrollbarSize; }
+
 void EditorViewport::notifyThemeChanged() {
     themeGeneration_ = 0;
     lineLayouts_.clear();
@@ -170,7 +180,7 @@ void EditorViewport::ensureMetrics() {
             wrapMapDirty_ = true;
         }
         textAreaWidthCache_ =
-            std::max(40.0f, bounds_.width() - gutterWidth_ - kScrollbarSize);
+            std::max(40.0f, bounds_.width() - gutterWidth_ - scrollbarInset());
         if (wrapMapDirty_ && settings_.wordWrap) rebuildWrapMap();
         if (wrapMapDirty_) wrapMapDirty_ = false;
         if (context_.theme != nullptr) themeGeneration_ = context_.theme->generation();
@@ -442,8 +452,8 @@ void EditorViewport::paint(D2DContext& ctx) {
 
     drawCurrentLine(ctx);
     drawGutter(ctx);
-    ctx.pushClip(RectF{bounds_.left + gutterWidth_, bounds_.top, bounds_.right - kScrollbarSize,
-                       bounds_.bottom - kScrollbarSize});
+    ctx.pushClip(RectF{bounds_.left + gutterWidth_, bounds_.top,
+                       bounds_.right - scrollbarInset(), bounds_.bottom - scrollbarInset()});
     drawSelection(ctx);
     drawSearchHighlights(ctx);
     drawIndentGuides(ctx);
@@ -454,6 +464,7 @@ void EditorViewport::paint(D2DContext& ctx) {
     drawImeComposition(ctx);
     ctx.popClip();
     drawScrollbars(ctx);
+    drawDiagnosticCard(ctx);
     ctx.popClip();
 }
 
@@ -486,6 +497,14 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
         wchar_t buffer[32]{};
         std::swprintf(buffer, 32, L"%zu", line + 1);
         const bool active = line == currentLine;
+        if (active) {
+            // Current line number highlight: accent bar + subtle row tint.
+            ctx.fillRect(RectF::FromXYWH(bounds_.left, top, 2.5f, lineHeight_), theme.accent);
+            ctx.fillRect(RectF::FromXYWH(bounds_.left, top, gutterWidth_, lineHeight_),
+                         WithAlpha(theme.code.currentLineBackground, 0.8f));
+        }
+        const bool foldHovered = hoverFoldLine_ == static_cast<int>(line) && hasFoldAt(line);
+        if (foldHovered) drawFoldArrow(ctx, line, top);
         // R1.1 / UI-DEF-01: RectF is {left, top, right, bottom}; the old code
         // passed a *height* as `bottom`, producing a negative-height rectangle for
         // every line below y=20 (line numbers were fully clipped).
@@ -501,7 +520,9 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
                 const D2D1_COLOR_F color = diagnostic.severity == Severity::Error
                                                ? theme.badgeError
                                                : theme.badgeWarning;
-                ctx.fillCircle({bounds_.left + 4.0f, top + lineHeight_ * 0.5f}, 2.5f, color);
+                ctx.fillCircle(
+                    {bounds_.left + (foldHovered ? 15.0f : 4.0f), top + lineHeight_ * 0.5f},
+                    2.5f, color);
                 break;
             }
         }
@@ -761,15 +782,24 @@ void EditorViewport::drawSquiggles(D2DContext& ctx) {
                                               ? theme.squiggleWarning
                                               : theme.info);
         const float width = std::min(std::max(6.0f, x2 - x1), 2000.0f);
-        const float step = 4.0f;
-        float x = x1;
-        bool up = true;
-        while (x < x1 + width) {
-            const float nextX = std::min(x + step, x1 + width);
-            ctx.drawLine({x, y + (up ? 1.0f : -1.0f)}, {nextX, y + (up ? -1.0f : 1.0f)}, color,
-                         1.0f);
-            x = nextX;
-            up = !up;
+        // Anti-aliased sine wave: a main wave plus a lighter phase-shifted echo
+        // removes the stair-step look of the previous hard zig-zag.
+        constexpr float kWavelength = 8.0f;
+        constexpr float kAmplitude = 1.4f;
+        constexpr float kStep = 2.0f;
+        const int segments = std::clamp(static_cast<int>(width / kStep) + 1, 2, 2000);
+        PointF previousMain{x1, y};
+        PointF previousEcho{x1, y + 0.9f};
+        for (int i = 1; i <= segments; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(segments);
+            const float x = x1 + width * t;
+            const float phase = (x - x1) / kWavelength * 6.2831853f;
+            const PointF main{x, y + std::sin(phase) * kAmplitude};
+            const PointF echoPoint{x, y + 0.9f + std::sin(phase + 1.9f) * (kAmplitude * 0.6f)};
+            ctx.drawLine(previousMain, main, color, 1.35f);
+            ctx.drawLine(previousEcho, echoPoint, WithAlpha(color, 0.45f), 1.0f);
+            previousMain = main;
+            previousEcho = echoPoint;
         }
     }
 }
@@ -799,43 +829,249 @@ void EditorViewport::drawImeComposition(D2DContext& ctx) {
                  theme.code.imeUnderline, 1.0f);
 }
 
+RectF EditorViewport::verticalScrollbarRect() const {
+    return RectF::FromXYWH(bounds_.right - scrollbarInset(), bounds_.top, kScrollbarSize,
+                           bounds_.height() - scrollbarInset());
+}
+
+RectF EditorViewport::horizontalScrollbarRect() const {
+    return RectF::FromXYWH(bounds_.left + gutterWidth_, bounds_.bottom - scrollbarInset(),
+                           bounds_.width() - gutterWidth_ - scrollbarInset(), kScrollbarSize);
+}
+
 void EditorViewport::drawScrollbars(D2DContext& ctx) {
     const Theme& theme = context_.theme->theme();
-    const float viewportHeight = bounds_.height();
-    const float viewportWidth = bounds_.width();
     const float totalHeight = contentHeight();
-    if (totalHeight > viewportHeight + 1.0f) {
+    const float totalWidth = settings_.wordWrap ? 0.0f : maxContentWidth();
+    const bool revealTick = ::GetTickCount64() - scrollbarRevealTick_ < 900;
+    const bool verticalActive = hoverVerticalScrollbar_ || revealTick;
+    const bool horizontalActive = hoverHorizontalScrollbar_ || revealTick;
+    const bool verticalScrollable = totalHeight > bounds_.height() + 1.0f;
+    const bool horizontalScrollable =
+        !settings_.wordWrap && totalWidth > textAreaWidth() + 1.0f;
+
+    if (overlayScrollbars_) {
+        // Overlay mode: a 4 DIP translucent thumb that expands to 10 DIP while
+        // hovered / scrolled and never reserves text width (GUI-UX-01).
+        if (verticalScrollable) {
+            const float thickness = verticalActive ? 10.0f : 4.0f;
+            const float trackTop = bounds_.top + 2.0f;
+            const float trackHeight = bounds_.height() - 4.0f;
+            const float thumbHeight = std::max(24.0f, trackHeight * (bounds_.height() / totalHeight));
+            const float maxScroll = std::max(1.0f, totalHeight - bounds_.height());
+            const float thumbTop =
+                trackTop + (trackHeight - thumbHeight) *
+                               std::clamp(scrollY_ / maxScroll, 0.0f, 1.0f);
+            if (verticalActive) {
+                ctx.fillRoundedRect(
+                    RectF::FromXYWH(bounds_.right - thickness - 3.0f, trackTop, thickness,
+                                    trackHeight),
+                    thickness * 0.5f, WithAlpha(theme.scrollbarTrack, 0.35f));
+            }
+            ctx.fillRoundedRect(
+                RectF::FromXYWH(bounds_.right - thickness - 3.0f, thumbTop, thickness, thumbHeight),
+                thickness * 0.5f,
+                WithAlpha(theme.scrollbarThumb, verticalActive ? 0.95f : 0.45f));
+        }
+        if (horizontalScrollable) {
+            const float thickness = horizontalActive ? 10.0f : 4.0f;
+            const float trackLeft = bounds_.left + gutterWidth_ + 2.0f;
+            const float trackWidth = bounds_.width() - gutterWidth_ - 4.0f;
+            const float thumbWidth = std::max(24.0f, trackWidth * (textAreaWidth() / totalWidth));
+            const float maxScroll = std::max(1.0f, totalWidth - textAreaWidth());
+            const float thumbLeft =
+                trackLeft + (trackWidth - thumbWidth) * std::clamp(scrollX_ / maxScroll, 0.0f, 1.0f);
+            if (horizontalActive) {
+                ctx.fillRoundedRect(
+                    RectF::FromXYWH(trackLeft, bounds_.bottom - thickness - 3.0f, trackWidth,
+                                    thickness),
+                    thickness * 0.5f, WithAlpha(theme.scrollbarTrack, 0.35f));
+            }
+            ctx.fillRoundedRect(
+                RectF::FromXYWH(thumbLeft, bounds_.bottom - thickness - 3.0f, thumbWidth,
+                                thickness),
+                thickness * 0.5f,
+                WithAlpha(theme.scrollbarThumb, horizontalActive ? 0.95f : 0.45f));
+        }
+        return;
+    }
+
+    // Classic always-on 12 DIP scrollbars (editor.overlayScrollbars = false).
+    if (verticalScrollable) {
         const float trackX = bounds_.right - kScrollbarSize;
         const float trackTop = bounds_.top;
-        const float trackHeight = viewportHeight - kScrollbarSize;
-        const float thumbHeight =
-            std::max(24.0f, trackHeight * (viewportHeight / totalHeight));
-        const float maxScroll = std::max(1.0f, totalHeight - viewportHeight);
+        const float trackHeight = bounds_.height() - kScrollbarSize;
+        const float thumbHeight = std::max(24.0f, trackHeight * (bounds_.height() / totalHeight));
+        const float maxScroll = std::max(1.0f, totalHeight - bounds_.height());
         const float thumbTop =
             trackTop + (trackHeight - thumbHeight) * std::clamp(scrollY_ / maxScroll, 0.0f, 1.0f);
         ctx.fillRect(RectF::FromXYWH(trackX, trackTop, kScrollbarSize, trackHeight),
                      WithAlpha(theme.scrollbarTrack, 0.55f));
-        ctx.fillRoundedRect(RectF::FromXYWH(trackX + 2.0f, thumbTop, kScrollbarSize - 4.0f,
-                                            thumbHeight),
-                            3.0f, theme.scrollbarThumb);
+        ctx.fillRoundedRect(
+            RectF::FromXYWH(trackX + 2.0f, thumbTop, kScrollbarSize - 4.0f, thumbHeight), 3.0f,
+            theme.scrollbarThumb);
     }
-    if (!settings_.wordWrap) {
-        const float widest = maxContentWidth();
-        if (widest > textAreaWidth() + 1.0f) {
-            const float trackY = bounds_.bottom - kScrollbarSize;
-            const float trackLeft = bounds_.left + gutterWidth_;
-            const float trackWidth = viewportWidth - gutterWidth_ - kScrollbarSize;
-            const float thumbWidth = std::max(24.0f, trackWidth * (textAreaWidth() / widest));
-            const float maxScroll = std::max(1.0f, widest - textAreaWidth());
-            const float thumbLeft =
-                trackLeft + (trackWidth - thumbWidth) * std::clamp(scrollX_ / maxScroll, 0.0f, 1.0f);
-            ctx.fillRect(RectF::FromXYWH(trackLeft, trackY, trackWidth, kScrollbarSize),
-                         WithAlpha(theme.scrollbarTrack, 0.55f));
-            ctx.fillRoundedRect(
-                RectF::FromXYWH(thumbLeft, trackY + 2.0f, thumbWidth, kScrollbarSize - 4.0f), 3.0f,
-                theme.scrollbarThumb);
+    if (horizontalScrollable) {
+        const float trackY = bounds_.bottom - kScrollbarSize;
+        const float trackLeft = bounds_.left + gutterWidth_;
+        const float trackWidth = bounds_.width() - gutterWidth_ - kScrollbarSize;
+        const float thumbWidth = std::max(24.0f, trackWidth * (textAreaWidth() / totalWidth));
+        const float maxScroll = std::max(1.0f, totalWidth - textAreaWidth());
+        const float thumbLeft =
+            trackLeft + (trackWidth - thumbWidth) * std::clamp(scrollX_ / maxScroll, 0.0f, 1.0f);
+        ctx.fillRect(RectF::FromXYWH(trackLeft, trackY, trackWidth, kScrollbarSize),
+                     WithAlpha(theme.scrollbarTrack, 0.55f));
+        ctx.fillRoundedRect(
+            RectF::FromXYWH(thumbLeft, trackY + 2.0f, thumbWidth, kScrollbarSize - 4.0f), 3.0f,
+            theme.scrollbarThumb);
+    }
+}
+
+bool EditorViewport::hasFoldAt(Size line) const {
+    if (analyzer_ == nullptr) return false;
+    const AnalysisResult& result = analyzer_->lastResult();
+    for (const auto& fold : result.folds) {
+        if (fold.startLine == line && fold.endLine > fold.startLine) return true;
+    }
+    return false;
+}
+
+void EditorViewport::drawFoldArrow(D2DContext& ctx, Size line, float top) {
+    const Theme& theme = context_.theme->theme();
+    const float centerY = top + lineHeight_ * 0.5f;
+    const float x = bounds_.left + 4.0f;
+    const float half = 4.0f;
+    ctx.drawLine({x, centerY - 2.0f}, {x + half, centerY + 1.5f}, theme.panelMutedForeground,
+                 1.4f);
+    ctx.drawLine({x + half, centerY + 1.5f}, {x + half * 2.0f, centerY - 2.0f},
+                 theme.panelMutedForeground, 1.4f);
+    (void)line;
+}
+
+int EditorViewport::diagnosticAt(PointF point) const {
+    if (diagnostics_.empty() || !document_) return -1;
+    const Position position = const_cast<EditorViewport*>(this)->positionAt(point);
+    for (std::size_t i = 0; i < diagnostics_.size(); ++i) {
+        if (diagnostics_[i].range.start.line != position.line) continue;
+        return static_cast<int>(i);
+    }
+    return -1;
+}
+
+bool EditorViewport::handleMouseHover(PointF point) {
+    const bool previousV = hoverVerticalScrollbar_;
+    const bool previousH = hoverHorizontalScrollbar_;
+    const int previousDiagnostic = hoverDiagnostic_;
+    const int previousFold = hoverFoldLine_;
+    const bool previousQuickFixHovered = quickFixHovered_;
+    hoverVerticalScrollbar_ = false;
+    hoverHorizontalScrollbar_ = false;
+    hoverDiagnostic_ = -1;
+    hoverFoldLine_ = -1;
+    quickFixHovered_ = false;
+    if (document_ != nullptr && bounds_.contains(point)) {
+        const bool verticalScrollable = contentHeight() > bounds_.height() + 1.0f;
+        const bool horizontalScrollable =
+            !settings_.wordWrap && maxContentWidth() > textAreaWidth() + 1.0f;
+        if (verticalScrollable && point.x >= bounds_.right - 12.0f &&
+            point.y < bounds_.bottom - scrollbarInset()) {
+            hoverVerticalScrollbar_ = true;
+        } else if (horizontalScrollable && point.y >= bounds_.bottom - 12.0f &&
+                   point.x >= bounds_.left + gutterWidth_) {
+            hoverHorizontalScrollbar_ = true;
+        }
+        if (!hoverVerticalScrollbar_ && !hoverHorizontalScrollbar_) {
+            const Position position = positionAt(point);
+            if (point.x < bounds_.left + gutterWidth_) {
+                hoverFoldLine_ = hasFoldAt(position.line) ? static_cast<int>(position.line) : -1;
+            }
+            const float lineTopPx = bounds_.top + lineTop(position.line) - scrollY_;
+            // Hover band over the squiggle at the bottom of the rendered line.
+            if (point.y > lineTopPx + lineHeight_ - 10.0f &&
+                point.y < lineTopPx + lineHeight_ + 2.0f) {
+                hoverDiagnostic_ = diagnosticAt(point);
+            }
+        }
+        if (hoverDiagnostic_ >= 0 && !quickFixButtonRect_.empty() &&
+            quickFixButtonRect_.contains(point)) {
+            quickFixHovered_ = true;
         }
     }
+    return hoverVerticalScrollbar_ != previousV || hoverHorizontalScrollbar_ != previousH ||
+           hoverDiagnostic_ != previousDiagnostic || hoverFoldLine_ != previousFold ||
+           quickFixHovered_ != previousQuickFixHovered;
+}
+
+void EditorViewport::drawDiagnosticCard(D2DContext& ctx) {
+    quickFixButtonRect_ = {};
+    if (hoverDiagnostic_ < 0 || readOnly_) return;
+    if (hoverDiagnostic_ >= static_cast<int>(diagnostics_.size())) return;
+    if (!document_ || !focused_) return;
+    const Diagnostic& diagnostic = diagnostics_[static_cast<std::size_t>(hoverDiagnostic_)];
+    const Theme& theme = context_.theme->theme();
+    const bool error = diagnostic.severity == Severity::Error;
+    const D2D1_COLOR_F accent = error ? theme.badgeError
+                                      : (diagnostic.severity == Severity::Warning
+                                             ? theme.badgeWarning
+                                             : theme.info);
+    const float cardWidth = std::min(360.0f, std::max(240.0f, bounds_.width() - 60.0f));
+    const float padding = 12.0f;
+    const float messageWidth = cardWidth - padding * 2.0f;
+    const float messageHeight =
+        std::min(72.0f, ctx.measureText(diagnostic.message, context_.fonts->uiSmall(),
+                                        messageWidth, true)
+                            .height);
+    const float cardHeight = padding + 22.0f + messageHeight + 34.0f;
+    const float lineTopPx = bounds_.top + lineTop(diagnostic.range.start.line) - scrollY_;
+    float cardLeft = bounds_.right - cardWidth - 20.0f;
+    if (cardLeft < bounds_.left + 8.0f) cardLeft = bounds_.left + 8.0f;
+    float cardTop = lineTopPx + lineHeight_ + 8.0f;
+    if (cardTop + cardHeight > bounds_.bottom - 8.0f) {
+        cardTop = lineTopPx - cardHeight - 8.0f;
+    }
+    cardTop = std::clamp(cardTop, bounds_.top + 8.0f,
+                         std::max(bounds_.top + 8.0f, bounds_.bottom - cardHeight - 8.0f));
+    const RectF card = RectF::FromXYWH(cardLeft, cardTop, cardWidth, cardHeight);
+    // Shadow + elevated surface so the card never visually merges with code.
+    ctx.fillRoundedRect(card.offset(2.0f, 3.0f), 8.0f, theme.popupShadow);
+    ctx.fillRoundedRect(card, 8.0f, theme.surfaceElevated);
+    ctx.strokeRoundedRect(card, 8.0f, theme.popupBorder, 1.0f);
+    ctx.strokeRoundedRect(card.inset(1.0f), 7.0f, theme.strokeInnerBorder, 1.0f);
+    // Severity icon + code/severity caption.
+    ctx.fillCircle({card.left + padding + 5.0f, card.top + padding + 8.0f}, 4.0f, accent);
+    std::string caption = error ? "错误" : (diagnostic.severity == Severity::Warning ? "警告" : "信息");
+    if (!diagnostic.code.empty()) caption += " " + diagnostic.code;
+    ctx.drawText(caption, context_.fonts->uiBold(),
+                 RectF::FromXYWH(card.left + padding + 16.0f, card.top + padding - 2.0f,
+                                 messageWidth - 16.0f, 20.0f),
+                 accent, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                 false, true);
+    ctx.drawText(diagnostic.message, context_.fonts->uiSmall(),
+                 RectF::FromXYWH(card.left + padding, card.top + padding + 20.0f, messageWidth,
+                                 messageHeight),
+                 theme.popupForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true, true);
+    // Footer: jump hint left, Quick Fix button right.
+    const float footerTop = card.bottom - padding - 24.0f;
+    ctx.drawText("单击行跳转", context_.fonts->uiSmall(),
+                 RectF::FromXYWH(card.left + padding, footerTop, 90.0f, 22.0f),
+                 theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    const char* quickFixLabel = "快速修复";
+    const float buttonWidth =
+        context_.fonts->measureWidth(quickFixLabel, context_.fonts->uiSmall()) + 22.0f;
+    const RectF button =
+        RectF::FromXYWH(card.right - padding - buttonWidth, footerTop, buttonWidth, 22.0f);
+    const bool enabled = context_.onQuickFixRequested != nullptr;
+    ctx.fillRoundedRect(button, 4.0f,
+                        enabled ? (quickFixHovered_ ? WithAlpha(theme.accent, 0.28f)
+                                                    : WithAlpha(theme.accent, 0.16f))
+                                : WithAlpha(theme.popupMutedForeground, 0.10f));
+    ctx.strokeRoundedRect(button, 4.0f, WithAlpha(theme.accent, enabled ? 0.6f : 0.2f), 1.0f);
+    ctx.drawText(quickFixLabel, context_.fonts->uiSmall(), button,
+                 enabled ? theme.accent : theme.popupMutedForeground,
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    if (enabled) quickFixButtonRect_ = button;
 }
 
 // ---------------------------------------------------------------- geometry
@@ -999,7 +1235,7 @@ void EditorViewport::ensureCaretVisible() {
         scrollY_ += (caret.top + lineHeight_ - bottom);
     }
     const float left = bounds_.left + gutterWidth_ + 8.0f;
-    const float right = bounds_.right - kScrollbarSize - 24.0f;
+    const float right = bounds_.right - scrollbarInset() - 24.0f;
     if (caret.left < left) {
         scrollX_ = std::max(0.0f, scrollX_ - (left - caret.left));
     } else if (caret.left > right) {
@@ -1666,19 +1902,36 @@ void EditorViewport::moveCaretPage(int direction, bool select) {
 bool EditorViewport::handleMouseDown(PointF point, int clickCount, bool shift, bool ctrl) {
     (void)ctrl;
     if (!document_ || !bounds_.contains(point)) return false;
-    // Scrollbar interaction.
-    if (point.x >= bounds_.right - kScrollbarSize &&
-        point.y < bounds_.bottom - kScrollbarSize && contentHeight() > bounds_.height()) {
+    // Hover diagnostic card: the Quick Fix affordance is a request only.
+    if (hoverDiagnostic_ >= 0 && !quickFixButtonRect_.empty() &&
+        quickFixButtonRect_.contains(point)) {
+        if (!readOnly_ && hoverDiagnostic_ < static_cast<int>(diagnostics_.size()) &&
+            context_.onQuickFixRequested) {
+            context_.onQuickFixRequested(diagnostics_[static_cast<std::size_t>(hoverDiagnostic_)]);
+        }
+        return true;
+    }
+    // Overlay scrollbars: only a thin hot zone on the very edge captures the
+    // drag so text selection near the right margin keeps working.
+    const float verticalHot = overlayScrollbars_ ? 10.0f : kScrollbarSize;
+    const float horizontalHot = overlayScrollbars_ ? 10.0f : kScrollbarSize;
+    const bool verticalScrollable = contentHeight() > bounds_.height() + 1.0f;
+    const bool horizontalScrollable =
+        !settings_.wordWrap && maxContentWidth() > textAreaWidth() + 1.0f;
+    if (verticalScrollable && point.x >= bounds_.right - verticalHot &&
+        point.y < bounds_.bottom - (overlayScrollbars_ ? 0.0f : kScrollbarSize)) {
         draggingVScroll_ = true;
         scrollDragOrigin_ = point;
         scrollDragStart_ = scrollY_;
+        scrollbarRevealTick_ = ::GetTickCount64();
         return true;
     }
-    if (point.y >= bounds_.bottom - kScrollbarSize &&
+    if (horizontalScrollable && point.y >= bounds_.bottom - horizontalHot &&
         point.x >= bounds_.left + gutterWidth_) {
         draggingHScroll_ = true;
         scrollDragOrigin_ = point;
         scrollDragStart_ = scrollX_;
+        scrollbarRevealTick_ = ::GetTickCount64();
         return true;
     }
     if (point.x < bounds_.left + gutterWidth_) {
@@ -1797,6 +2050,7 @@ bool EditorViewport::handleMouseWheel(PointF point, float delta, bool ctrl) {
     }
     const float lines = delta * 3.0f * static_cast<float>(settings_.scrollSensitivity);
     scrollY_ -= lines * lineHeight_;
+    scrollbarRevealTick_ = ::GetTickCount64();
     clampScroll();
     resetCaretBlink();
     if (context_.onScrollChanged) context_.onScrollChanged();
@@ -1807,9 +2061,8 @@ void EditorViewport::handleMouseLeave() { mouse_.dragging = false; }
 
 CursorShape EditorViewport::cursorAt(PointF point) const {
     if (!bounds_.contains(point)) return CursorShape::Arrow;
-    if (point.x >= bounds_.right - kScrollbarSize || point.y >= bounds_.bottom - kScrollbarSize) {
-        return CursorShape::Arrow;
-    }
+    if (hoverVerticalScrollbar_) return CursorShape::SizeNS;
+    if (hoverHorizontalScrollbar_) return CursorShape::SizeWE;
     return CursorShape::Text;
 }
 
