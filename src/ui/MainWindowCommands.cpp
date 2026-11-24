@@ -3,6 +3,8 @@
 // status bar and dialog helpers for the main window.
 #include "ui/MainWindow.hpp"
 
+#include "ui/SettingsTab.hpp"
+
 #include <commctrl.h>
 #include <commdlg.h>
 #include <windowsx.h>
@@ -415,6 +417,7 @@ void MainWindow::bindCommands() {
     c.bind(Command::StopBuild, [this]() { stopBuild(); });
     c.bind(Command::BuildDebugPreset, [this]() {
         buildDebugPreset_ = true;
+        if (settingsTab_) settingsTab_->setBuildDebugPreset(true);
         customBuildFlags_ = defaultBuildFlags(true);
         if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(customBuildFlags_);
         setTransientMessage("已切换 Debug 预设: " + customBuildFlags_);
@@ -422,6 +425,7 @@ void MainWindow::bindCommands() {
     });
     c.bind(Command::BuildReleasePreset, [this]() {
         buildDebugPreset_ = false;
+        if (settingsTab_) settingsTab_->setBuildDebugPreset(false);
         customBuildFlags_ = defaultBuildFlags(false);
         if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(customBuildFlags_);
         setTransientMessage("已切换 Release 预设: " + customBuildFlags_);
@@ -1942,7 +1946,10 @@ void MainWindow::onEditorContextMenu(PointF clientPoint, bool fromKeyboard) {
     items.push_back(ThemedMenuItem{L"快速修复…", L"Ctrl+.", 7});
     items.push_back(ThemedMenuItem{L"转到定义", L"F12", 8});
     items.push_back(ThemedMenuItem{L"在文件夹中查找…", L"Ctrl+Shift+F", 9});
-    const UINT selected = showThemedMenu(std::move(items), anchor, false);
+    const UINT selected = showThemedMenu(
+        std::move(items), anchor, false,
+        fromKeyboard ? ThemedPopupMenu::OpenTrigger::Keyboard
+                     : ThemedPopupMenu::OpenTrigger::RightClick);
     switch (selected) {
         case 1: commands_.execute(Command::Undo); break;
         case 2: commands_.execute(Command::Redo); break;
@@ -1970,9 +1977,20 @@ void MainWindow::applyHotReloadedSettings() {
     }
     configReloadFailed_ = false;
     services_->settings = AppSettings::FromConfig(*services_->config);
+    // FUNC-R5-04: full live re-apply, including the named theme / code theme /
+    // overlay scrollbars / persisted splitter sizes and the embedded settings tab.
+    const std::string themeName = services_->config->getString("appearance.themeName", "");
+    theme_.setCodeTheme(services_->settings.codeTheme);
+    if (themeName.empty() || !theme_.setThemeByName(themeName)) {
+        theme_.setMode(services_->settings.theme);
+    }
     applyTheme();
     fonts_.updateSettings(services_->settings.editor);
     editor_.setSettings(services_->settings.editor);
+    editor_.setOverlayScrollbars(services_->settings.overlayScrollbars);
+    sidebarWidthDip_ = services_->settings.sidebarWidth;
+    panelHeightDip_ = services_->settings.panelHeight;
+    if (settingsTab_ != nullptr) settingsTab_->setSettings(services_->settings, themeName);
     breadcrumbVisible_ = services_->settings.showBreadcrumb;
     sidebarVisible_ = services_->settings.showFileTree;
     if (sidebarVisible_) ensureFileTreeLoaded();

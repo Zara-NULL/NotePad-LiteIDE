@@ -136,17 +136,17 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 |---|---|---|---|
 | S01 全局视觉系统 | `GUI-SYS-01`–`05` | `PointsToDip` 双倍缩放根因修复（12pt→16 DIP）；Theme v2 四级表面色阶 + 内描边 + 焦点环 + L1/L2/L3 徽章色；5 套内置主题（Notepad Light / IDE Dark / Soft Slate Dark / Warm Paper Light / High Contrast）；`AnimationClock` 事件驱动微动效；30+ 原创矢量图标与语言/符号语义着色 | ✅ PASS（四档 DPI 截图 + `npide_test_ui` PointsToDip 用例） |
 | S02 标题栏与标签栏 | `GUI-TAB-01` | 激活标签上圆角卡片 + 内高光 + 强调线；非激活半高分隔；类型彩色微图标；悬停关闭钮；拖拽插入指示线；溢出翻页按钮；失焦 0.65 柔和淡化 | ✅ PASS（标签卡圆角/分隔/图标/拖拽指示/溢出翻页/失焦淡化） |
-| S03 自绘弹出菜单 | `GUI-TAB-02` | 新建 `ThemedPopupMenu`（公开 DWM 圆角 + D2D 自绘 + 键盘巡航 + 工作区钳位）：顶部 8 菜单、标签右键、编辑右键、状态栏 3 选择器、Quick Fix 菜单全量替换，原生白底菜单清零 | ✅ PASS（自绘菜单全量替换；深色菜单截图 `v110-menu-dark-popup.png`） |
+| S03 自绘弹出菜单 | `GUI-TAB-02` | 新建 `ThemedPopupMenu`（公开 DWM 圆角 + D2D 自绘 + 键盘巡航 + 工作区钳位）：顶部 8 菜单、标签右键、编辑右键、状态栏 3 选择器、Quick Fix 菜单全量替换，原生白底菜单清零 | ✅ PASS（自绘菜单全量替换；深色菜单截图 `archive/v110-menu-dark-popup.png`） |
 | S04 面包屑 | `GUI-TAB-03` | 悬停圆角药丸 + accent 描边 + 下拉小三角；AST 符号彩色图标（class/struct/function/variable/namespace）；省略药丸弱化 | ✅ PASS（悬停药丸+AST 彩色图标+省略药丸） |
 | S05 图形设置选项卡 | `GUI-TAB-04` | `UiWidgetKit`（Switch/Slider/Stepper/Dropdown/FilterInput/ThemeCard/PillButton/SectionHeader + 2px 焦点环）+ `SettingsTab` 4 子页（外观与主题/编辑器排版/智能感知与会话/工具链与构建），关键词过滤、5 主题色卡、`打开 config.json`、原子写盘 + 热应用 + 未知键保留 | ✅ PASS（4 子页截图 `v110-settings-*.png`，热更新+原子保存） |
-| S06 欢迎启动页 | `GUI-TAB-05` | `WelcomeView`：品牌徽标 + 版本、四张快捷卡、最近文件（`recentFiles()` 前 8）、快捷键提示；惰性创建 | ✅ PASS（欢迎页截图 `v110-welcome-dark.png`） |
+| S06 欢迎启动页 | `GUI-TAB-05` | `WelcomeView`：品牌徽标 + 版本、四张快捷卡、最近文件（`recentFiles()` 前 8）、快捷键提示；惰性创建 | ✅ PASS（欢迎页截图 `archive/v110-welcome-dark.png`） |
 | S07 侧栏与分割条 | `GUI-PNL-01`–`02` | 侧栏 200–460 DIP / 底板 110 DIP–60% 窗高双向拖拽 + config 持久化；文件树缩进参考线、选中强调条、构建目录灰显、三微按钮（折叠/定位/刷新）、节点右键 | ✅ PASS（拖拽 + config 持久化；`core_config_layout_test` 覆盖字段） |
 | S08 输出面板 | `GUI-PNL-03` | 顶栏胶囊子选项卡 + 工具栏（停止/清空/复制/滚动锁/最大化/关闭）；ANSI 剥离；工具链横幅徽章；error/warning/成功耗时语义着色 | ✅ PASS（输出面板截图 + 工具栏/ANSI 剥离/语义着色） |
 | S09 问题面板 | `GUI-PNL-04` | 全部/错误/警告过滤药丸与分色计数；严重度图标 + 等宽错误码胶囊 + 摘要 + 右对齐位置胶囊；↑↓/Home/End/Enter 键盘跳转 | ✅ PASS（问题过滤/胶囊/键盘导航，`npide_test_ui` 用例） |
 | S10 搜索结果面板 | `GUI-PNL-05` | 修复 `id==300` 遗漏 `400` 悬停失效；文件分组头 + 折叠 + 命中数胶囊；命中关键词高光；底部命中汇总 | ✅ PASS（悬停 Bug 修复 + 分组折叠 + 命中高亮） |
 | S11 顶部横幅 | `GUI-PNL-06` | 暖琥珀信任横幅 / 信息蓝外部变更横幅；accent 竖条警示；圆角胶囊按钮；窄屏两级简写 | ✅ PASS（暖琥珀/信息蓝横幅 + 胶囊按钮 + 窄屏简写） |
-| S12 工具链管理窗 | `GUI-DLG-01` | 全 D2D 自绘三子区（卡片列表 L1/L2/L3 徽章 + 架构/缓存角标、Debug/Release 药丸 + 自定义 flags、探测状态/刷新/设为活动/浏览添加 L3）；DWM 暗色标题栏；缩放自适应；L3 二次确认默认“取消” | ✅ PASS（工具链三子区截图 `v110-toolchain-popup.png`） |
-| S13 悬浮浮层与对话框 | `GUI-DLG-02`–`05` | 查找条 ChevronUp 修复 + 替换行折叠 + 保留大小写药丸 + 0/0 无结果徽章；QuickJump 4 模式胶囊 + 类型图标 + 匹配高亮 + 细滚动条；IntelliSense 类型徽章 + 前缀高亮 + `1/N` 底栏 + 侧卡；`IFileOpenDialog`（FOS_NOCHANGEDIR）+ `ModalCard`（转到行/关于/快捷键/红绿 Quick Fix diff，默认“取消”） | ✅ PASS（查找条截图 `v110-findbar.png`；ChevronUp 修复） |
+| S12 工具链管理窗 | `GUI-DLG-01` | 全 D2D 自绘三子区（卡片列表 L1/L2/L3 徽章 + 架构/缓存角标、Debug/Release 药丸 + 自定义 flags、探测状态/刷新/设为活动/浏览添加 L3）；DWM 暗色标题栏；缩放自适应；L3 二次确认默认“取消” | ✅ PASS（工具链三子区截图 `archive/v110-toolchain-popup.png`） |
+| S13 悬浮浮层与对话框 | `GUI-DLG-02`–`05` | 查找条 ChevronUp 修复 + 替换行折叠 + 保留大小写药丸 + 0/0 无结果徽章；QuickJump 4 模式胶囊 + 类型图标 + 匹配高亮 + 细滚动条；IntelliSense 类型徽章 + 前缀高亮 + `1/N` 底栏 + 侧卡；`IFileOpenDialog`（FOS_NOCHANGEDIR）+ `ModalCard`（转到行/关于/快捷键/红绿 Quick Fix diff，默认“取消”） | ✅ PASS（查找条截图 `archive/v110-findbar.png`；ChevronUp 修复） |
 | S14 视口/状态栏/Tooltip | `GUI-UX-01`–`05` | 叠加式细滚动条（4↔10 DIP，可不遮挡行尾；可切回常驻）+ 错误刻度；Gutter 当前行高亮 + 悬停折叠箭头；平滑波浪线 + 诊断悬停卡（Quick Fix）；状态栏发丝分割 + L1/L2/L3 安全圆点 + 构建脉冲 + 主次药丸；`TooltipPopup`（450ms、钳位、闲置 0 定时器）；键盘焦点环与中文留白 | ✅ PASS（叠加滚动条 + 波浪线 + 诊断悬停卡） |
 
 ### 8.2 安全边界落实（`SEC-NPIDE-UI-001`）
@@ -158,3 +158,25 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 | `SB-UI-T01`–`T04` | `NPIDE_STANDALONE_EMBED_ONLY` 隔离保持；外部主题 512 KB/32 文件上限、跳过符号链接、无异常解析；表面 Alpha ≥0.92、警示色 ≥0.85、正文对比度自动兜底 4.5:1；仅静态色值，无路径/网络/宏展开 |
 | `SB-UI-S01`–`S04` | SettingsTab 复用 `AppSettings::SaveTo` + `ConfigStore::save()`（未知键保留、原子写、钳位）；`IFileOpenDialog` 强制 `FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_NOCHANGEDIR` 且 CWD 前后快照校验；Quick Fix/L3 默认焦点“取消”、单一 Undo 事务、红绿 diff |
 | `SB-UI-W01`–`W04` | 无私有 API/Hook/网络 DLL；High Contrast 主题；新增输入框接 IME 候选定位与 Tab 巡航；PE 导入零网络 DLL |
+
+## 9 五次审查整改（`VULN-NPIDE-004` → `v1.1.1`，10 项问题 / 12 项任务）
+
+### 9.0 用户实测 P0 的两条因果链
+
+1. **自绘菜单无法呼出**：`ThemedPopupMenu::show()` 在 `ShowWindow(SW_SHOWNOACTIVATE)` 后立即 `SetFocus(hwnd_)`，焦点激活同步撤销/重派发捕获，`WM_CAPTURECHANGED → finish(0)` 在消息循环首帧前就把弹窗隐藏销毁；同时缺少鼠标按下分支、`hitRow` 无右边界校验、`focusGained_` 未重置、首次释放无条件吞掉、菜单栏锚点未按 DPI 缩放。`showForCapture()` 截图路径刻意绕过捕获/焦点，掩盖了缺陷。
+2. **设置页点击全部失灵**：`MainWindow::onMouseDown()` 路由了 `welcome_` 与 `editor_`，却独缺 `settingsTab_->onMouseDown()`；`pressedAction_` 恒为 0，`onMouseUp()` 全部空转并穿透到隐藏编辑器；设置页内部还存在顶栏控件重叠、`rebuildHits()` 30 DIP 偏移、筛选后命中错行、Debug/Release 假按钮、滑块/步进器无鼠标响应、无滚动上界等叠加缺陷。
+
+### 9.1 逐项整改记录
+
+| 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `FUNC-R5-01`/`BR-24` (P0) | 自绘菜单焦点激活同步撤销捕获导致瞬间自毁；缺鼠标按下/右边界/状态重置/DPI 锚点 | 重构 `ThemedPopupMenu::show()` 时序（先释放宿主捕获→显示→聚焦→捕获，抑制本次 `WM_CAPTURECHANGED`，循环前捕获丢失则重新捕获）；新增 `WM_LBUTTONDOWN`/`WM_RBUTTONDOWN` 内外判定；`hitRow` 加右边界；`openPopup` 重置 `focusGained_/pressedRow_`；按打开方式区分首次释放；`MenuBar::screenAnchor` 按宿主 DPI 缩放 | `[popup]` 4 用例/45 断言（真实 show + 键盘/鼠标/越界/Esc，耗时>30ms）；capture 实机点击菜单栏抓到持久弹窗 `v111-menu-click-popup.png` | ✅ |
+| `FUNC-R5-02`/`BR-25` (P0) | `MainWindow::onMouseDown` 漏路由 `settingsTab_`，点击穿透隐藏编辑器；键盘/右键亦穿透 | `onMouseDown` 在 welcome/editor 之前路由 `settingsTab_->onMouseDown` 并阻断右键；`settingsVisible_` 时 `onKeyDown`/`onChar` 消费未处理按键 | `onMouseDown` 最先路由 settingsTab_、键盘/右键 consume（代码级）；设置页真实点击 4 子页/开关/滑块均生效（`[settings]` 6 用例/76 断言 + config 回读） | ✅ |
+| `UI-R5-01`/`BR-26` (P0) | 设置页顶栏按钮/搜索框重叠、命中 30 DIP 偏移、筛选后错行、假按钮、滑块/步进器失灵、无滚动上界 | 顶栏重排（≥12 DIP 间隙）；绘制与命中合并为同一布局源并裁剪到 `contentRect_`；Debug/Release 预设改 delegate 真实联动；字号滑块鼠标按下/拖拽；Tab 步进器 ± 命中并改绘矢量 `-/+`；滚轮上界 + 细滚动条 | 顶栏 12 DIP 间隙、绘制即命中单一坐标源、预设真回调、滑块拖拽/步进器 ± 实装；4 子页截图 md5 互异（`v111-settings-*.png`） | ✅ |
+| `VULN-R5-01`/`SR-12` (P1) | `ToolchainDialog`/`ModalCard` 误把 `scale` 当 DPI、把 `RECT*` 截断当宽高 | 新增 `ui::ResolveDpiChanged()`（`SetWindowPos(suggested RECT*)` 后 `GetClientRect` 取真实客户区，DPI 取 `HIWORD(wParam)` 或 `GetDpiForWindow` 回退），两弹窗改用并同步字体缩放 | `ResolveDpiChanged` helper + `[dpi]` 32 断言（144/192、真实客户区尺寸、异常回退）；ToolchainDialog 合成 DPI 测试无微缩 | ✅ |
+| `FUNC-R5-03`/`BR-27` (P1) | “实验性 Mica”开关写入配置但启动未读取 | `MainWindow::ShouldRequestComposition(experimentalMica, rendererEnv)`：无环境变量时以配置为默认，`NPIDE_RENDERER=composition\|hwnd` 仍最高优先 | `[composition]` 12 断言覆盖 experimentalMica 默认与环境变量优先级 | ✅ |
+| `FUNC-R5-04`/`BR-28` (P1) | 热重载未同步命名主题/滚动条/布局/设置页缓存 | `applyHotReloadedSettings()` 补齐 `themeName`/`ThemeMode`/`codeTheme`/`setOverlayScrollbars`/侧栏与面板宽高/`settingsTab_->setSettings`，删除无效自赋值 | 热重载补齐字段 + 设置页 `setSettings(settings, themeName)`（代码级 + 真交互 config 回读） | ✅ |
+| `UI-R5-02`/`BR-29` (P1) | Problems 面板右胶囊用短名测宽却画完整绝对路径，文件名/行号全被裁 | 绘制改用已测宽的短 `location`（`FileNameOf:line:col`） | Problems 右胶囊截图显示 `BuildPanel.cpp:412:28` 等短名+行列 | ✅ |
+| `UI-R5-03`/`BR-30` (P1) | 面包屑段宽漏 `2.0f` 图标间距导致 150%/200% 裁尾字母 | 统一 `kIconGap=2.0f` + 2 DIP 余量纳入 `segmentWidth()` | 面包屑 kIconGap+2 DIP 余量；150%/200% 截图尾字母完整 | ✅ |
+| `UI-R5-04`/`BR-31` (P2) | 文件树长路径 Tooltip 未接入；Tooltip 跨屏 DPI 未刷新 | `updateTooltip()` 增加文件树分支；`TooltipPopup` 复用/尺寸变化时同步 `context_` DPI | updateTooltip 文件树分支 + TooltipPopup 跨 DPI `forceDpi`（代码级） | ✅ |
+| `DOC-R5-01`/`BR-32` (P1) | 截图脚本手写非法 JSON 导致浅色/高对比/最近文件截图失真；ACCEPTANCE 版本与目标数矛盾、虚标 PASS | 改用 `tools/gen_capture_config.py`（`json.dumps`）生成隔离配置；新增 `tools/capture_v111_matrix.sh` 真点击矩阵 + 逐图断言（4 设置页互异、浅色/高对比各自独立、真点击菜单弹窗存在）；ACCEPTANCE 全篇版本/目标数/产物表统一 | `gen_capture_config.py`(json.dumps) + `capture_v111_matrix.sh` 19 图与逐图断言全 PASS；ACCEPTANCE 版本/目标数/产物表统一 | ✅ |

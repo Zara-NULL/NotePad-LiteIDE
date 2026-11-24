@@ -1,6 +1,6 @@
 # NotePad-LiteIDE 性能基准记录
 
-文档编号：`BENCH-NPIDE-001` · 日期：2026-11-23 · 版本：`v1.1.0`（GUI 美化专项）
+文档编号：`BENCH-NPIDE-001` · 日期：2026-11-23 · 版本：`v1.1.1`（GUI 美化 + 五次审查交互修复）
 宿主机：Windows 11 `10.0.26200` / Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / 32 GB
 构建：`windows-x64-release`（`/MT /O2 /GL /LTCG`，VS 2026 MSVC 14.51）
 
@@ -17,6 +17,7 @@ v1.0.1 默认渲染器为 **HWND 渲染**（`NPIDE_RENDERER` 未设置）；Dire
 | 1–3 | composition（opt-in） | 214–244 ms | 50.2–51.0 MB | 6.0–6.6 MB | 57.7–59.2 MB |
 | v1.0.3 打包产物 | hwnd（默认） | **61.1 ms** | 38.7 MB | **17.1 MB** | 31.2 MB |
 | v1.1.0 GUI 美化版 Release | hwnd（默认） | **78.7–99.7 ms** | 39.6–40.1 MB | **17.6–18.1 MB** | 27.5–32.2 MB |
+| v1.1.1 交互修复版 Release | hwnd（默认） | **69.5–86.7 ms** | 39.3–40.1 MB | **17.9–18.7 MB** | 28.6–35.2 MB |
 
 外部探针建议在空闲 6 s 后采样（应用在首帧后约 3.5 s 空闲时修剪一次工作集）。
 

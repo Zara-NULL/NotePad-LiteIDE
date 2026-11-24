@@ -69,6 +69,12 @@ public:
     int run(int showCommand);
     HWND hwnd() const { return hwnd_; }
 
+    // FUNC-R5-03: composition decision helper (public for unit tests).
+    // NPIDE_RENDERER override wins; otherwise the experimental Mica setting is
+    // the product default (v1.1.1).
+    static bool ShouldRequestComposition(bool experimentalMica,
+                                         const wchar_t* rendererEnvOverride);
+
 private:
     struct TabState {
         std::shared_ptr<TextDocument> document;
@@ -319,7 +325,9 @@ private:
     // popup menus (UI-R4-01).
     POINT statusRegionAnchor(int region) const;
     // Shows the theme-drawn popup and returns the selected item id (0 = cancel).
-    UINT showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenAnchor, bool above);
+    UINT showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenAnchor, bool above,
+                        ThemedPopupMenu::OpenTrigger trigger =
+                            ThemedPopupMenu::OpenTrigger::Keyboard);
     // v1.1.0 U4.3: hover tooltip target for the current mouse position (tab full
     // path, breadcrumb symbol/ellipsis, status-bar segment detail + toolchain).
     void updateTooltip(PointF point);

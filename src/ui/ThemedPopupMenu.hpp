@@ -38,12 +38,19 @@ public:
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
     bool initialized() const { return fonts_ != nullptr && theme_ != nullptr; }
+    // True while show() owns the nested loop (used to protect the owner from
+    // releasing the popup's capture for synthetic/replayed button messages).
+    bool isOpen() const { return running_; }
+
+    // How the menu was opened (FUNC-R5-01): the closing release of the opening
+    // gesture must not be treated as an item click.
+    enum class OpenTrigger { LeftClick, RightClick, Keyboard };
 
     // Shows the menu modally (nested message loop) anchored at `screenAnchor`
     // (physical pixels). `alignBottom` places the menu above the anchor.
     // Returns the selected item id, or 0 when dismissed (Esc/outside click).
     UINT show(HWND owner, std::vector<ThemedMenuItem> items, POINT screenAnchor,
-              bool alignBottom);
+              bool alignBottom, OpenTrigger trigger = OpenTrigger::Keyboard);
 
     // DEBUG / SCREENSHOT ONLY (`--menu-capture N`): identical window creation,
     // placement and theme painting as show(), but no nested message loop, no
@@ -79,8 +86,11 @@ private:
     UINT result_ = 0;
     bool running_ = false;
     bool classRegistered_ = false;
-    bool ignoreFirstRelease_ = false;
+    bool ignoreLeftRelease_ = false;
+    bool ignoreRightRelease_ = false;
+    bool suppressCaptureLost_ = false;
     bool focusGained_ = false;
+    int pressedRow_ = -1;
     float widthDip_ = 180.0f;
     float heightDip_ = 0.0f;
     POINT originPx_{};

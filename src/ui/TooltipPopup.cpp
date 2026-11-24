@@ -134,6 +134,7 @@ void TooltipPopup::showNow() {
                  kPaddingYDip * 2.0f;
     dpi_ = ::GetDpiForWindow(owner_);
     if (dpi_ == 0) dpi_ = 96;
+    if (contextReady_) context_.forceDpi(dpi_);  // cross-monitor DPI refresh
     layoutAndPlace();
     if (hwnd_ != nullptr) {
         ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
@@ -166,6 +167,7 @@ void TooltipPopup::layoutAndPlace() {
     // The popup window is reused across targets, so the render target must follow
     // every resize or the next tooltip would paint at the previous pixel size.
     if (contextReady_) {
+        context_.forceDpi(dpi_);
         context_.onSize(static_cast<UINT>(widthPx), static_cast<UINT>(heightPx));
     }
     if (visible_) ::InvalidateRect(hwnd_, nullptr, FALSE);

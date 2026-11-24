@@ -118,10 +118,19 @@ void UiWidgetKit::drawStepper(D2DContext& context, const RectF& rect, std::wstri
     const RectF right = stepperRight(rect);
     if (hoverLeft) context.fillRoundedRect(left.inset(1.0f), kCornerSmall, theme.controlHoverBackground);
     if (hoverRight) context.fillRoundedRect(right.inset(1.0f), kCornerSmall, theme.controlHoverBackground);
-    if (icons_ != nullptr) {
-        icons_->draw(context, IconId::ChevronRight, left.inset(7.0f), theme.panelMutedForeground);
-        icons_->draw(context, IconId::ChevronUp, right.inset(7.0f), theme.panelMutedForeground);
-    }
+    // UI-R5-01: draw real "-" and "+" vector glyphs instead of misusing the
+    // ChevronRight / ChevronUp navigation arrows.
+    const D2D1_COLOR_F glyphColor = theme.panelForeground;
+    const float centerY = rect.center().y;
+    const float half = 5.0f;
+    const float leftCenterX = left.center().x;
+    const float rightCenterX = right.center().x;
+    context.drawLine({leftCenterX - half, centerY}, {leftCenterX + half, centerY}, glyphColor,
+                     1.6f);
+    context.drawLine({rightCenterX - half, centerY}, {rightCenterX + half, centerY}, glyphColor,
+                     1.6f);
+    context.drawLine({rightCenterX, centerY - half}, {rightCenterX, centerY + half}, glyphColor,
+                     1.6f);
     context.drawText(value, fonts_->uiSmall(), rect, theme.panelForeground,
                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
 }

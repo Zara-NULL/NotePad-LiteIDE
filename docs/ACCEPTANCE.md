@@ -1,6 +1,6 @@
 # NotePad-LiteIDE 验收记录
 
-文档编号：`ACC-NPIDE-001` · 版本：`v1.1.0`（GUI 美化与体验优化专项） · 实测日期：2026-11-23
+文档编号：`ACC-NPIDE-001` · 版本：`v1.1.1`（GUI 美化 + 五次审查交互修复版） · 实测日期：2026-11-23
 基线文档：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
 整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）
 
@@ -13,11 +13,11 @@
 
 | 维度 | 结论 |
 |---|---|
-| Release 产品形态 | v1.1.0 实测启动 **78.7–99.7 ms**、空闲工作集 **17.6–18.1 MB**、私有内存 **27.5–32.2 MB**（门槛 <150 ms / <30 MB） |
+| Release 产品形态 | v1.1.1 实测启动 **69.5–86.7 ms**、空闲工作集 **17.9–18.7 MB**、私有内存 **28.6–35.2 MB**（门槛 <150 ms / <30 MB） |
 | 真 Mica（DirectComposition） | 已实现，`NPIDE_RENDERER=composition` 显式启用（启动约 214–244 ms / 私有约 58 MB，故非默认） |
-| 测试 | Debug / Release / ASan 三配置 **8/8 测试目标 100% 通过**，共 319 个用例、约 170 万条断言（证据：`docs/evidence/archive/v103_ctest_*.log`） |
+| 测试 | Debug / Release / ASan 三配置 **9/9 测试目标 100% 通过**（含 `npide_test_ui`），约 326 个用例、170 万条断言（证据：`docs/evidence/v111_ctest_*.log`） |
 | 安全 | 8 项漏洞全部修复并有自动化回归；Fuzz 14.1 万轮 ASan 0 报告；`SV-03/11/12` 自动化 |
-| 双产物 | v1.1.0 独立构建：standalone `d7d7911c…` / portable `f811916d…`（SHA256 不同）、PE 审计 PASS、VERSIONINFO 1.1.0.0（`dist/PACKAGING-SUMMARY.txt`） |
+| 双产物 | v1.1.1 独立构建：standalone `772dbb70…` / portable `d4ba98ed…`（SHA256 不同）、PE 审计 PASS、VERSIONINFO 1.1.1.0（`dist/PACKAGING-SUMMARY.txt`） |
 | 交付卫生 | `tools/clean_workspace.ps1` + 交付前净化；`dist/` 含双产物 zip、SHA256、PE 报告 |
 
 ## 1 首期审查整改回归矩阵（`RAC-01` ~ `RAC-14`）
@@ -46,7 +46,7 @@
 | `RAC-15` | `UI-NEW-01`/`BR-12` | 工作区模式多层子目录截屏 `archive/v103-workspace.png`：根节点与 `.git/_logs/build/cmake/dist/docs/resources/samples/src/tests/third_party/tools/.gitignore` 全部名称完整清晰、垂直居中、逐行对齐 | ✅ PASS（`RectF::FromXYWH` 修复 + 长名省略号） |
 | `RAC-16` | `UI-NEW-02`/`BR-13` | 125%（`archive/v103-workspace.png`/`archive/v103-single-file.png`）与 200%（`archive/v103-dpi200.png`）：盾牌/错误圆点与文字间距 ≥4 DIP 零叠压；工具链超宽显示 `…`（125%：`MSVC 19.51.36260 x64 (VS 2…`；200%：`MSV…`）且与运行/编译按钮间距正常 | ✅ PASS（`drawTextEllipsis` + `drawLeft` 偏移） |
 | `RAC-17` | `VULN-NEW-01`/`SR-09` | `--self-test-single-instance` 连跑 3 次 ×20 轮：stop_max 0.67–0.94 ms（<1 ms）、uaf=0、paths=40；`StopServer` 持锁 `CancelIoEx` 消除句柄复用竞态；三配置 CTest（含 ASan）全绿 | ✅ PASS |
-| `RAC-18` | `DOC-NEW-01`/`BR-14` | Debug / Release / ASan 三配置 8/8 测试目标 100% 通过；`docs/screenshots/` 仅保留 `v103-*` 洁净新图（缺陷旧图 `ui-smoke-01.png` 与含空白文件树/硬截断的 `v101-*` 均已移除）；`dist/` 重签 v1.0.2 双形态独立包、PE 全 PASS、`SHA256SUMS.txt` 更新 | ✅ PASS |
+| `RAC-18` | `DOC-NEW-01`/`BR-14` | （v1.0.2 历史里程碑；自 v1.1.0 起目标数为 9/9）Debug / Release / ASan 三配置 8/8 测试目标 100% 通过；`docs/screenshots/` 仅保留 `v103-*` 洁净新图（缺陷旧图 `ui-smoke-01.png` 与含空白文件树/硬截断的 `v101-*` 均已移除）；`dist/` 重签 v1.0.2 双形态独立包、PE 全 PASS、`SHA256SUMS.txt` 更新 | ✅ PASS |
 
 ## 1.2 四次审查回归矩阵（`RAC-19` ~ `RAC-25`）
 
@@ -58,24 +58,36 @@
 | `RAC-22` | `FUNC-R4-03`/`04`、`BR-17`/`18` | 手动浏览改走 `BuildManager::addManualToolchain`（`manuallyApproved=true`）；`toolchain.activeId`/`manualPaths` 持久化并在 `--self-test-config-lifecycle` 往返通过；预设按 MSVC/GCC 家族 Debug/Release 生成并透传（代码级 + 自检）；`--profile msvc --smoke` rc=0 | ✅ PASS（真实 L3 编译器点选建议人工走查） |
 | `RAC-23` | `FUNC-R4-05`/`BR-19` | 无 `portable.flag` 传 `--portable`：日志 `config directory degraded: cli-forced-portable`，配置/日志落 `exeDir/userdata`（E2E 实测）；`--profile msvc` 启动 rc=0 并回显状态 | ✅ PASS |
 | `RAC-24` | `UI-R4-01`~`03`/`BR-20`~`22` | 状态栏锚点改 `StatusBar::regionRect` 左缘 DIP→ClientToScreen→工作区钳位；面包屑 `buildPathPopupItems(pathIndex)` 逐层映射、目录项走打开/切换工作区（`openFolder`）；`closeTab` 调 `unwatchFile`、`SaveAll` 跳过只读并汇总（代码级 + 监听单测 + 截图核验） | ✅ PASS |
-| `RAC-25` | `DOC-R4-01`/`BR-23` | `--print-version`/`--print-help`/关于均输出 `1.0.3`；三配置 8/8 全绿；`docs/screenshots/v103-{workspace,single-file,dpi150,dpi200,settings}.png` 五图就绪；双产物 `4a0be6d6…`/`065ade15…` 独立、PE 全 PASS、VERSIONINFO 1.0.3.0 | ✅ PASS |
+| `RAC-25` | `DOC-R4-01`/`BR-23` | （v1.0.3 历史里程碑；自 v1.1.0 起为 9/9）`--print-version`/`--print-help`/关于均输出 `1.0.3`；三配置 8/8 全绿；`docs/screenshots/v103-{workspace,single-file,dpi150,dpi200,settings}.png` 五图就绪；双产物 `4a0be6d6…`/`065ade15…` 独立、PE 全 PASS、VERSIONINFO 1.0.3.0 | ✅ PASS |
 
 ## 1.3 GUI 美化专项验收矩阵（`GUI-AC-01` ~ `GUI-AC-12`）
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
 |---|---|---|---|
-| `GUI-AC-01` | `GUI-SYS-01`/`GUI-NFR-04` | `PointsToDip` 双倍缩放根因修复；100/125/150/200 四档实机截图（`v110-workspace-dark.png`、`v110-dpi150.png`、`v110-dpi200.png`）文字/按钮/菜单/状态栏留白 ≥4 DIP，无溢字 | ✅ PASS |
+| `GUI-AC-01` | `GUI-SYS-01`/`GUI-NFR-04` | `PointsToDip` 双倍缩放根因修复；100/125/150/200 四档实机截图（`archive/v110-workspace-dark.png`、`archive/v110-dpi150.png`、`archive/v110-dpi200.png`）文字/按钮/菜单/状态栏留白 ≥4 DIP，无溢字 | ✅ PASS |
 | `GUI-AC-02` | `GUI-SYS-02`–`05` | 5 套内置主题截图（Soft Slate Dark / Warm Paper Light / High Contrast + 浅/暗基线）；主题 JSON v2 解析/Alpha 钳位/对比度兜底单测；`AnimationClock` 收敛即 KillTimer（代码级 + 自检） | ✅ PASS |
 | `GUI-AC-03` | `GUI-TAB-01`–`02` | 自绘 `ThemedPopupMenu` 全量替换：顶部 8 菜单/标签右键/编辑右键/状态栏 3 选择器/Quick Fix；深色菜单截图 `v110-menu-dark(-popup).png`，`TrackPopupMenu` 在 src 清零 | ✅ PASS |
-| `GUI-AC-04` | `GUI-TAB-03`–`05` | 欢迎页 `v110-welcome-dark.png`；设置 4 子页 `v110-settings-{appearance,editor,intel,toolchain}.png`（主题色卡/字号滑块/开关/JSON 直达），任意修改即时原子写盘并热应用 | ✅ PASS |
-| `GUI-AC-05` | `GUI-PNL-01`–`02` | 侧栏 200–460 DIP / 底板 110–60% 拖拽 + config 持久化；文件树截图 `v110-workspace-dark.png`（缩进线/强调条/构建目录灰显/三快捷按钮/右键菜单回调） | ✅ PASS（拖拽尺寸持久化为代码级+配置字段回归） |
+| `GUI-AC-04` | `GUI-TAB-03`–`05` | 欢迎页 `archive/v110-welcome-dark.png`；设置 4 子页 `v110-settings-{appearance,editor,intel,toolchain}.png`（主题色卡/字号滑块/开关/JSON 直达），任意修改即时原子写盘并热应用 | ✅ PASS |
+| `GUI-AC-05` | `GUI-PNL-01`–`02` | 侧栏 200–460 DIP / 底板 110–60% 拖拽 + config 持久化；文件树截图 `archive/v110-workspace-dark.png`（缩进线/强调条/构建目录灰显/三快捷按钮/右键菜单回调） | ✅ PASS（拖拽尺寸持久化为代码级+配置字段回归） |
 | `GUI-AC-06` | `GUI-PNL-03`–`05` | 输出/问题/搜索结果三子选项卡截图 `v110-panel-{output,problems,search}.png`；搜索悬停 400 修复、过滤药丸、错误码胶囊、命中高亮与汇总 | ✅ PASS |
 | `GUI-AC-07` | `GUI-PNL-06` | 信任横幅暖琥珀 + accent 竖条；外部变更信息蓝 + 胶囊按钮，窄屏两级简写（（临时截图，交付目录不保留）、截图版） | ✅ PASS（外部变更横幅为调试触发截图） |
-| `GUI-AC-08` | `GUI-DLG-01` | 工具链管理器全 D2D 三子区 `v110-toolchain-popup.png`：卡片列表 L1/L2/L3 徽章/架构/活动态、Debug/Release 药丸 + flags、探测状态/刷新/设为活动/浏览添加 L3 | ✅ PASS |
-| `GUI-AC-09` | `GUI-DLG-02`–`05` | 查找条 ChevronUp 修复+替换折叠+药丸截图 `v110-findbar.png`；QuickJump 4 模式/IntelliSense 徽章/`1/N` 底栏/IFileOpenDialog(`FOS_NOCHANGEDIR`)/ModalCard（转到行/关于/快捷键/红绿 QuickFix diff，默认“取消”） | ✅ PASS（部分为组件自测 + 代码级，建议人工走查一次） |
+| `GUI-AC-08` | `GUI-DLG-01` | 工具链管理器全 D2D 三子区 `archive/v110-toolchain-popup.png`：卡片列表 L1/L2/L3 徽章/架构/活动态、Debug/Release 药丸 + flags、探测状态/刷新/设为活动/浏览添加 L3 | ✅ PASS |
+| `GUI-AC-09` | `GUI-DLG-02`–`05` | 查找条 ChevronUp 修复+替换折叠+药丸截图 `archive/v110-findbar.png`；QuickJump 4 模式/IntelliSense 徽章/`1/N` 底栏/IFileOpenDialog(`FOS_NOCHANGEDIR`)/ModalCard（转到行/关于/快捷键/红绿 QuickFix diff，默认“取消”） | ✅ PASS（部分为组件自测 + 代码级，建议人工走查一次） |
 | `GUI-AC-10` | `GUI-UX-01`–`05` | 叠加细滚动条（4↔10 DIP、不遮挡行尾）、波浪线/诊断悬停卡、状态栏 L1/L2/L3 圆点 + 构建脉冲 + 主次药丸、TooltipPopup（450ms/钳位/闲置 0 定时器）、焦点环与中文留白 | ✅ PASS |
 | `GUI-AC-11` | `GUI-NFR-01`–`03` | Release 3 次 `--benchmark`：启动 99.69/81.67/78.65 ms（<150）、空闲工作集 17.55/18.13/17.94 MB（<30）；纯原生实现、无 WebView/Qt/网络 DLL、闲置定时器归零（`needsAnimation` 控制） | ✅ PASS |
-| `GUI-AC-12` | 全部 14 域 | Debug/Release/ASan 三配置 **9/9 测试目标 100% 通过**（含新增 `npide_test_ui`）；`v1.1.0` 双产物独立包 + PE 审计 PASS + 版本资源 1.1.0.0（`dist/PACKAGING-SUMMARY.txt`） | ✅ PASS |
+| `GUI-AC-12` | 全部 14 域 | Debug/Release/ASan 三配置 **9/9 测试目标 100% 通过**（含新增 `npide_test_ui`）；`v1.1.1` 双产物独立包 + PE 审计 PASS + 版本资源 1.1.1.0（`dist/PACKAGING-SUMMARY.txt`） | ✅ PASS |
+
+## 1.4 五次审查回归矩阵（`RAC-26` ~ `RAC-32`）
+
+| 编号 | 关联 | 验收场景与实测 | 结论 |
+|---|---|---|---|
+| `RAC-26` | `FUNC-R5-01`/`BR-24` | 真实 `ThemedPopupMenu::show()` 路径：`npide_test_ui` `[popup]` 4 用例/45 断言（键盘选中跳过 separator、Esc、真实鼠标行点击、右外越界点击）全通过且 show 耗时 >30ms（不再循环前自毁）；capture `--click "24,54"` 实机点击「文件」菜单抓到 300×559 持久弹窗（`v111-menu-click-popup.png`）；150%/200% DPI 截图锚点正常 | ✅ PASS |
+| `RAC-27` | `FUNC-R5-02`/`UI-R5-01` | 设置页真实输入路径：`[settings]` 6 用例/76 断言（4 子页 nav 切换、Mica/叠加滚动条开关、Tab 步进器 ± 与 1–16 钳位、筛选命中、滑块拖拽 8–28、打开 config.json、滚轮上界）；capture 真实点击生成 4 张互异子页截图（md5 全不同）；MainWindow 路由代码级（`onMouseDown` 最先路由 + 键盘 consume） | ✅ PASS（MainWindow 全窗级 E2E 建议人工走查） |
+| `RAC-28` | `VULN-R5-01`/`SR-12` | `[dpi]` 1 用例/32 断言：合成 `WM_DPICHANGED`(144/192 + 栈上 `RECT*`) 下 `dpi==144/192`（≠1.5/2.0）、宽高等于 `GetClientRect` 真实像素（0<尺寸<10000）；空 hwnd/伪 pointer-bits/0 DPI 安全回退；ToolchainDialog 实测 1025×700 无微缩 | ✅ PASS |
+| `RAC-29` | `FUNC-R5-03`/`04`、`BR-27`/`28` | `[composition]` 1 用例/12 断言：`ShouldRequestComposition` 中 `experimentalMica` 默认与 `NPIDE_RENDERER=composition\|hwnd` 最高优先语义；热重载补齐 themeName/mode/codeTheme/overlayScrollbars/侧栏底板宽高/设置页缓存（代码级 + 真交互回读 config 断言） | ✅ PASS（真 Mica 启动需支持 DirectComposition 的实机环境） |
+| `RAC-30` | `UI-R5-02`~`04`、`BR-29`~`31` | Problems 面板右胶囊截图显示 `BuildPanel.cpp:412:28` 等短名+行列（`v111-panel-problems.png`）；150%/200% 面包屑尾字母完整（`v111-dpi150/200.png`）；文件树 Tooltip 接入与跨屏 DPI 刷新（代码级） | ✅ PASS |
+| `RAC-31` | `DOC-R5-01`/`BR-32` | `tools/capture_v111_matrix.sh` + `gen_capture_config.py`（`json.dumps` 合法配置）生成 19 张截图；脚本断言：**4 个设置子页 md5 互异、浅色/高对比与深色互异、真实点击菜单弹窗存在、欢迎/DPI 图非空** 全部 PASS；ACCEPTANCE 版本/目标数/产物表已统一 | ✅ PASS |
+| `RAC-32` | 全部 | 三配置 **9/9 测试目标 100% 通过**（`npide_test_ui` 17 用例/250 断言；ASan 0 报告）；`v1.1.1` 双产物独立哈希、PE 全 PASS、版本资源 1.1.1.0；发布包实机 E2E（菜单真实点击 + 设置子页 + 首次 config 物化） | ✅ PASS |
 
 ## 2 首期交付验收矩阵复核（`AC-01` ~ `AC-16`）
 
@@ -116,7 +128,7 @@
 | `SV-13` | `tests/unit/sec_logger.cpp` 脱敏 | ✅ PASS |
 | `SV-14` | 停止构建 13–16ms 清树 + `dist/PE-HARDENING-REPORT-*.txt` | ✅ PASS |
 
-## 4 性能基准（v1.0.1 Release 实测）
+## 4 性能基准（v1.1.1 Release 实测）
 
 | 指标 | 门槛 | 实测 | 结论 |
 |---|---|---|---|
@@ -136,7 +148,7 @@
 | 停止构建进程树清理 | < 500 ms | 13–16 ms | ✅ |
 | 单实例退出 | < 50 ms | 0.36–0.78 ms | ✅ |
 
-## 5 自动化测试规模（v1.0.1 最终回归）
+## 5 自动化测试规模（v1.1.1 最终回归）
 
 | 测试目标 | 用例数 | 断言数 | Debug | Release | ASan |
 |---|---:|---:|---|---|---|
@@ -149,7 +161,7 @@
 | `npide_bench` | 9 | 78 | ✅ | ✅ | ✅（ASan 6× 计时容许） |
 | `npide_mock_lsp_server` | self-test | — | ✅ | ✅ | ✅ |
 
-> 合计 **319 个测试用例、约 170 万条断言**（v1.0.3 新增配置生命周期/forcePortable/unwatchFile/工具链持久化等 6 个用例）。
+> 合计约 **326 个测试用例、170 万条断言**（`npide_test_ui` 含主题/DPI/面板模型回归；v1.1.1 新增真交互回归：`ThemedPopupMenu::show` 鼠标、设置页点击、`WM_DPICHANGED`、Composition policy）。
 
 > 三配置 CTest 均 `100% tests passed, 0 failed`；`/W4` 零警告（自有代码）。
 
@@ -157,12 +169,12 @@
 
 | 产物 | 内容 | 证据 |
 |---|---|---|
-| `NotePad-LiteIDE-1.0.1-standalone/` + `.zip` | 单 `.exe`（`/MT`）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
-| `NotePad-LiteIDE-1.0.1-portable/` + `.zip` | `.exe` + `portable.flag` + `themes/` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
-| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双产物独立哈希：standalone `d7d7911c82c4ba02…`、portable `f811916dd52f09b0…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
+| `NotePad-LiteIDE-1.1.1-standalone/` + `.zip` | 单 `.exe`（`/MT`）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
+| `NotePad-LiteIDE-1.1.1-portable/` + `.zip` | `.exe` + `portable.flag` + `themes/` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
+| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双产物独立哈希：standalone `772dbb7053f1ce5e…`、portable `d4ba98ed6fb43248…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
 
 PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（/GS）、Guard CF 函数表全部 PASS；导入表无
-VC++ 运行时（静态 CRT），非系统依赖列表为空；VERSIONINFO = 1.1.0.0（FILEVERSION 与字符串版均已更新）；Authenticode 未签名（`RSK-09`）。
+VC++ 运行时（静态 CRT），非系统依赖列表为空；VERSIONINFO = 1.1.1.0（FILEVERSION 与字符串版均已更新）；Authenticode 未签名（`RSK-09`）。
 
 ## 7 已知偏差与后续项
 

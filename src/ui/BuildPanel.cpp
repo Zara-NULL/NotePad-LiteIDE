@@ -840,16 +840,16 @@ void BuildPanel::paintProblems(D2DContext& context, const RectF& body) {
         char location[512]{};
         std::snprintf(location, sizeof(location), "%s:%d:%d", std::string(FileNameOf(problem.file)).c_str(),
                       problem.line, problem.column > 0 ? problem.column : 1);
-        const float locationWidth = std::min(240.0f, fonts_->measureWidth(location, mono) + 14.0f);
+        const float locationWidth = std::min(260.0f, fonts_->measureWidth(location, mono) + 18.0f);
         const RectF locationCapsule =
             RectF::FromXYWH(rowRect.right - locationWidth - 4.0f, top + (rowH - 16.0f) * 0.5f,
                             locationWidth, 16.0f);
         context.fillRoundedRect(locationCapsule, 3.0f, WithAlpha(theme.panelMutedForeground, 0.10f));
-        context.drawTextEllipsis(problem.file + ":" + std::to_string(problem.line) + ":" +
-                                     std::to_string(problem.column > 0 ? problem.column : 1),
-                                 mono,
+        // UI-R5-02: draw the short, already measured FileNameOf:line:col text so
+        // the capsule never truncates the filename behind an absolute path.
+        context.drawTextEllipsis(std::string_view(location), mono,
                                  RectF::FromXYWH(locationCapsule.left + 6.0f, locationCapsule.top,
-                                                 locationCapsule.width() - 10.0f,
+                                                 locationCapsule.width() - 8.0f,
                                                  locationCapsule.height()),
                                  theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_TRAILING,
                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

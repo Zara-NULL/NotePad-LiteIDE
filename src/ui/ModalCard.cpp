@@ -17,6 +17,7 @@
 #include "core/Settings.hpp"
 #include "core/StringUtil.hpp"
 #include "ui/D2DContext.hpp"
+#include "ui/DpiGeometry.hpp"
 #include "ui/FontManager.hpp"
 #include "ui/ImageAssets.hpp"
 #include "ui/ThemeManager.hpp"
@@ -625,14 +626,18 @@ LRESULT CALLBACK CardProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         case WM_DPICHANGED: {
             if (state != nullptr) {
-                state->dpi = HIWORD(wParam);
-                state->scale = static_cast<float>(state->dpi) / 96.0f;
+                // VULN-R5-01: helper resizes to the suggested RECT, then reads
+                // the real client pixels and parses the true DPI.
+                const DpiChangedArgs dpiArgs = ResolveDpiChanged(hwnd, wParam, lParam);
+                state->dpi = static_cast<UINT>(dpiArgs.dpi + 0.5f);
+                state->scale = dpiArgs.dpi / 96.0f;
                 if (state->ownedFonts) state->ownedFonts->setDpiScale(state->scale);
                 if (state->d2d.valid()) {
-                    state->d2d.onDpiChanged(state->scale, static_cast<UINT>(LOWORD(lParam)),
-                                            static_cast<UINT>(HIWORD(lParam)));
+                    state->d2d.onDpiChanged(dpiArgs.dpi, dpiArgs.width, dpiArgs.height);
                 }
-                ApplyLayoutToWindow(*state, false);
+                // Re-centre the card at the new scale on the new monitor.
+                ApplyLayoutToWindow(*state, true);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }

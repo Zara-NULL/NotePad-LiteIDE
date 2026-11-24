@@ -3,9 +3,9 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.1.0`（GUI 美化与全子集选项卡体验优化版）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.1.1`（GUI 美化 + 五次审查交互修复版）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）、`VULN/ADV/RTASK/CR-NPIDE-004`（五次审查）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Settings tab implementation: four D2D pages, filtering, keyboard focus.
+// v1.1.1 (UI-R5-01): drawing and hit-testing share one coordinate source (hits
+// are recorded while drawing), the top bar has a guaranteed 12 DIP gap, the
+// build preset buttons are functional, the font slider supports drag, the tab
+// stepper has clickable -/+ regions and scrolling is clamped with a thin
+// scrollbar.
 #include "ui/SettingsTab.hpp"
 
 #include <algorithm>
@@ -20,6 +25,10 @@ constexpr float kThemeCardWidth = 206.0f;
 constexpr float kThemeCardHeight = 128.0f;
 constexpr float kPadding = 16.0f;
 constexpr float kFilterWidth = 260.0f;
+constexpr float kTopBarGap = 12.0f;  // UI-R5-01: hard gap between top-bar items
+constexpr float kOpenConfigWidth = 168.0f;
+constexpr float kFontSizeMin = 8.0f;
+constexpr float kFontSizeMax = 28.0f;
 constexpr wchar_t const* kPageTitles[4] = {L"外观与主题", L"编辑器排版", L"智能感知与会话",
                                             L"工具链与构建"};
 
@@ -54,6 +63,17 @@ enum SwitchField : int {
 
 std::wstring ToWide(std::string_view text) { return D2DContext::Utf8ToWideText(text); }
 
+// A single row helper: keeps drawing, hit recording and the y cursor in lockstep
+// so the 30 DIP paint/hit drift of v1.1.0 cannot come back.
+struct RowCursor {
+    float y = 0.0f;
+
+    RectF row(const RectF& content, float height) const {
+        return RectF::FromXYWH(content.left, y, content.width(), height);
+    }
+    void advance(float height) { y += height; }
+};
+
 }  // namespace
 
 void SettingsTab::initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons) {
@@ -74,14 +94,38 @@ void SettingsTab::notifyChanged() {
 
 void SettingsTab::layoutChrome(const RectF& area) {
     area_ = area;
-    filterRect_ = RectF::FromXYWH(area.right - kFilterWidth - kPadding, area.top + 10.0f,
-                                  kFilterWidth, 30.0f);
+    // Right-to-left top bar: [filter]  12 DIP  [打开 config.json]
+    const float openWidth = std::clamp(area.width() * 0.24f, 128.0f, kOpenConfigWidth);
+    openConfigRect_ =
+        RectF::FromXYWH(area.right - openWidth - kPadding, area.top + 10.0f, openWidth, 30.0f);
+    const float filterRight = openConfigRect_.left - kTopBarGap;
+    const float filterLeftBound = area.left + kPadding + 108.0f;
+    float filterWidth = std::min(kFilterWidth, std::max(120.0f, filterRight - filterLeftBound));
+    if (filterRight - filterWidth < filterLeftBound) {
+        filterWidth = std::max(120.0f, filterRight - filterLeftBound);
+    }
+    filterRect_ = RectF::FromXYWH(filterRight - filterWidth, area.top + 10.0f, filterWidth, 30.0f);
     navRect_ = RectF::FromXYWH(area.left, area.top + kHeaderHeight, kNavWidth,
-                               area.height() - kHeaderHeight);
+                               std::max(80.0f, area.height() - kHeaderHeight));
     contentRect_ = RectF::FromXYWH(area.left + kNavWidth + kPadding,
                                    area.top + kHeaderHeight + kPadding,
                                    std::max(80.0f, area.width() - kNavWidth - kPadding * 3.0f),
                                    std::max(80.0f, area.height() - kHeaderHeight - kPadding * 2.0f));
+}
+
+RectF SettingsTab::navItemRect(int index) const {
+    if (index < 0 || index >= 4 || navRect_.width() <= 0.0f) return {};
+    return RectF::FromXYWH(navRect_.left + 8.0f,
+                           navRect_.top + 12.0f + static_cast<float>(index) * 40.0f,
+                           navRect_.width() - 16.0f, 34.0f);
+}
+
+void SettingsTab::setFilterText(std::string_view text) {
+    filter_ = D2DContext::Utf8ToWideText(text);
+    scrollOffset_ = 0.0f;
+    // Page content heights stay stable because filtered rows keep their layout
+    // slot; only the drawn/hit items are filtered.
+    maxScroll_ = 0.0f;
 }
 
 bool SettingsTab::rowVisible(std::wstring_view label) const {
@@ -89,8 +133,20 @@ bool SettingsTab::rowVisible(std::wstring_view label) const {
     return label.find(filter_) != std::wstring_view::npos;
 }
 
-void SettingsTab::addHit(const RectF& rect, int action) {
+void SettingsTab::addChromeHit(const RectF& rect, int action) {
+    if (rect.empty()) return;
     hits_.push_back(Hit{rect, action});
+}
+
+void SettingsTab::recordContentRow(const RectF& rect) {
+    contentBottom_ = std::max(contentBottom_, rect.bottom + scrollOffset_ - contentRect_.top);
+}
+
+void SettingsTab::addContentHit(const RectF& rect, int action) {
+    recordContentRow(rect);
+    // UI-R5-01: never let a scrolled-out control steal a click.
+    const RectF clipped = rect.intersect(contentRect_);
+    if (!clipped.empty()) hits_.push_back(Hit{clipped, action});
 }
 
 bool SettingsTab::hitAt(PointF point, int* action) const {
@@ -124,20 +180,39 @@ void SettingsTab::moveFocus(int delta) {
 
 void SettingsTab::adjust(int action, int delta) {
     if (action == ActionFontSlider) {
-        settings_.editor.fontSize = std::clamp(settings_.editor.fontSize + delta * 0.5f, 8.0f, 28.0f);
+        const float next =
+            std::clamp(settings_.editor.fontSize + static_cast<float>(delta) * 0.5f,
+                       kFontSizeMin, kFontSizeMax);
+        if (std::fabs(next - settings_.editor.fontSize) < 0.01f) return;
+        settings_.editor.fontSize = next;
         notifyChanged();
         return;
     }
     if (action == ActionTabStepper) {
-        settings_.editor.tabSize = std::clamp(settings_.editor.tabSize + delta, 1, 16);
+        const int next = std::clamp(settings_.editor.tabSize + delta, 1, 16);
+        if (next == settings_.editor.tabSize) return;
+        settings_.editor.tabSize = next;
         notifyChanged();
     }
+}
+
+void SettingsTab::setSliderFromPoint(PointF point) {
+    if (sliderRect_.empty()) return;
+    const float fraction = UiWidgetKit::sliderFraction(sliderRect_, point);
+    float value = kFontSizeMin + fraction * (kFontSizeMax - kFontSizeMin);
+    // Snap to 0.5 pt steps, matching the keyboard adjust() behaviour.
+    value = std::round(value * 2.0f) / 2.0f;
+    value = std::clamp(value, kFontSizeMin, kFontSizeMax);
+    if (std::fabs(value - settings_.editor.fontSize) < 0.01f) return;
+    settings_.editor.fontSize = value;
+    notifyChanged();
 }
 
 void SettingsTab::activate(int action) {
     if (action >= ActionNavBase + 0 && action < ActionNavBase + 4) {
         page_ = static_cast<Page>(action - ActionNavBase);
         scrollOffset_ = 0.0f;
+        filterFocused_ = false;
         return;
     }
     if (action == ActionFilter) {
@@ -171,12 +246,14 @@ void SettingsTab::activate(int action) {
         return;
     }
     if (action == ActionBuildDebug) {
-        settings_.theme = settings_.theme;
-        notifyChanged();
+        // UI-R5-01: real preset switch through the host window (no fake op).
+        buildDebugPreset_ = true;
+        if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(true);
         return;
     }
     if (action == ActionBuildRelease) {
-        notifyChanged();
+        buildDebugPreset_ = false;
+        if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(false);
         return;
     }
     if (action == ActionMica) {
@@ -214,98 +291,55 @@ void SettingsTab::activate(int action) {
     }
 }
 
-void SettingsTab::rebuildHits(const RectF&) {
+void SettingsTab::clampScroll() {
+    const float pageHeight = pageHeights_[static_cast<std::size_t>(page_)];
+    const float height = pageHeight > 0.0f ? pageHeight : contentHeight_;
+    maxScroll_ = std::max(0.0f, height - contentRect_.height());
+    scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll_);
+}
+
+float SettingsTab::currentPageContentHeight() const {
+    const float pageHeight = pageHeights_[static_cast<std::size_t>(page_)];
+    return pageHeight > 0.0f ? pageHeight : contentHeight_;
+}
+
+void SettingsTab::layoutForTest(const RectF& area) {
+    layoutChrome(area);
     hits_.clear();
-    addHit(filterRect_, ActionFilter);
-    addHit(RectF::FromXYWH(contentRect_.right - 180.0f, contentRect_.top - kHeaderHeight + 10.0f,
-                           180.0f, 30.0f),
-           ActionOpenConfigJson);
-    for (int i = 0; i < 4; ++i) {
-        addHit(RectF::FromXYWH(navRect_.left + 8.0f,
-                               navRect_.top + 12.0f + static_cast<float>(i) * 40.0f,
-                               navRect_.width() - 16.0f, 34.0f),
-               ActionNavBase + i);
-    }
-    float y = contentRect_.top - scrollOffset_;
-    if (page_ == Page::Appearance) {
-        y += 34.0f;
-        const int themeCount = theme_ != nullptr
-                                   ? static_cast<int>(theme_->availableThemes().size())
-                                   : 0;
-        for (int i = 0; i < themeCount; ++i) {
-            const int column = i % 2;
-            const int row = i / 2;
-            addHit(RectF::FromXYWH(contentRect_.left + static_cast<float>(column) *
-                                                             (kThemeCardWidth + 14.0f),
-                                   y + static_cast<float>(row) * (kThemeCardHeight + 12.0f),
-                                   kThemeCardWidth, kThemeCardHeight),
-                   ActionThemeBase + i);
-        }
-        y += static_cast<float>((themeCount + 1) / 2) * (kThemeCardHeight + 12.0f) + 16.0f;
-        addHit(RectF::FromXYWH(contentRect_.left, y, contentRect_.width(), kRowHeight), ActionMica);
-        y += kRowHeight;
-        addHit(RectF::FromXYWH(contentRect_.left, y, contentRect_.width(), kRowHeight),
-               ActionOverlayScrollbars);
-    } else if (page_ == Page::Editor) {
-        y += 34.0f;
-        addHit(RectF::FromXYWH(contentRect_.left, y, contentRect_.width(), kRowHeight),
-               ActionFontSlider);
-        y += kRowHeight;
-        addHit(RectF::FromXYWH(contentRect_.left, y, contentRect_.width() - 200.0f, kRowHeight),
-               ActionFontDropdown);
-        y += kRowHeight;
-        addHit(RectF::FromXYWH(contentRect_.right - 180.0f, y - kRowHeight + 8.0f, 150.0f,
-                               kRowHeight - 12.0f),
-               ActionTabStepper);
-        for (int field : {FieldWordWrap, FieldLineNumbers, FieldWhitespace, FieldIndentGuides,
-                          FieldLigatures, FieldRainbowBrackets}) {
-            addHit(RectF::FromXYWH(contentRect_.left, y, contentRect_.width(), kRowHeight),
-                   ActionSwitchBase + field);
-            y += kRowHeight;
-        }
-    } else if (page_ == Page::Intelligence) {
-        y += 34.0f;
-        for (int field : {FieldEnableLsp, FieldWorkspaceIndex, FieldRestoreSession,
-                          FieldConfirmExit}) {
-            addHit(RectF::FromXYWH(contentRect_.left, y, contentRect_.width(), kRowHeight),
-                   ActionSwitchBase + field);
-            y += kRowHeight;
-        }
-    } else {
-        y += 34.0f;
-        addHit(RectF::FromXYWH(contentRect_.left, y, 150.0f, 32.0f), ActionBuildDebug);
-        addHit(RectF::FromXYWH(contentRect_.left + 162.0f, y, 150.0f, 32.0f), ActionBuildRelease);
-    }
+    contentBottom_ = 0.0f;
+    sliderRect_ = {};
+    stepperRect_ = {};
+    addChromeHit(filterRect_, ActionFilter);
+    addChromeHit(openConfigRect_, ActionOpenConfigJson);
+    for (int i = 0; i < 4; ++i) addChromeHit(navItemRect(i), ActionNavBase + i);
 }
 
 void SettingsTab::paint(D2DContext& context, const RectF& area) {
     if (fonts_ == nullptr || theme_ == nullptr) return;
     const Theme& theme = theme_->theme();
-    layoutChrome(area);
-    rebuildHits(area);
+    layoutForTest(area);
+    clampScroll();
     context.fillRect(area, theme.surfaceBase);
     context.drawText(L"设置", fonts_->uiBold(),
                      RectF::FromXYWH(area.left + kPadding, area.top + 8.0f, 120.0f, 34.0f),
                      theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    // Top bar: filter input, then a >= 12 DIP gap, then the config.json button.
     kit_.drawFilterInput(context, filterRect_, filter_, L"搜索设置项…", filterFocused_);
-    const RectF openConfigRect = RectF::FromXYWH(contentRect_.right - 180.0f,
-                                                 contentRect_.top - kHeaderHeight + 10.0f, 180.0f,
-                                                 30.0f);
-    kit_.drawPillButton(context, openConfigRect,
-                        L"打开 config.json", false,
-                        openConfigRect.contains(hoverPoint_),
+    addChromeHit(filterRect_, ActionFilter);
+    kit_.drawPillButton(context, openConfigRect_, L"打开 config.json", false,
+                        openConfigRect_.contains(hoverPoint_),
                         focusAction_ == ActionOpenConfigJson);
+    addChromeHit(openConfigRect_, ActionOpenConfigJson);
     // Left navigation.
     context.fillRect(navRect_, theme.surfaceRaised);
     context.drawLine({navRect_.right - 0.5f, navRect_.top}, {navRect_.right - 0.5f, navRect_.bottom},
                      theme.panelBorder, 1.0f);
     for (int i = 0; i < 4; ++i) {
-        const RectF rect = RectF::FromXYWH(navRect_.left + 8.0f,
-                                           navRect_.top + 12.0f + static_cast<float>(i) * 40.0f,
-                                           navRect_.width() - 16.0f, 34.0f);
+        const RectF rect = navItemRect(i);
         kit_.drawNavigationItem(context, rect, kPageTitles[i], static_cast<int>(page_) == i,
                                 rect.contains(hoverPoint_));
+        addChromeHit(rect, ActionNavBase + i);
     }
     // Content area (clipped scroll viewport).
     context.pushClip(contentRect_);
@@ -316,78 +350,153 @@ void SettingsTab::paint(D2DContext& context, const RectF& area) {
         case Page::Toolchain: drawToolchain(context, contentRect_); break;
     }
     context.popClip();
+    // Finalise scroll metrics for this page and clamp for the next frame.
+    contentHeight_ = contentBottom_;
+    pageHeights_[static_cast<std::size_t>(page_)] = contentHeight_;
+    maxScroll_ = std::max(0.0f, contentHeight_ - contentRect_.height());
+    scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll_);
+    drawScrollbar(context);
 }
 
 void SettingsTab::drawAppearance(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
-    float y = content.top - scrollOffset_;
-    kit_.drawSectionHeader(context, RectF::FromXYWH(content.left, y, content.width(), 28.0f),
-                           L"内置主题");
-    y += 34.0f;
+    RowCursor cursor{content.top - scrollOffset_};
+    const RectF section = cursor.row(content, 28.0f);
+    kit_.drawSectionHeader(context, section, L"内置主题");
+    recordContentRow(section);
+    cursor.advance(34.0f);
     const std::vector<std::string> names = theme_->availableThemes();
     for (std::size_t i = 0; i < names.size(); ++i) {
-        const Theme preview = theme_->themeByName(names[i]);
-        const bool selected = themeName_ == names[i];
         const int column = static_cast<int>(i) % 2;
         const int row = static_cast<int>(i) / 2;
         const RectF card = RectF::FromXYWH(
             content.left + static_cast<float>(column) * (kThemeCardWidth + 14.0f),
-            y + static_cast<float>(row) * (kThemeCardHeight + 12.0f), kThemeCardWidth,
+            cursor.y + static_cast<float>(row) * (kThemeCardHeight + 12.0f), kThemeCardWidth,
             kThemeCardHeight);
-        kit_.drawThemeCard(context, card, preview, ToWide(names[i]), selected,
-                           card.contains(hoverPoint_), focusAction_ == ActionThemeBase + i);
+        if (rowVisible(ToWide(names[i]))) {
+            const Theme preview = theme_->themeByName(names[i]);
+            kit_.drawThemeCard(context, card, preview, ToWide(names[i]), themeName_ == names[i],
+                               card.contains(hoverPoint_), focusAction_ == ActionThemeBase + i);
+            addContentHit(card, ActionThemeBase + static_cast<int>(i));
+        } else {
+            recordContentRow(card);
+        }
     }
-    y += static_cast<float>((names.size() + 1) / 2) * (kThemeCardHeight + 12.0f) + 16.0f;
-    kit_.drawSectionHeader(context, RectF::FromXYWH(content.left, y, content.width(), 24.0f),
-                           L"渲染与表面");
-    y += 30.0f;
-    context.drawText(L"实验性 Mica 透明合成（重启后生效）", fonts_->uiSmall(),
-                     RectF::FromXYWH(content.left, y, content.width() - 80.0f, kRowHeight),
-                     theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    kit_.drawSwitch(context, UiWidgetKit::switchBox(
-                                  RectF::FromXYWH(content.left, y, content.width(), kRowHeight)),
-                    settings_.experimentalMica,
-                    hoverAction_ == ActionMica, focusAction_ == ActionMica);
-    y += kRowHeight;
-    context.drawText(L"编辑器使用叠加细滚动条", fonts_->uiSmall(),
-                     RectF::FromXYWH(content.left, y, content.width() - 80.0f, kRowHeight),
-                     theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    kit_.drawSwitch(context,
-                    UiWidgetKit::switchBox(
-                        RectF::FromXYWH(content.left, y, content.width(), kRowHeight)),
-                    settings_.overlayScrollbars, hoverAction_ == ActionOverlayScrollbars,
-                    focusAction_ == ActionOverlayScrollbars);
+    cursor.advance(static_cast<float>((names.size() + 1) / 2) * (kThemeCardHeight + 12.0f) + 16.0f);
+    const RectF surfaceHeader = cursor.row(content, 24.0f);
+    kit_.drawSectionHeader(context, surfaceHeader, L"渲染与表面");
+    recordContentRow(surfaceHeader);
+    cursor.advance(30.0f);
+    // Mica switch row.
+    const wchar_t* micaLabel = L"实验性 Mica 透明合成（重启后生效）";
+    {
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        if (rowVisible(micaLabel)) {
+            context.drawText(micaLabel, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                             kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), settings_.experimentalMica,
+                            hoverAction_ == ActionMica, focusAction_ == ActionMica);
+            addContentHit(rowRect, ActionMica);
+        } else {
+            recordContentRow(rowRect);
+        }
+        cursor.advance(kRowHeight);
+    }
+    // Overlay scrollbar switch row.
+    const wchar_t* overlayLabel = L"编辑器使用叠加细滚动条";
+    {
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        if (rowVisible(overlayLabel)) {
+            context.drawText(overlayLabel, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                             kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect),
+                            settings_.overlayScrollbars, hoverAction_ == ActionOverlayScrollbars,
+                            focusAction_ == ActionOverlayScrollbars);
+            addContentHit(rowRect, ActionOverlayScrollbars);
+        } else {
+            recordContentRow(rowRect);
+        }
+    }
 }
 
 void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
-    float y = content.top - scrollOffset_;
-    kit_.drawSectionHeader(context, RectF::FromXYWH(content.left, y, content.width(), 28.0f),
-                           L"字体与字号");
-    y += 34.0f;
-    context.drawText(L"字号", fonts_->uiSmall(),
-                     RectF::FromXYWH(content.left, y, 120.0f, kRowHeight), theme.panelForeground,
-                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
-                     true);
-    kit_.drawSlider(context,
-                    RectF::FromXYWH(content.left + 120.0f, y, content.width() - 240.0f, kRowHeight),
-                    settings_.editor.fontSize, 8.0f, 28.0f, hoverAction_ == ActionFontSlider,
-                    focusAction_ == ActionFontSlider);
-    y += kRowHeight;
-    context.drawText(L"字体", fonts_->uiSmall(),
-                     RectF::FromXYWH(content.left, y, 120.0f, kRowHeight), theme.panelForeground,
-                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
-                     true);
-    kit_.drawDropdown(
-        context, RectF::FromXYWH(content.left + 120.0f, y + 8.0f, 220.0f, kRowHeight - 12.0f),
-        ToWide(settings_.editor.fontFamily), hoverAction_ == ActionFontDropdown,
-        focusAction_ == ActionFontDropdown);
-    kit_.drawStepper(context,
-                     RectF::FromXYWH(content.right - 180.0f, y + 8.0f, 150.0f, kRowHeight - 12.0f),
-                     std::to_wstring(settings_.editor.tabSize), false, false);
-    y += kRowHeight;
+    RowCursor cursor{content.top - scrollOffset_};
+    const RectF section = cursor.row(content, 28.0f);
+    kit_.drawSectionHeader(context, section, L"字体与字号");
+    recordContentRow(section);
+    cursor.advance(34.0f);
+    // Font size slider row.
+    {
+        const wchar_t* label = L"字号";
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const RectF trackRow =
+            RectF::FromXYWH(content.left + 120.0f, cursor.y, std::max(80.0f, content.width() - 240.0f),
+                            kRowHeight);
+        if (rowVisible(label)) {
+            sliderRect_ = trackRow;
+            context.drawText(label, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            kit_.drawSlider(context, trackRow, settings_.editor.fontSize, kFontSizeMin,
+                            kFontSizeMax, hoverAction_ == ActionFontSlider || draggingSlider_,
+                            focusAction_ == ActionFontSlider);
+            addContentHit(rowRect, ActionFontSlider);
+        } else {
+            recordContentRow(rowRect);
+        }
+        cursor.advance(kRowHeight);
+    }
+    // Font family dropdown row.
+    {
+        const wchar_t* label = L"字体";
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const RectF dropdown =
+            RectF::FromXYWH(content.left + 120.0f, cursor.y + 8.0f, 220.0f, kRowHeight - 12.0f);
+        if (rowVisible(label)) {
+            context.drawText(label, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            kit_.drawDropdown(context, dropdown, ToWide(settings_.editor.fontFamily),
+                              hoverAction_ == ActionFontDropdown,
+                              focusAction_ == ActionFontDropdown);
+            addContentHit(rowRect, ActionFontDropdown);
+        } else {
+            recordContentRow(rowRect);
+        }
+        cursor.advance(kRowHeight);
+    }
+    // Tab-size stepper row (clickable -/+ halves).
+    {
+        const wchar_t* label = L"Tab 宽度";
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const RectF stepper =
+            RectF::FromXYWH(content.right - 180.0f, cursor.y + 8.0f, 150.0f, kRowHeight - 12.0f);
+        if (rowVisible(label)) {
+            stepperRect_ = stepper;
+            context.drawText(label, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, 160.0f, kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            const bool stepperHovered = hoverAction_ == ActionTabStepper;
+            kit_.drawStepper(
+                context, stepper, std::to_wstring(settings_.editor.tabSize),
+                stepperHovered && UiWidgetKit::stepperLeft(stepper).contains(hoverPoint_),
+                stepperHovered && UiWidgetKit::stepperRight(stepper).contains(hoverPoint_));
+            addContentHit(stepper, ActionTabStepper);
+        } else {
+            recordContentRow(rowRect);
+        }
+        cursor.advance(kRowHeight);
+    }
     const struct {
         int field;
         const wchar_t* label;
@@ -401,26 +510,31 @@ void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
         {FieldRainbowBrackets, L"彩虹括号", settings_.editor.rainbowBrackets},
     };
     for (const auto& entry : switches) {
-        if (!rowVisible(entry.label)) continue;
-        const int action = ActionSwitchBase + entry.field;
-        context.drawText(entry.label, fonts_->uiSmall(),
-                         RectF::FromXYWH(content.left, y, content.width() - 80.0f, kRowHeight),
-                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-        kit_.drawSwitch(context,
-                        UiWidgetKit::switchBox(
-                            RectF::FromXYWH(content.left, y, content.width(), kRowHeight)),
-                        entry.value, hoverAction_ == action, focusAction_ == action);
-        y += kRowHeight;
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        if (rowVisible(entry.label)) {
+            const int action = ActionSwitchBase + entry.field;
+            context.drawText(entry.label, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                             kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), entry.value,
+                            hoverAction_ == action, focusAction_ == action);
+            addContentHit(rowRect, action);
+        } else {
+            recordContentRow(rowRect);
+        }
+        cursor.advance(kRowHeight);
     }
 }
 
 void SettingsTab::drawIntelligence(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
-    float y = content.top - scrollOffset_;
-    kit_.drawSectionHeader(context, RectF::FromXYWH(content.left, y, content.width(), 28.0f),
-                           L"智能感知");
-    y += 34.0f;
+    RowCursor cursor{content.top - scrollOffset_};
+    const RectF section = cursor.row(content, 28.0f);
+    kit_.drawSectionHeader(context, section, L"智能感知");
+    recordContentRow(section);
+    cursor.advance(34.0f);
     struct SwitchRow {
         int field;
         const wchar_t* label;
@@ -433,59 +547,125 @@ void SettingsTab::drawIntelligence(D2DContext& context, const RectF& content) {
         {FieldConfirmExit, L"未保存文件退出前确认", settings_.confirmExitWithUnsaved},
     };
     for (const auto& row : rows) {
-        if (!rowVisible(row.label)) continue;
-        const int action = ActionSwitchBase + row.field;
-        context.drawText(row.label, fonts_->uiSmall(),
-                         RectF::FromXYWH(content.left, y, content.width() - 80.0f, kRowHeight),
-                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-        kit_.drawSwitch(context,
-                        UiWidgetKit::switchBox(
-                            RectF::FromXYWH(content.left, y, content.width(), kRowHeight)),
-                        row.value, hoverAction_ == action, focusAction_ == action);
-        y += kRowHeight;
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        if (rowVisible(row.label)) {
+            const int action = ActionSwitchBase + row.field;
+            context.drawText(row.label, fonts_->uiSmall(),
+                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                             kRowHeight),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), row.value,
+                            hoverAction_ == action, focusAction_ == action);
+            addContentHit(rowRect, action);
+        } else {
+            recordContentRow(rowRect);
+        }
+        cursor.advance(kRowHeight);
     }
 }
 
 void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
-    float y = content.top - scrollOffset_;
-    kit_.drawSectionHeader(context, RectF::FromXYWH(content.left, y, content.width(), 28.0f),
-                           L"构建预设");
-    y += 34.0f;
-    context.drawText(L"Debug / Release 默认预设将作用于 F7 单文件编译",
-                     fonts_->uiSmall(),
-                     RectF::FromXYWH(content.left, y, content.width(), 24.0f),
-                     theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+    RowCursor cursor{content.top - scrollOffset_};
+    const RectF section = cursor.row(content, 28.0f);
+    kit_.drawSectionHeader(context, section, L"构建预设");
+    recordContentRow(section);
+    cursor.advance(34.0f);
+    const RectF hintRow = cursor.row(content, 24.0f);
+    context.drawText(L"Debug / Release 默认预设将作用于 F7 单文件编译", fonts_->uiSmall(),
+                     hintRow, theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    y += 30.0f;
-    kit_.drawPillButton(context, RectF::FromXYWH(content.left, y, 150.0f, 32.0f),
-                        L"Debug 预设", true, hoverAction_ == ActionBuildDebug,
-                        focusAction_ == ActionBuildDebug);
-    kit_.drawPillButton(context, RectF::FromXYWH(content.left + 162.0f, y, 150.0f, 32.0f),
-                        L"Release 预设", false, hoverAction_ == ActionBuildRelease,
-                        focusAction_ == ActionBuildRelease);
-    y += 48.0f;
-    kit_.drawSectionHeader(context, RectF::FromXYWH(content.left, y, content.width(), 24.0f),
-                           L"活动工具链");
-    y += 30.0f;
-    context.drawText(L"工具链选择与自定义参数请使用“工具 → 工具链管理器”",
-                     fonts_->uiSmall(),
-                     RectF::FromXYWH(content.left, y, content.width(), kRowHeight),
-                     theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+    recordContentRow(hintRow);
+    cursor.advance(30.0f);
+    // Debug / Release preset buttons: highlight follows the real preset state
+    // and the click goes through Delegate::onBuildPresetChanged.
+    {
+        const RectF debugRect = RectF::FromXYWH(content.left, cursor.y, 150.0f, 32.0f);
+        const RectF releaseRect = RectF::FromXYWH(content.left + 162.0f, cursor.y, 150.0f, 32.0f);
+        if (rowVisible(L"Debug 预设")) {
+            kit_.drawPillButton(context, debugRect, L"Debug 预设", buildDebugPreset_,
+                                hoverAction_ == ActionBuildDebug,
+                                focusAction_ == ActionBuildDebug);
+            addContentHit(debugRect, ActionBuildDebug);
+        } else {
+            recordContentRow(debugRect);
+        }
+        if (rowVisible(L"Release 预设")) {
+            kit_.drawPillButton(context, releaseRect, L"Release 预设", !buildDebugPreset_,
+                                hoverAction_ == ActionBuildRelease,
+                                focusAction_ == ActionBuildRelease);
+            addContentHit(releaseRect, ActionBuildRelease);
+        } else {
+            recordContentRow(releaseRect);
+        }
+    }
+    cursor.advance(48.0f);
+    const RectF toolchainHeader = cursor.row(content, 24.0f);
+    kit_.drawSectionHeader(context, toolchainHeader, L"活动工具链");
+    recordContentRow(toolchainHeader);
+    cursor.advance(30.0f);
+    const RectF noteRow = cursor.row(content, kRowHeight);
+    context.drawText(L"工具链选择与自定义参数请使用“工具 → 工具链管理器”", fonts_->uiSmall(),
+                     noteRow, theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    recordContentRow(noteRow);
+}
+
+void SettingsTab::drawScrollbar(D2DContext& context) {
+    if (maxScroll_ <= 0.5f || contentRect_.height() <= 0.0f) return;
+    const Theme& theme = theme_->theme();
+    const float trackX = contentRect_.right - 6.0f;
+    const float trackTop = contentRect_.top + 2.0f;
+    const float trackHeight = std::max(10.0f, contentRect_.height() - 4.0f);
+    const float thumbHeight = std::max(24.0f, trackHeight * contentRect_.height() /
+                                                    std::max(contentRect_.height(),
+                                                             contentRect_.height() + maxScroll_));
+    const float thumbTop =
+        trackTop + (trackHeight - thumbHeight) * std::clamp(scrollOffset_ / maxScroll_, 0.0f, 1.0f);
+    context.fillRoundedRect(RectF::FromXYWH(trackX, thumbTop, 4.0f, thumbHeight), 2.0f,
+                            WithAlpha(theme.scrollbarThumb, 0.55f));
 }
 
 bool SettingsTab::onMouseMove(PointF point) {
     hoverPoint_ = point;
-    int action = 0;
-    hoverAction_ = hitAt(point, &action) ? action : 0;
-    return hoverAction_ != 0;
+    if (draggingSlider_) {
+        setSliderFromPoint(point);
+        return true;
+    }
+    int action = ActionNone;
+    const bool hit = hitAt(point, &action);
+    const int previous = hoverAction_;
+    hoverAction_ = hit ? action : 0;
+    return hoverAction_ != previous;
 }
 
 bool SettingsTab::onMouseDown(PointF point) {
-    int action = 0;
-    pressedAction_ = hitAt(point, &action) ? action : 0;
+    hoverPoint_ = point;
+    int action = ActionNone;
+    const bool hit = hitAt(point, &action);
+    if (hit && action == ActionFontSlider) {
+        // UI-R5-01: pressing the slider starts a drag immediately.
+        draggingSlider_ = true;
+        pressedAction_ = 0;
+        focusAction_ = ActionFontSlider;
+        filterFocused_ = false;
+        setSliderFromPoint(point);
+        return true;
+    }
+    if (hit && action == ActionTabStepper) {
+        // Left half decrements, right half increments (hit region == drawn -/+).
+        pressedAction_ = 0;
+        focusAction_ = ActionTabStepper;
+        filterFocused_ = false;
+        if (UiWidgetKit::stepperLeft(stepperRect_).contains(point)) {
+            adjust(ActionTabStepper, -1);
+        } else if (UiWidgetKit::stepperRight(stepperRect_).contains(point)) {
+            adjust(ActionTabStepper, 1);
+        }
+        return true;
+    }
+    pressedAction_ = hit ? action : 0;
     if (pressedAction_ != 0) {
         focusAction_ = pressedAction_;
         if (pressedAction_ >= ActionNavBase + 0 && pressedAction_ < ActionNavBase + 4) {
@@ -498,6 +678,10 @@ bool SettingsTab::onMouseDown(PointF point) {
 }
 
 bool SettingsTab::onMouseUp(PointF point) {
+    if (draggingSlider_) {
+        draggingSlider_ = false;
+        return true;
+    }
     int action = 0;
     if (pressedAction_ != 0 && hitAt(point, &action) && action == pressedAction_) {
         activate(action);
@@ -509,7 +693,9 @@ bool SettingsTab::onMouseUp(PointF point) {
 }
 
 bool SettingsTab::onMouseWheel(PointF, float delta) {
-    scrollOffset_ = std::max(0.0f, scrollOffset_ - delta * 40.0f);
+    const float pageHeight = currentPageContentHeight();
+    maxScroll_ = std::max(0.0f, pageHeight - contentRect_.height());
+    scrollOffset_ = std::clamp(scrollOffset_ - delta * 40.0f, 0.0f, maxScroll_);
     return true;
 }
 

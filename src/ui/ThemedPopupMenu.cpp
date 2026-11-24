@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 
 #include "ui/FontManager.hpp"
@@ -89,6 +90,10 @@ void ThemedPopupMenu::moveHighlight(int delta) {
 
 int ThemedPopupMenu::hitRow(POINT clientPoint) const {
     if (clientPoint.x < 0 || clientPoint.y < 0) return -1;
+    RECT clientRect{};
+    if (hwnd_ != nullptr && ::GetClientRect(hwnd_, &clientRect) != FALSE) {
+        if (clientPoint.x >= clientRect.right || clientPoint.y >= clientRect.bottom) return -1;
+    }
     const float scaleValue = static_cast<float>(dpi_) / 96.0f;
     const float y = static_cast<float>(clientPoint.y) / scaleValue;
     float top = kPaddingDip;
@@ -209,7 +214,11 @@ bool ThemedPopupMenu::openPopup(HWND owner, std::vector<ThemedMenuItem> items,
     result_ = 0;
     hoverRow_ = firstEnabledRow();
     running_ = false;
-    ignoreFirstRelease_ = true;
+    pressedRow_ = -1;
+    focusGained_ = false;
+    suppressCaptureLost_ = false;
+    ignoreLeftRelease_ = false;
+    ignoreRightRelease_ = false;
     dpi_ = ::GetDpiForWindow(owner);
     if (dpi_ == 0) dpi_ = 96;
     const float scaleValue = static_cast<float>(dpi_) / 96.0f;
@@ -252,12 +261,24 @@ bool ThemedPopupMenu::openPopup(HWND owner, std::vector<ThemedMenuItem> items,
 }
 
 UINT ThemedPopupMenu::show(HWND owner, std::vector<ThemedMenuItem> items, POINT screenAnchor,
-                           bool alignBottom) {
+                           bool alignBottom, OpenTrigger trigger) {
     if (!openPopup(owner, std::move(items), screenAnchor, alignBottom)) return 0;
     running_ = true;
+    // FUNC-R5-01: ignore only the release that belongs to the opening gesture.
+    ignoreLeftRelease_ = trigger == OpenTrigger::LeftClick;
+    ignoreRightRelease_ = trigger == OpenTrigger::RightClick;
+    // The host may still own the mouse capture (it opened us from its own mouse
+    // handler). Release it first so the popup can take over cleanly.
+    if (::GetCapture() != nullptr) ::ReleaseCapture();
     ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
-    ::SetCapture(hwnd_);
+    // SetFocus synchronously notifies the previous capture owner with
+    // WM_CAPTURECHANGED; a popup must never treat that bookkeeping message as
+    // "capture lost" and destroy itself before the loop even starts.
+    suppressCaptureLost_ = true;
     ::SetFocus(hwnd_);
+    ::SetCapture(hwnd_);
+    suppressCaptureLost_ = false;
+    if (::GetCapture() != hwnd_) ::SetCapture(hwnd_);  // robustness retry
     ::InvalidateRect(hwnd_, nullptr, FALSE);
 
     while (running_) {
@@ -335,23 +356,58 @@ LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
             }
             return 0;
         }
-        case WM_LBUTTONUP: {
-            if (ignoreFirstRelease_) {
-                ignoreFirstRelease_ = false;
+        case WM_LBUTTONDOWN: {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT clientRect{};
+            ::GetClientRect(hwnd, &clientRect);
+            if (point.x < 0 || point.y < 0 || point.x >= clientRect.right ||
+                point.y >= clientRect.bottom) {
+                finish(0);
                 return 0;
             }
+            pressedRow_ = hitRow(point);
+            if (pressedRow_ >= 0) {
+                hoverRow_ = pressedRow_;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            ::SetCapture(hwnd);
+            return 0;
+        }
+        case WM_RBUTTONDOWN: {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            const int row = hitRow(point);
-            if (row >= 0 && items_[static_cast<std::size_t>(row)].enabled) {
-                finish(items_[static_cast<std::size_t>(row)].id);
-            } else {
+            RECT clientRect{};
+            ::GetClientRect(hwnd, &clientRect);
+            if (point.x < 0 || point.y < 0 || point.x >= clientRect.right ||
+                point.y >= clientRect.bottom) {
                 finish(0);
             }
             return 0;
         }
+        case WM_LBUTTONUP: {
+            if (ignoreLeftRelease_) {
+                ignoreLeftRelease_ = false;
+                return 0;
+            }
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT clientRect{};
+            ::GetClientRect(hwnd, &clientRect);
+            if (point.x < 0 || point.y < 0 || point.x >= clientRect.right ||
+                point.y >= clientRect.bottom) {
+                finish(0);
+                return 0;
+            }
+            const int row = hitRow(point);
+            if (row >= 0 && row == pressedRow_ && items_[static_cast<std::size_t>(row)].enabled) {
+                finish(items_[static_cast<std::size_t>(row)].id);
+            } else {
+                finish(0);
+            }
+            pressedRow_ = -1;
+            return 0;
+        }
         case WM_RBUTTONUP: {
-            if (ignoreFirstRelease_) {
-                ignoreFirstRelease_ = false;
+            if (ignoreRightRelease_) {
+                ignoreRightRelease_ = false;
                 return 0;
             }
             finish(0);
@@ -402,10 +458,11 @@ LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
             focusGained_ = true;
             return 0;
         case WM_KILLFOCUS:
-            if (focusGained_) finish(0);
+            // Focus bookkeeping during popup setup must not close the menu; the
+            // menu is dismissed by outside clicks / capture loss / Esc instead.
             return 0;
         case WM_CAPTURECHANGED:
-            if (running_) finish(0);
+            if (running_ && !suppressCaptureLost_ && ::GetCapture() != hwnd) finish(0);
             return 0;
         case WM_NCHITTEST:
             return HTCLIENT;

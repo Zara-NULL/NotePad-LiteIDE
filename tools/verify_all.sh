@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# End-to-end verification for the v1.1.0 GUI milestone (GUI-AC-01..12).
+# End-to-end verification for v1.1.1 (fifth-review remediation: real menu/settings interaction).
 # Builds Debug + Release + ASan, runs every test target, then exercises the
 # config lifecycle / CLI / single-instance self-checks, captures the visual
 # evidence set (including the reported OpenSettings scenario) and finally
@@ -63,7 +63,7 @@ log ""
 log "=== CLI contract (DOC-R4-01 / BR-23) ==="
 if [ -f "$RELEASE_EXE" ]; then
     log "--print-version: $("$RELEASE_EXE" --print-version 2>&1 | head -2 | tr '\n' ' ')"
-    log "--print-help contains '1.1.0': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.1\.0')"
+    log "--print-help contains '1.1.1': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.1\.1')"
 fi
 
 log ""
@@ -105,6 +105,7 @@ if [ -f "$DEBUG_EXE" ]; then
     gui "--open-toolchain --smoke 4000"
     gui "--open-find --smoke 4000"
     gui "--menu-capture 0 --smoke 4000"
+    gui "--open-settings --smoke 4000"
     gui "--self-test-single-instance"
     gui "--self-test-config-lifecycle"
 else
@@ -114,14 +115,14 @@ fi
 log ""
 log "=== Visual evidence v1.1.0 (DPI-aware PrintWindow matrix) ==="
 if [ -f "$PYTHON" ] && [ -f "$DEBUG_EXE" ]; then
-    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v110_matrix.sh 2>&1 | tee -a "$SUMMARY" | tail -22
+    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v111_matrix.sh 2>&1 | tee -a "$SUMMARY" | tail -26
 else
     log "python or debug exe missing; screenshot matrix skipped"
 fi
 
 log ""
 log "=== Packaged-product E2E: reported OpenSettings crash scenario (RAC-19) ==="
-STANDALONE_EXE="dist/NotePad-LiteIDE-1.1.0-standalone/NotePadLiteIDE.exe"
+STANDALONE_EXE="dist/NotePad-LiteIDE-1.1.1-standalone/NotePadLiteIDE.exe"
 if [ -f "$STANDALONE_EXE" ]; then
     E2E_DIR="_logs/e2e-standalone"
     rm -rf "$E2E_DIR"

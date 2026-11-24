@@ -3,6 +3,7 @@
 #include "ui/MenuBar.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
@@ -96,8 +97,12 @@ POINT MenuBar::screenAnchor(HWND owner, int index) const {
     POINT point{};
     if (index >= 0 && index < static_cast<int>(menus_.size())) {
         const RectF rect = labelRect(static_cast<std::size_t>(index));
-        point.x = static_cast<LONG>(rect.left);
-        point.y = static_cast<LONG>(rect.bottom);
+        // DIPs -> physical pixels before mapping to screen (FUNC-R5-01/DPI).
+        UINT dpi = owner != nullptr ? ::GetDpiForWindow(owner) : 96;
+        if (dpi == 0) dpi = 96;
+        const float scaleValue = static_cast<float>(dpi) / 96.0f;
+        point.x = static_cast<LONG>(std::lround(rect.left * scaleValue));
+        point.y = static_cast<LONG>(std::lround(rect.bottom * scaleValue));
         ::ClientToScreen(owner, &point);
     }
     return point;
@@ -137,7 +142,8 @@ void MenuBar::openMenu(HWND owner, int index) {
     std::vector<ThemedMenuItem> items = buildMenuItems(index);
     const POINT anchor = screenAnchor(owner, index);
     openIndex_ = index;
-    const UINT selected = popup_.show(owner, std::move(items), anchor, false);
+    const UINT selected =
+        popup_.show(owner, std::move(items), anchor, false, ThemedPopupMenu::OpenTrigger::LeftClick);
     openIndex_ = -1;
     if (selected != 0 && delegate_.onCommand) {
         delegate_.onCommand(static_cast<Command>(selected));

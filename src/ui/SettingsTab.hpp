@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: MIT
-// Embedded graphical Settings tab (GUI-TAB-04 / U1.4): four pages rendered
-// with the D2D widget kit, keyword filtering, atomic config persistence and
-// live apply. It is a virtual tab owned by MainWindow (no TextDocument).
+// Embedded graphical Settings tab (GUI-TAB-04 / U1.4 / v1.1.1 UI-R5-01):
+// four pages rendered with the D2D widget kit, keyword filtering, atomic config
+// persistence and live apply. It is a virtual tab owned by MainWindow (no
+// TextDocument).
+//
+// v1.1.1 fixes: single source of truth for painting and hit-testing (hits are
+// recorded while drawing, then clipped to the scroll viewport), a real top-bar
+// layout with a 12 DIP gap between filter and "open config.json", functional
+// Debug/Release preset buttons (delegate callback), mouse drag support for the
+// font-size slider and clickable -/+ stepper regions, and a clamped scroll
+// viewport with a thin scrollbar.
 #pragma once
 
 #include <windows.h>
 
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/Settings.hpp"
@@ -30,12 +39,20 @@ public:
         std::function<void(const AppSettings&, const std::string& themeName)> onChanged;
         // "打开 config.json 源码" button.
         std::function<void()> onOpenConfigJson;
+        // v1.1.1 (UI-R5-01): Debug/Release build preset really switches the
+        // host window's build preset. Appended field keeps the existing
+        // two-lambda aggregate initialiser in MainWindow compiling.
+        std::function<void(bool debug)> onBuildPresetChanged;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
     void setDelegate(Delegate delegate) { delegate_ = std::move(delegate); }
     void setSettings(const AppSettings& settings, std::string themeName);
     const AppSettings& settings() const { return settings_; }
+    // Mirrors the host window's current build preset so the highlighted pill
+    // always reflects the real state.
+    void setBuildDebugPreset(bool debug) { buildDebugPreset_ = debug; }
+    bool buildDebugPreset() const { return buildDebugPreset_; }
 
     void paint(D2DContext& context, const RectF& area);
     bool onMouseMove(PointF point);
@@ -45,25 +62,45 @@ public:
     bool onKeyDown(WPARAM key);
     bool onChar(wchar_t character);
 
+    // ---- test-only accessors (tests/ui; no effect on production behaviour) --
+    int activePage() const { return static_cast<int>(page_); }
+    RectF navItemRect(int index) const;
+    const AppSettings& settingsForTest() const { return settings_; }
+    void setFilterText(std::string_view text);
+    float scrollOffsetForTest() const { return scrollOffset_; }
+    float maxScrollForTest() const { return maxScroll_; }
+    // Applies the chrome layout (top bar + navigation) and records the chrome
+    // hit rects without needing a Direct2D target. Content-control hits are only
+    // produced by a real paint() pass (tests use a hidden window + D2DContext).
+    void layoutForTest(const RectF& area);
+
 private:
     struct Hit {
         RectF rect;
         int action = 0;
     };
 
-    void rebuildHits(const RectF& area);
+    void layoutChrome(const RectF& area);
     void drawAppearance(D2DContext& context, const RectF& content);
     void drawEditor(D2DContext& context, const RectF& content);
     void drawIntelligence(D2DContext& context, const RectF& content);
     void drawToolchain(D2DContext& context, const RectF& content);
     bool rowVisible(std::wstring_view label) const;
-    void addHit(const RectF& rect, int action);
+    // Chrome controls live outside the scroll viewport.
+    void addChromeHit(const RectF& rect, int action);
+    // Content controls: recorded for the scroll height, clipped to contentRect_
+    // for hit-testing so scrolled-out rows can never steal a click.
+    void addContentHit(const RectF& rect, int action);
+    void recordContentRow(const RectF& rect);
     void notifyChanged();
     void activate(int action);
     void adjust(int action, int delta);
+    void setSliderFromPoint(PointF point);
     bool hitAt(PointF point, int* action) const;
     void moveFocus(int delta);
-    void layoutChrome(const RectF& area);
+    void clampScroll();
+    void drawScrollbar(D2DContext& context);
+    float currentPageContentHeight() const;
 
     FontManager* fonts_ = nullptr;
     ThemeManager* theme_ = nullptr;
@@ -75,16 +112,25 @@ private:
     bool filterFocused_ = false;
     Page page_ = Page::Appearance;
     float scrollOffset_ = 0.0f;
+    float maxScroll_ = 0.0f;
+    float contentHeight_ = 0.0f;  // of the currently painted page
+    float contentBottom_ = 0.0f;  // transient row accumulator during paint
+    float pageHeights_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     PointF hoverPoint_{-1.0f, -1.0f};
     int hoverAction_ = 0;
     int pressedAction_ = 0;
     int focusAction_ = 0;
+    bool draggingSlider_ = false;
+    bool buildDebugPreset_ = true;
     std::vector<Hit> hits_;
     UiWidgetKit kit_;
     RectF area_{};
     RectF navRect_{};
     RectF filterRect_{};
+    RectF openConfigRect_{};
     RectF contentRect_{};
+    RectF sliderRect_{};
+    RectF stepperRect_{};
 };
 
 }  // namespace npide::ui

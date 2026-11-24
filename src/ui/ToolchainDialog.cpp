@@ -17,6 +17,7 @@
 #include "core/PathUtil.hpp"
 #include "core/Settings.hpp"
 #include "ui/D2DContext.hpp"
+#include "ui/DpiGeometry.hpp"
 #include "ui/FontManager.hpp"
 #include "ui/ImageAssets.hpp"
 #include "ui/ModalCard.hpp"
@@ -826,20 +827,20 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_DPICHANGED: {
-            dpi_ = HIWORD(wParam);
-            scale_ = static_cast<float>(dpi_) / 96.0f;
+            // VULN-R5-01: resolve DPI + real client pixels through the shared
+            // helper (never scale-as-DPI, never RECT* pointer bits as size).
+            const DpiChangedArgs dpiArgs = ResolveDpiChanged(hwnd, wParam, lParam);
+            dpi_ = static_cast<UINT>(dpiArgs.dpi + 0.5f);
+            scale_ = dpiArgs.dpi / 96.0f;
             if (ownedFonts_) ownedFonts_->setDpiScale(scale_);
+            // The injected host font manager is shared with the main window, so
+            // its scale must follow this dialog's monitor DPI as well.
+            if (fonts_ != nullptr && fonts_ != ownedFonts_.get()) fonts_->setDpiScale(scale_);
             if (d2d_ && d2d_->valid()) {
-                d2d_->onDpiChanged(scale_, static_cast<UINT>(LOWORD(lParam)),
-                                   static_cast<UINT>(HIWORD(lParam)));
+                d2d_->onDpiChanged(dpiArgs.dpi, dpiArgs.width, dpiArgs.height);
             }
             layoutControls();
-            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-            if (suggested != nullptr) {
-                ::SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                               suggested->right - suggested->left,
-                               suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_ERASEBKGND:

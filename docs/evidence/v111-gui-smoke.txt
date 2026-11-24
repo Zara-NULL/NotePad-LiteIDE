@@ -1,0 +1,15 @@
+=== debug : configure + Debug build ===
+=== release : configure + Release build ===
+=== asan : configure + RelWithDebInfo build ===
+=== CLI contract (DOC-R4-01 / BR-23) ===
+=== Config lifecycle self-check (RAC-19 / RAC-20 / RAC-21) ===
+=== Single-instance self-check (regression) ===
+=== Startup / memory (Release, --benchmark 3 samples) ===
+=== GUI smoke matrix (v1.1.0 debug switches, hidden windows) ===
+smoke[--smoke 4000]=0
+smoke[--open-settings --smoke 4000]=0
+smoke[--open-panel output --smoke 4000]=0
+smoke[--open-panel problems --smoke 4000]=0
+smoke[--open-panel search --smoke 4000]=0
+smoke[--open-toolchain --smoke 4000]=0
+smoke[--open-find --smoke 4000]=0

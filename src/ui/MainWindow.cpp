@@ -169,6 +169,16 @@ MainWindow::~MainWindow() {
     editor_.setDocument(nullptr, nullptr);
 }
 
+bool MainWindow::ShouldRequestComposition(bool experimentalMica,
+                                         const wchar_t* rendererEnvOverride) {
+    if (rendererEnvOverride != nullptr && rendererEnvOverride[0] != L'\0') {
+        const wchar_t first = rendererEnvOverride[0];
+        if (first == L'c' || first == L'C') return true;
+        if (first == L'h' || first == L'H') return false;
+    }
+    return experimentalMica;
+}
+
 int MainWindow::run(int showCommand) {
     if (!registerWindowClass()) return 1;
     if (!createWindow()) return 1;
@@ -211,15 +221,15 @@ bool MainWindow::createWindow() {
     const int workHeight = std::max<LONG>(240, workArea.bottom - workArea.top - 24);
     const int initialWidthPx = std::min(requestedWidthPx, static_cast<int>(workWidth));
     const int initialHeightPx = std::min(requestedHeightPx, static_cast<int>(workHeight));
-    // Product default is the opaque HwndRenderTarget (NFR-01 P0). The
-    // DirectComposition Mica path is opt-in only: NPIDE_RENDERER=composition.
-    // Only the composition opt-in needs WS_EX_NOREDIRECTIONBITMAP.
-    bool requestComposition = false;
-    {
-        wchar_t mode[32]{};
-        const DWORD n = ::GetEnvironmentVariableW(L"NPIDE_RENDERER", mode, 32);
-        requestComposition = n > 0 && (mode[0] == L'c' || mode[0] == L'C');
-    }
+    // FUNC-R5-03 / v1.1.1: experimental Mica setting is the default; the
+    // NPIDE_RENDERER environment variable remains the highest-priority override
+    // (composition/hwnd). Only composition needs WS_EX_NOREDIRECTIONBITMAP.
+    wchar_t rendererOverride[32]{};
+    const DWORD rendererLength =
+        ::GetEnvironmentVariableW(L"NPIDE_RENDERER", rendererOverride, 32);
+    const wchar_t* rendererOverridePtr = rendererLength > 0 ? rendererOverride : nullptr;
+    const bool requestComposition = ShouldRequestComposition(
+        services_->settings.experimentalMica, rendererOverridePtr);
     const DWORD windowExStyle = requestComposition ? WS_EX_NOREDIRECTIONBITMAP : 0;
     hwnd_ = ::CreateWindowExW(windowExStyle, kWindowClass, L"NotePad-LiteIDE", WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, initialWidthPx, initialHeightPx,
@@ -329,7 +339,12 @@ void MainWindow::initializeSubsystems() {
         services_->config ? services_->config->getString("appearance.themeName", "") : std::string());
     settingsTab_->setDelegate(SettingsTab::Delegate{
         [this](const AppSettings& st, const std::string& tn) { applySettingsFromTab(st, tn); },
-        [this]() { openConfigJsonSource(); }});
+        [this]() { openConfigJsonSource(); },
+        [this](bool debug) {
+            buildDebugPreset_ = debug;
+            setTransientMessage(debug ? "已切换 Debug 构建预设" : "已切换 Release 构建预设");
+        }});
+    settingsTab_->setBuildDebugPreset(buildDebugPreset_);
     // ---- components --------------------------------------------------------
     tabBar_.initialize(&fonts_, &theme_, &icons_);
     tabBar_.setDelegate(TabBar::Delegate{
@@ -358,7 +373,8 @@ void MainWindow::initializeSubsystems() {
             items.push_back(ThemedMenuItem{L"关闭", L"", 1, false, false, true});
             items.push_back(ThemedMenuItem{L"关闭其他标签页", L"", 2, false, false, true});
             items.push_back(ThemedMenuItem{L"复制完整路径", L"", 3, false, false, true});
-            const UINT selected = showThemedMenu(std::move(items), anchor, false);
+            const UINT selected = showThemedMenu(std::move(items), anchor, false,
+                                                 ThemedPopupMenu::OpenTrigger::RightClick);
             if (selected == 1) {
                 closeTab(index, false);
             } else if (selected == 2) {
@@ -447,7 +463,8 @@ void MainWindow::initializeSubsystems() {
             items.push_back(ThemedMenuItem{L"复制完整路径", L"", 2});
             items.push_back(ThemedMenuItem{L"", L"", 0, true});
             items.push_back(ThemedMenuItem{L"刷新文件树", L"", 3});
-            const UINT selected = showThemedMenu(std::move(items), anchor, false);
+            const UINT selected = showThemedMenu(std::move(items), anchor, false,
+                                                 ThemedPopupMenu::OpenTrigger::RightClick);
             if (selected == 1) {
                 std::error_code directoryError;
                 if (std::filesystem::is_directory(path, directoryError)) {
@@ -891,6 +908,11 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_LBUTTONUP:
         case WM_MBUTTONUP: {
+            // If any themed popup (menu bar / context / status) owns the mouse
+            // capture, a button-up posted to the owner (e.g. synthetic click in
+            // the screenshot harness) must not steal its capture.
+            const HWND captureNow = ::GetCapture();
+            if (captureNow != nullptr && captureNow != hwnd_) return 0;
             ::ReleaseCapture();
             const PointF dip{static_cast<float>(GET_X_LPARAM(lParam)) / scale(),
                              static_cast<float>(GET_Y_LPARAM(lParam)) / scale()};
@@ -1657,10 +1679,10 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
 }
 
 UINT MainWindow::showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenAnchor,
-                                bool above) {
+                                bool above, ThemedPopupMenu::OpenTrigger trigger) {
     // A hover tooltip must never float over the modal self-drawn menu.
     tooltip_.hide();
-    return themedPopup_.show(hwnd_, std::move(items), screenAnchor, above);
+    return themedPopup_.show(hwnd_, std::move(items), screenAnchor, above, trigger);
 }
 
 void MainWindow::updateTooltip(PointF point) {
@@ -1669,6 +1691,8 @@ void MainWindow::updateTooltip(PointF point) {
         text = tabBar_.tooltipForHovered();
     } else if (breadcrumbVisible_ && breadcrumbRect_.contains(point)) {
         text = breadcrumb_.tooltipTextForHovered();
+    } else if (sidebarVisible_ && sidebarRect_.contains(point)) {
+        text = fileTree_.tooltipForHovered();
     } else if (services_->settings.showStatusBar && statusRect_.contains(point)) {
         const int region = statusBar_.regionAt(point);
         if (region != StatusBar::RegionNone) text = statusTooltipText(region);
@@ -1857,6 +1881,14 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
         statusBar_.onMouseDown(point);
         return;
     }
+    // FUNC-R5-02: the embedded Settings tab owns the whole editor area; route
+    // every button (including right-click) there so nothing falls through to the
+    // hidden editor or its context menu.
+    if (settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
+        settingsTab_->onMouseDown(point);
+        invalidateAll();
+        return;
+    }
     if (button == MouseButton::Left && welcomeVisible_ && editorRect_.contains(point) &&
         welcome_.onMouseDown(point)) {
         invalidateAll();
@@ -1949,8 +1981,14 @@ void MainWindow::handleCaptionButton(PointF point) {
 
 void MainWindow::onKeyDown(WPARAM virtualKey) {
     if (settingsVisible_ && settingsTab_) {
-        if (virtualKey == VK_ESCAPE) { closeSettingsTab(); return; }
-        if (settingsTab_->onKeyDown(virtualKey)) { invalidateAll(); return; }
+        if (virtualKey == VK_ESCAPE) {
+            closeSettingsTab();
+            return;
+        }
+        settingsTab_->onKeyDown(virtualKey);
+        // FUNC-R5-02: never leak keys into the hidden editor while settings is up.
+        invalidateAll();
+        return;
     }
     const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -2000,7 +2038,11 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
 }
 
 void MainWindow::onChar(wchar_t character) {
-    if (settingsVisible_ && settingsTab_ && settingsTab_->onChar(character)) { invalidateAll(); return; }
+    if (settingsVisible_ && settingsTab_) {
+        settingsTab_->onChar(character);
+        invalidateAll();
+        return;  // FUNC-R5-02: consume typing for the settings filter box.
+    }
     if (quickJump_.visible()) {
         if (quickJump_.handleChar(character)) {
             invalidateAll();
@@ -2392,7 +2434,6 @@ void MainWindow::applySettingsFromTab(const AppSettings& settings,
     if (!themeName.empty() && theme_ .setThemeByName(themeName)) {
         services_->settings.theme = theme_.effectiveDark() ? ThemeMode::Dark : ThemeMode::Light;
     }
-    services_->settings.theme = services_->settings.theme;
     if (services_->config != nullptr) {
         if (!configJsonDirtyInEditor()) {
             services_->settings.SaveTo(*services_->config);

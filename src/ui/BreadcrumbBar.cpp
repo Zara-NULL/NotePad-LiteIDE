@@ -18,6 +18,7 @@ constexpr float kPadding = 8.0f;
 constexpr float kSeparatorWidth = 16.0f;
 constexpr float kSegmentPadding = 4.0f;
 constexpr float kIconWidth = 16.0f;
+constexpr float kIconGap = 2.0f;  // UI-R5-03: icon/text breathing room
 constexpr char kEllipsis[] = "\xE2\x80\xA6";
 
 // U1.3: AST symbol segments get a semantic icon + tint (same palette as the
@@ -71,8 +72,9 @@ void BreadcrumbBar::layout() {
         return fonts_->measureWidth(text, format);
     };
     const auto segmentWidth = [&](const BreadcrumbSegment& segment, bool withIcon) {
+        // UI-R5-03: unified icon gap + 2 DIP slack so 150%/200% never clips.
         return fonts_->measureWidth(segment.label, format) + kSegmentPadding * 2.0f +
-               (withIcon ? kIconWidth : 0.0f);
+               (withIcon ? kIconWidth + kIconGap : 0.0f) + 2.0f;
     };
 
     std::vector<BreadcrumbSegment> path;

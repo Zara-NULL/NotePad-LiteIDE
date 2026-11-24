@@ -1,0 +1,68 @@
+
+=== debug : configure + Debug build ===
+BUILD OK (debug)
+CTEST PASS (debug)
+1/9 Test #1: npide_test_core ..................   Passed   14.03 sec
+2/9 Test #2: npide_test_security ..............   Passed    3.10 sec
+3/9 Test #3: npide_test_editor ................   Passed    3.56 sec
+4/9 Test #4: npide_test_intel .................   Passed   12.89 sec
+5/9 Test #5: npide_test_toolchain .............   Passed    8.45 sec
+6/9 Test #6: npide_test_ui ....................   Passed    1.90 sec
+7/9 Test #7: npide_fuzz_smoke .................   Passed    3.70 sec
+8/9 Test #8: npide_bench ......................   Passed   64.43 sec
+9/9 Test #9: npide_mock_lsp_server ............   Passed    0.01 sec
+100% tests passed, 0 tests failed out of 9
+
+=== release : configure + Release build ===
+BUILD OK (release)
+CTEST PASS (release)
+1/9 Test #1: npide_test_core ..................   Passed    9.75 sec
+2/9 Test #2: npide_test_security ..............   Passed    1.40 sec
+3/9 Test #3: npide_test_editor ................   Passed    1.09 sec
+4/9 Test #4: npide_test_intel .................   Passed    5.50 sec
+5/9 Test #5: npide_test_toolchain .............   Passed    7.44 sec
+6/9 Test #6: npide_test_ui ....................   Passed    1.33 sec
+7/9 Test #7: npide_fuzz_smoke .................   Passed    0.70 sec
+8/9 Test #8: npide_bench ......................   Passed   55.51 sec
+9/9 Test #9: npide_mock_lsp_server ............   Passed    0.01 sec
+100% tests passed, 0 tests failed out of 9
+
+=== asan : configure + RelWithDebInfo build ===
+BUILD OK (asan)
+CTEST PASS (asan)
+1/9 Test #1: npide_test_core ..................   Passed   17.64 sec
+2/9 Test #2: npide_test_security ..............   Passed    2.15 sec
+3/9 Test #3: npide_test_editor ................   Passed    2.00 sec
+4/9 Test #4: npide_test_intel .................   Passed   19.53 sec
+5/9 Test #5: npide_test_toolchain .............   Passed    9.39 sec
+6/9 Test #6: npide_test_ui ....................   Passed    1.40 sec
+7/9 Test #7: npide_fuzz_smoke .................   Passed    8.32 sec
+8/9 Test #8: npide_bench ......................   Passed   83.54 sec
+9/9 Test #9: npide_mock_lsp_server ............   Passed    0.04 sec
+100% tests passed, 0 tests failed out of 9
+
+=== CLI contract (DOC-R4-01 / BR-23) ===
+--print-version: NotePad-LiteIDE 1.1.1 (C++20 Win32 / Direct2D / DirectWrite) 独立洁净室实现，与 Microsoft 无关联。MIT License。 
+--print-help contains '1.1.0': 0
+
+=== Config lifecycle self-check (RAC-19 / RAC-20 / RAC-21) ===
+{"baseDir":"D:\\DSh workspace\\NotePad-LiteIDE\\build\\release\\Release\\npide-config-selftest-51812\\exe\\userdata","forcePortable":true,"materialized":true,"ok":true,"recentFilesFiltered":true,"roundtrip":true,"schema":true}
+config-self-test exit=0
+
+=== Single-instance self-check (regression) ===
+SINGLEINSTANCE_SELFTEST begin rounds=20
+SINGLEINSTANCE_SELFTEST PASS rounds=20/20 stop_max_us=472 stop_avg_us=303 paths_received=40 uaf=0
+
+=== Startup / memory (Release, --benchmark 3 samples) ===
+sample1: NPIDE_BENCHMARK startup_first_frame_ms=69.52 ws_mb_initial=39.25 ws_mb_idle=17.86 private_mb_idle=28.55 renderer=hwnd
+sample2: NPIDE_BENCHMARK startup_first_frame_ms=86.70 ws_mb_initial=40.11 ws_mb_idle=17.98 private_mb_idle=29.89 renderer=hwnd
+sample3: NPIDE_BENCHMARK startup_first_frame_ms=81.67 ws_mb_initial=39.48 ws_mb_idle=18.70 private_mb_idle=35.20 renderer=hwnd
+
+=== GUI smoke matrix (v1.1.0 debug switches, hidden windows) ===
+smoke[--smoke 4000]=0
+smoke[--open-settings --smoke 4000]=0
+smoke[--open-panel output --smoke 4000]=0
+smoke[--open-panel problems --smoke 4000]=0
+smoke[--open-panel search --smoke 4000]=0
+smoke[--open-toolchain --smoke 4000]=0
+smoke[--open-find --smoke 4000]=0
