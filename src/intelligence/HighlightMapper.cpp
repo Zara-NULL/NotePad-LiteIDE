@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "intelligence/LanguageData.hpp"
+#include "intelligence/SyntaxRuleEngine.hpp"
+#include "intelligence/TsEngine.hpp"
 
 namespace npide {
 namespace {
@@ -49,6 +51,8 @@ constexpr CaptureStyleEntry kCaptureStyles[] = {
     {"function.special", StyleId::Function},
     {"method", StyleId::Function},
     {"method.call", StyleId::Function},
+    {"function.method", StyleId::Function},
+    {"embedded", StyleId::Variable},
     {"macro", StyleId::Macro},
 
     {"type", StyleId::Type},
@@ -58,6 +62,7 @@ constexpr CaptureStyleEntry kCaptureStyles[] = {
 
     {"string", StyleId::String},
     {"string.escape", StyleId::String},
+    {"string.special", StyleId::String},
     {"string.special.key", StyleId::String},
     {"escape", StyleId::String},
     {"number", StyleId::Number},
@@ -72,6 +77,7 @@ constexpr CaptureStyleEntry kCaptureStyles[] = {
     {"variable.member", StyleId::Variable},
     {"variable.parameter", StyleId::Parameter},
     {"property", StyleId::Property},
+    {"property.definition", StyleId::Property},
     {"field", StyleId::Property},
     {"label", StyleId::Variable},
     {"attribute", StyleId::Attribute},
@@ -190,6 +196,9 @@ struct LexerTraits {
     bool yamlKeys = false;             // key: / - key:
     bool tomlKeys = false;             // key = / [section]
     bool yamlTomlHash = false;         // '#' is only a comment at line start / after space
+    bool pythonPrefixes = false;       // r/f/b/u""" prefixes
+    bool pythonDecorators = false;     // @decorator
+    bool goRawStrings = false;         // `raw` strings
 };
 
 LexerTraits traitsFor(LanguageId language) {
@@ -213,6 +222,7 @@ LexerTraits traitsFor(LanguageId language) {
                                      language == LanguageId::CSharp;
             traits.csharpStrings = language == LanguageId::CSharp;
             traits.rustLifetimes = language == LanguageId::Rust;
+            traits.goRawStrings = language == LanguageId::Go;
             traits.jsTemplateStrings =
                 language == LanguageId::JavaScript || language == LanguageId::TypeScript;
             break;
@@ -244,10 +254,26 @@ LexerTraits traitsFor(LanguageId language) {
             traits.family = Family::Batch;
             traits.remComments = true;
             break;
+        case LanguageId::Shell:
+            traits.family = Family::Hash;
+            traits.lineHash = true;
+            traits.dollarVariables = true;
+            break;
+        case LanguageId::Java:
+            traits.family = Family::CLike;
+            traits.lineSlashSlash = true;
+            traits.blockCStyle = true;
+            break;
+        case LanguageId::Css:
+            traits.family = Family::CLike;
+            traits.blockCStyle = true;
+            break;
         case LanguageId::Python:
             traits.family = Family::Hash;
             traits.lineHash = true;
             traits.pythonTripleStrings = true;
+            traits.pythonPrefixes = true;
+            traits.pythonDecorators = true;
             break;
         case LanguageId::Yaml:
             traits.family = Family::Yaml;
@@ -539,8 +565,17 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                                                            Size firstLine, Size lastLine) {
     std::vector<StyledSpan> out;
     const LexerTraits traits = traitsFor(language);
-    if (traits.family == Family::None || text.empty()) return out;
+    if (text.empty()) return out;
     if (firstLine > lastLine) return out;
+    // Languages without a Tree-sitter grammar may still have declarative rules
+    // (resources/syntaxes/<id>.syntax.json) - route them to the rule engine.
+    // This must run before the Family::None early return so purely declarative
+    // languages (SQL/HTML/XML/INI/Makefile/Dockerfile) are not dropped.
+    if (!TsEngine::grammarAvailable(language) && SyntaxRuleEngine::hasRules(language)) {
+        const Size lineCount = lastLine >= firstLine ? lastLine - firstLine + 1 : 0;
+        return SyntaxRuleEngine::instance().highlight(text, language, firstLine, lineCount);
+    }
+    if (traits.family == Family::None) return out;
     if (traits.family == Family::Markdown) {
         highlightMarkdown(text, firstLine, lastLine, out);
         return out;
@@ -608,7 +643,8 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                 continue;
             }
         }
-        if (traits.family == Family::Lua && c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+        if (traits.family == Family::Lua && c == '-' && i + 1 < text.size() && text[i + 1] == '-' &&
+            !(i + 2 < text.size() && text[i + 2] == '[')) {
             scanLineCommentToEol(i);
             continue;
         }
@@ -701,7 +737,8 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                 consume(scanVerbatimString(text, i + 1), StyleId::String);
                 continue;
             }
-            if (i + 1 < text.size() && text[i] == '$' && text[i + 1] == '"') {
+            if (i + 1 < text.size() && text[i] == '$' && text[i + 1] == '"' &&
+                !(i + 3 < text.size() && text[i + 2] == '"' && text[i + 3] == '"')) {
                 consume(scanQuoted(text, i + 1, false), StyleId::String);
                 continue;
             }
@@ -724,6 +761,37 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                     consume(scanRawString(text, afterDollars), StyleId::String);
                     continue;
                 }
+            }
+        }
+        // Python string prefixes (r/f/b/u, rf/fr/br) before the quote.
+        if (traits.pythonPrefixes && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+            std::size_t prefixEnd = i;
+            while (prefixEnd < text.size() && prefixEnd - i < 2 &&
+                   (text[prefixEnd] == 'r' || text[prefixEnd] == 'R' || text[prefixEnd] == 'f' ||
+                    text[prefixEnd] == 'F' || text[prefixEnd] == 'b' || text[prefixEnd] == 'B' ||
+                    text[prefixEnd] == 'u' || text[prefixEnd] == 'U')) {
+                ++prefixEnd;
+            }
+            if (prefixEnd > i && prefixEnd < text.size() &&
+                (text[prefixEnd] == '"' || text[prefixEnd] == '\'')) {
+                const char quote = text[prefixEnd];
+                const bool triple = prefixEnd + 2 < text.size() && text[prefixEnd + 1] == quote &&
+                                    text[prefixEnd + 2] == quote;
+                std::size_t end = prefixEnd;
+                if (triple) {
+                    end = scanTripleQuoted(text, prefixEnd);
+                } else {
+                    end = scanQuoted(text, prefixEnd, false);
+                }
+                emitSpan(out, text, i, end, line, i - lineStart, StyleId::String, firstLine, lastLine);
+                for (std::size_t k = i; k < end; ++k) {
+                    if (text[k] == '\n') {
+                        ++line;
+                        lineStart = k + 1;
+                    }
+                }
+                i = end;
+                continue;
             }
         }
         if (traits.pythonTripleStrings && (c == '"' || c == '\'') && i + 2 < text.size() &&
@@ -755,6 +823,20 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
             std::size_t end = i + 2;
             while (end < text.size() && (asciiIsAlnum(text[end]) || text[end] == '_')) ++end;
             emitSpan(out, text, i, end, line, i - lineStart, StyleId::Type, firstLine, lastLine);
+            i = end;
+            continue;
+        }
+        if (traits.goRawStrings && c == '`') {
+            std::size_t end = i + 1;
+            while (end < text.size() && text[end] != '`') ++end;
+            if (end < text.size()) ++end;
+            emitSpan(out, text, i, end, line, i - lineStart, StyleId::String, firstLine, lastLine);
+            for (std::size_t k = i; k < end; ++k) {
+                if (text[k] == '\n') {
+                    ++line;
+                    lineStart = k + 1;
+                }
+            }
             i = end;
             continue;
         }
@@ -813,6 +895,24 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
             }
         }
 
+        // Python decorators (@decorator / @module.decorator).
+        if (traits.pythonDecorators && c == '@' && (i == lineStart || isSpace(text[i - 1])) &&
+            i + 1 < text.size() && (asciiIsUpper(text[i + 1]) || asciiIsLower(text[i + 1]) ||
+                                    text[i + 1] == '_')) {
+            std::size_t end = i + 1;
+            while (end < text.size()) {
+                const char dc = text[end];
+                if (asciiIsAlnum(dc) || dc == '_' || dc == '.') {
+                    ++end;
+                    continue;
+                }
+                break;
+            }
+            emitSpan(out, text, i, end, line, i - lineStart, StyleId::Attribute, firstLine, lastLine);
+            i = end;
+            continue;
+        }
+
         // ---- YAML / TOML keys & sections ---------------------------------
         if (traits.yamlKeys || traits.tomlKeys) {
             bool atLineStart = true;
@@ -839,7 +939,13 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                 if (traits.yamlKeys && c == '-') keyStart = skipSpace(text, i + 1);
                 const char separator = traits.tomlKeys ? '=' : ':';
                 const std::size_t separatorPos = text.find(separator, keyStart);
-                if (keyStart < lineEnd && separatorPos != std::string_view::npos &&
+                bool separatorBoundaryOk = true;
+                if (traits.yamlKeys && separatorPos != std::string_view::npos && separatorPos < lineEnd) {
+                    // YAML only allows `key: value` / `key:`; `https://x` is not a key.
+                    const std::size_t after = separatorPos + 1;
+                    separatorBoundaryOk = after >= lineEnd || isSpace(text[after]);
+                }
+                if (separatorBoundaryOk && keyStart < lineEnd && separatorPos != std::string_view::npos &&
                     separatorPos < lineEnd) {
                     std::size_t keyEnd = separatorPos;
                     while (keyEnd > keyStart && isSpace(text[keyEnd - 1])) --keyEnd;

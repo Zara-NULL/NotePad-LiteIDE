@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "languageId": "go",
+  "name": "Go",
+  "extensions": [
+    ".go"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "//"
+  ],
+  "blockComment": [
+    {
+      "start": "/*",
+      "end": "*/"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false,
+      "prefixes": [
+        "r"
+      ]
+    },
+    {
+      "start": "`",
+      "end": "`",
+      "escape": "",
+      "multiline": true
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "\\",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var"
+  ],
+  "keywordGroups": [
+    {
+      "style": "type",
+      "words": [
+        "bool",
+        "byte",
+        "complex64",
+        "complex128",
+        "error",
+        "float32",
+        "float64",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "rune",
+        "string",
+        "uint",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uintptr",
+        "any",
+        "comparable"
+      ]
+    },
+    {
+      "style": "function",
+      "words": [
+        "append",
+        "cap",
+        "clear",
+        "close",
+        "complex",
+        "copy",
+        "delete",
+        "imag",
+        "len",
+        "make",
+        "max",
+        "min",
+        "new",
+        "panic",
+        "print",
+        "println",
+        "real",
+        "recover"
+      ]
+    },
+    {
+      "style": "constant",
+      "words": [
+        "true",
+        "false",
+        "nil",
+        "iota"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

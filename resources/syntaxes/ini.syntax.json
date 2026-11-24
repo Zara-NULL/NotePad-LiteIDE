@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "languageId": "ini",
+  "name": "INI",
+  "extensions": [
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".properties",
+    ".editorconfig",
+    ".gitconfig"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    ";",
+    "#"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "true",
+    "false",
+    "yes",
+    "no",
+    "on",
+    "off"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [
+    {
+      "kind": "ini-section",
+      "regex": "^\\s*\\[.*\\]\\s*$",
+      "style": "type"
+    },
+    {
+      "kind": "ini-key",
+      "regex": "^\\s*[A-Za-z0-9_.-]+\\s*[=:]",
+      "style": "property"
+    }
+  ],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

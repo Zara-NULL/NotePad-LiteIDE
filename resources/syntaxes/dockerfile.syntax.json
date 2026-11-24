@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "languageId": "dockerfile",
+  "name": "Dockerfile",
+  "extensions": [
+    "Dockerfile",
+    "dockerfile",
+    ".dockerfile"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "${",
+      "end": "}"
+    },
+    {
+      "start": "$",
+      "end": "",
+      "requireIdentifier": true
+    }
+  ],
+  "keywords": [
+    "FROM",
+    "RUN",
+    "CMD",
+    "LABEL",
+    "MAINTAINER",
+    "EXPOSE",
+    "ENV",
+    "ADD",
+    "COPY",
+    "ENTRYPOINT",
+    "VOLUME",
+    "USER",
+    "WORKDIR",
+    "ARG",
+    "ONBUILD",
+    "STOPSIGNAL",
+    "HEALTHCHECK",
+    "SHELL",
+    "AS"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [
+    {
+      "kind": "docker-instruction",
+      "regex": "^\\s*(FROM|RUN|CMD|COPY|ADD|ENV|ARG|WORKDIR|EXPOSE|ENTRYPOINT|VOLUME|USER|LABEL|SHELL|HEALTHCHECK|STOPSIGNAL|ONBUILD)\\b",
+      "style": "keyword"
+    }
+  ],
+  "keyStyle": "property",
+  "nestedBlocks": false,
+  "heredoc": {
+    "startRegex": "<<-?\\s*([A-Za-z_][A-Za-z0-9_]*)",
+    "endRegex": "^\\s*\\1\\s*$",
+    "style": "string"
+  }
+}

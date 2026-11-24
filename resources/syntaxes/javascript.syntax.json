@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "languageId": "javascript",
+  "name": "JavaScript",
+  "extensions": [
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "//"
+  ],
+  "blockComment": [
+    {
+      "start": "/*",
+      "end": "*/"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "`",
+      "end": "`",
+      "escape": "\\",
+      "multiline": true
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "${",
+      "end": "}"
+    }
+  ],
+  "keywords": [
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "get",
+    "set"
+  ],
+  "keywordGroups": [
+    {
+      "style": "function",
+      "words": [
+        "console",
+        "JSON",
+        "Math",
+        "Object",
+        "Array",
+        "String",
+        "Number",
+        "Boolean",
+        "Promise",
+        "Date",
+        "RegExp",
+        "Map",
+        "Set",
+        "Symbol",
+        "Error",
+        "parseInt",
+        "parseFloat",
+        "isNaN",
+        "isFinite",
+        "encodeURIComponent",
+        "decodeURIComponent",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "fetch",
+        "document",
+        "window",
+        "localStorage",
+        "sessionStorage"
+      ]
+    },
+    {
+      "style": "constant",
+      "words": [
+        "NaN",
+        "Infinity",
+        "globalThis"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

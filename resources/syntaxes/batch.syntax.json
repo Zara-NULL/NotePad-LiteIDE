@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "languageId": "batch",
+  "name": "Batch",
+  "extensions": [
+    ".bat",
+    ".cmd"
+  ],
+  "caseInsensitive": true,
+  "lineComment": [
+    "::"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "%",
+      "end": "%"
+    },
+    {
+      "start": "!",
+      "end": "!"
+    }
+  ],
+  "keywords": [
+    "echo",
+    "set",
+    "if",
+    "else",
+    "for",
+    "in",
+    "do",
+    "goto",
+    "call",
+    "pause",
+    "exit",
+    "rem",
+    "shift",
+    "start",
+    "cd",
+    "chdir",
+    "md",
+    "mkdir",
+    "rd",
+    "rmdir",
+    "del",
+    "erase",
+    "copy",
+    "xcopy",
+    "robocopy",
+    "move",
+    "rename",
+    "ren",
+    "type",
+    "find",
+    "findstr",
+    "setlocal",
+    "endlocal",
+    "enabledelayedexpansion",
+    "disabledelayedexpansion",
+    "pushd",
+    "popd",
+    "title",
+    "color",
+    "mode",
+    "timeout",
+    "choice",
+    "tasklist",
+    "taskkill",
+    "sc",
+    "net",
+    "reg",
+    "attrib",
+    "where",
+    "powershell",
+    "cls",
+    "ver",
+    "vol",
+    "path",
+    "setx",
+    "off",
+    "on"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

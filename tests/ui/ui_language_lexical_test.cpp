@@ -14,6 +14,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "intelligence/HighlightMapper.hpp"
+#include "intelligence/SyntaxRuleEngine.hpp"
 #include "intelligence/Types.hpp"
 
 namespace {
@@ -28,7 +29,13 @@ std::vector<StyledSpan> Lex(const std::string& text, LanguageId language) {
     for (const char ch : text) {
         if (ch == '\n') ++lineCount;
     }
-    return HighlightMapper::lexicalHighlights(text, language, 0, lineCount - 1);
+    // v1.2.0: tree-sitter-backed languages are coloured by the syntax rule
+    // engine (which merges the lexical mapper spans); the mapper alone remains
+    // the large-file degradation fallback.
+    if (npide::SyntaxRuleEngine::hasRules(language)) {
+        return npide::SyntaxRuleEngine::instance().highlight(text, language, 0, lineCount);
+    }
+    return HighlightMapper::lexicalHighlights(text, language, 0, lineCount);
 }
 
 std::vector<std::string_view> Lines(const std::string& text) {

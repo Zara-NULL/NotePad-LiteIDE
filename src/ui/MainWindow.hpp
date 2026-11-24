@@ -18,6 +18,7 @@
 #include "app/CommandLine.hpp"
 #include "core/Settings.hpp"
 #include "editor/SearchEngine.hpp"
+#include "intelligence/LspTypes.hpp"
 #include "intelligence/Types.hpp"
 #include "platform/ImeBridge.hpp"
 #include "toolchain/ToolchainTypes.hpp"
@@ -69,6 +70,11 @@ public:
     int run(int showCommand);
     HWND hwnd() const { return hwnd_; }
 
+    // v1.2.0 T0.2 test-only hook (RAC-47): pure classification of a system key.
+    // true  => OS shortcut, must go to DefWindowProcW (Alt+F4/Alt+Space/Alt+Tab)
+    // false => route to the app command router (Alt+Up/Down/Z, F10, ...)
+    static bool RouteSystemKeyForTest(UINT virtualKey, bool altDown);
+
     // FUNC-R5-03: composition decision helper (public for unit tests).
     // NPIDE_RENDERER override wins; otherwise the experimental Mica setting is
     // the product default (v1.1.1).
@@ -105,6 +111,14 @@ private:
         std::vector<ProblemRow> problems;
     };
 
+    // v1.2.0 xref debounce timer ids / delays shared with the command file.
+    static constexpr UINT_PTR kTimerSymbolHighlight = 11;
+    static constexpr UINT_PTR kTimerIndexUpdate = 12;
+    static constexpr UINT_PTR kTimerSemanticTokens = 13;
+    static constexpr UINT kSymbolHighlightDebounceMs = 120;
+    static constexpr UINT kIndexUpdateDebounceMs = 180;
+    static constexpr UINT kSemanticTokenDebounceMs = 260;
+
     // ---- window plumbing ------------------------------------------------
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -130,6 +144,8 @@ private:
     void onDpiChanged(UINT dpi, const RECT* suggested);
     void onKeyDown(WPARAM virtualKey);
     void onChar(wchar_t character);
+    // TRUE when the caret sits right after ./->/:: (member completion context).
+    bool isMemberAccessContext() const;
     void onMouseDown(PointF point, MouseButton button, int clickCount);
     void onMouseMove(PointF point, bool dragging);
     void onMouseUp(PointF point, MouseButton button);
@@ -290,6 +306,42 @@ private:
     void onEditorContextMenu(PointF clientPoint, bool fromKeyboard);
     void updateEditorForActiveTab();
     void notifyLspDocumentOpen(TabState& tab);
+
+    // ---- v1.2.0 xref surface (T2.1 / T2.2 / T2.3 / T0.3 / T0.4) -------------------
+    // 120 ms debounced same-symbol read/write highlight of the caret word.
+    void scheduleSymbolHighlight();
+    void refreshSymbolHighlightNow();
+    // Dual-source identifier hover card (LSP hover first, then index/resolver).
+    void requestHoverCardFor(const std::string& word, PointF anchor);
+    void clearHoverCard();
+    void onEditorSignatureHelpRequested(Size offset);
+    void onEditorCodeLensActivated(Size offset);
+    void rebuildCodeLens();
+    // Alt+F12 read-only peek of the definition (line +/- 10).
+    void peekDefinition();
+    void showPeekPreviewFor(const std::string& file, int line);
+    // 180 ms debounced background workspace-index update (T0.3 ④).
+    void scheduleWorkspaceIndexUpdate();
+    void flushWorkspaceIndexUpdate();
+    // T0.4 asynchronous semantic-token overlay with generation checks.
+    void scheduleSemanticTokens();
+    void requestSemanticTokensNow();
+    // Feeds ContextDependencyResolver #include/import results to the LSP
+    // manager and WorkspaceSymbolIndex ranking (T0.3 ④).
+    void applyPreferredDependencyFiles();
+    // Cold-start race fix (T0.3 ③): re-send didOpen for already opened tabs
+    // once server discovery finished.
+    void reopenLspDocuments();
+    // Applies the enableLsp / enableWorkspaceIndex switches at runtime.
+    void applyIntelligenceToggles();
+    // Starts the workspace index only once per workspace root (start() always
+    // rebuilds from scratch, so it must never run on every settings change).
+    void ensureWorkspaceIndexStarted();
+    // Pushes the current caret location onto the Alt+Left/Right history stack.
+    void pushNavigationHistory();
+    // v1.2.0 T2.3: merges LSP textDocument/references hits into the SearchResults
+    // panel opened by findReferences() (LSP priority, dedup by file+line+col).
+    void mergeLspReferences(const std::string& word, std::vector<LspLocation> locations);
 
     // ---- misc ------------------------------------------------------------------------
     void showAbout();
@@ -476,6 +528,19 @@ private:
     UINT_PTR idleTrimTimer_ = 0;
     UINT_PTR benchmarkTimer_ = 0;
     UINT_PTR statusPulseTimer_ = 0;
+    // v1.2.0: xref / index / semantic-token debounce timers.
+    UINT_PTR symbolTimer_ = 0;
+    UINT_PTR indexTimer_ = 0;
+    UINT_PTR semanticTimer_ = 0;
+    std::uint64_t semanticGeneration_ = 0;
+    std::uint64_t hoverGeneration_ = 0;
+    std::uint64_t signatureGeneration_ = 0;
+    std::string pendingIndexFile_;
+    bool pendingIndexDirty_ = false;
+    // De-duplication / one-shot guards for the xref services.
+    std::string hoverRequestedWord_;
+    std::filesystem::path indexedWorkspaceRoot_;
+    std::filesystem::path resolverConfiguredRoot_;
     // Lifetime token for the DiagnosticBus listener (the bus outlives the window
     // and has no removeListener API).
     std::shared_ptr<std::atomic<HWND>> liveWindow_;

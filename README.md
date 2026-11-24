@@ -3,7 +3,7 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.1.2`（GUI 美化 + 六次审查多语言高亮修复版）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.2.0`（GUI 美化 + 真实多语言高亮/引用感知版）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
 - 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）、`VULN/ADV/RTASK/CR-NPIDE-004`（五次）· `...-005`（六次）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
@@ -237,7 +237,22 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 
 ---
 
-## 6 已知限制（v1.1.0）
+## 5.1 v1.2.0 多语言与引用感知能力
+
+- **17+ 语言真实语法高亮**：9 门 MIT Tree-sitter（Python/Go/C#/Bash/Rust/JavaScript/TypeScript/YAML/TOML）
+  与 22 套声明式 `resources/syntaxes/*.syntax.json` 规则（Shell/SQL/HTML/XML/CSS/Java/INI/Makefile/
+  Dockerfile 等），全部语言在无 LSP 时也有彩色高亮；声明式规则支持跨行注释/字符串/heredoc/插值，
+  portable 包可在 `syntaxes/` 目录自定义扩展，standalone 内嵌零外部依赖。
+- **编辑区引用感知**：光标同名符号读写高亮（读/写不同底框 + 滚动条刻度）、双源悬停符号卡（LSP 优先，
+  回退本地工程索引）、参数签名卡、行末 `N refs` CodeLens、Alt+F12 Peek 预览、Ctrl+Hover 下划线 +
+  Ctrl+Click 跳转；Shift+F12 跨工程引用、`.`/`->`/`::` 成员补全、F12 消歧与 Alt+←/→ 导航历史。
+- **LSP 扩展**：Python/Go/C#/JS/TS/Shell 服务自动探测（pyright|pylsp、gopls、csharp-ls、tsserver、
+  bash-language-server），`resources/lsp/servers.json` 可扩展；冷启动 didOpen 竞态、语义令牌叠色与
+  开关实时生效已修复。
+- 上述能力的像素级验收由 `tools/capture_v120_matrix.sh` + `tools/check_highlight_colors.py` 强制执行
+  （全灰截图 0 个同色 run，必定 FAIL），杜绝“文件大小通过、实际全灰”的假验收。
+
+## 6 已知限制（v1.2.0）
 
 - P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
 - **渲染与内存**：产品默认使用 **HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、
@@ -255,3 +270,5 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 - 发布二进制未做 Authenticode 数字签名（见 `RSK-09`：可本地复现构建或自行签名；不提供伪造签名）。
 - 首帧 40 ms 解析门禁对宿主机负载敏感，发布/CI 门禁建议在无并行编译的安静环境执行（详见 `docs/ACCEPTANCE.md`）。
 - 代码调试器、插件市场、云端同步按需求单“明确不做”范围不提供。
+- 非 Tree-sitter 语言的折叠/大纲/引用为启发式词法兜底（多行签名、宏内声明可能漏识别）；
+  Python/Go/C#/JS/TS/Lua 的真实语义能力依赖宿主是否安装对应 LSP server（不随产品分发）。

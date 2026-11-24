@@ -662,6 +662,23 @@ void LspClient::requestDefinition(const std::string& uri, std::size_t line, std:
                       });
 }
 
+void LspClient::requestReferences(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                                  bool includeDeclaration, LocationsCallback callback) {
+    json params = json::object();
+    json document = json::object();
+    document["uri"] = uri;
+    params["textDocument"] = std::move(document);
+    params["position"] = positionJson(line, utf16Char);
+    json context = json::object();
+    context["includeDeclaration"] = includeDeclaration;
+    params["context"] = std::move(context);
+    impl_->requestRaw("textDocument/references", params.dump(),
+                      [callback = std::move(callback)](const std::string& result, bool ok) {
+                          if (callback) callback(ok ? lsp::parseLocations(result)
+                                                    : std::vector<LspLocation>{});
+                      });
+}
+
 void LspClient::requestHover(const std::string& uri, std::size_t line, std::size_t utf16Char,
                              HoverCallback callback) {
     json params = json::object();

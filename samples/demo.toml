@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# NotePad-LiteIDE TOML 语法演示（七次审查 RAC-41）：段头、数组、内联表、三引号。
+title = "NotePad-LiteIDE"
+
+[project]
+name = "notepad-liteide"
+version = "1.2.0"
+
+[[features]]
+name = "highlighting"
+enabled = true
+
+[compiler.msvc]
+path = 'C:\VS2026\VS2026'
+flags = ["/W4", "/O2"]
+
+[description]
+text = """
+多行三引号字符串
+second line
+"""

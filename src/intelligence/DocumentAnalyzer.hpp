@@ -66,6 +66,10 @@ public:
     // Node ranges for folding (start/end lines).
     std::vector<FoldRegion> foldRegions() const;
 
+    // T1.5: the fold region that starts on `startLine` (line-number gutter click
+    // target), or nullopt when that line has no foldable block.
+    std::optional<FoldRegion> foldRegionAt(Size startLine) const;
+
     // Publishes syntax ERROR/MISSING nodes into the shared diagnostic bus.
     void publishSyntaxDiagnostics();
 

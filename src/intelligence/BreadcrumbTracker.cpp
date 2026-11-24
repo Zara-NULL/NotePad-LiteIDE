@@ -942,37 +942,111 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
     };
 
     if (language == LanguageId::Yaml || language == LanguageId::Toml) {
-        std::vector<std::uint32_t> sectionRows;
-        std::vector<std::int32_t> sectionIndices;
+        // Indentation hierarchy: nested YAML keys keep their level, so the
+        // breadcrumb path is `server.tls.cert` instead of three flat siblings
+        // (HL-R7-04 / BR-47).
+        struct IndentScope {
+            Size indent = 0;
+            std::int32_t scope = -1;
+        };
+        std::vector<IndentScope> stack;
+        std::vector<std::int32_t> danglingScopes;
+        std::vector<std::uint32_t> danglingStartRows;
+        const auto closeScope = [&](std::int32_t index, std::uint32_t endRow) {
+            Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+            setSpan(scope, scope.startRow, std::max<std::uint32_t>(scope.startRow, endRow));
+        };
         for (std::uint32_t row = 0; row <= lastRow; ++row) {
-            const std::string_view line = trimView(lineAt(row));
-            if (line.empty() || line.front() == '#') continue;
-            if (language == LanguageId::Toml && line.front() == '[') {
-                const std::size_t close = line.find(']');
-                const std::string label =
-                    trimmedCopy(line.substr(1, close == std::string_view::npos ? line.size() - 1 : close - 1));
+            const std::string_view raw = lineAt(row);
+            Size indent = 0;
+            while (indent < raw.size() && (raw[indent] == ' ' || raw[indent] == '\t')) ++indent;
+            std::string_view body = trimView(raw.substr(indent));
+            if (body.empty() || body.front() == '#') continue;
+            if (language == LanguageId::Yaml) {
+                if (body == "---" || body == "...") continue;
+            }
+            Size effectiveIndent = indent;
+            if (language == LanguageId::Yaml && body.size() > 1 && body.front() == '-' &&
+                (body[1] == ' ' || body[1] == '\t')) {
+                body = trimView(body.substr(1));
+                effectiveIndent += 2;
+                if (body.empty() || body.front() == '#') continue;
+            }
+            if (language == LanguageId::Toml && body.front() == '[') {
+                while (!stack.empty()) {
+                    closeScope(stack.back().scope, row > 0 ? row - 1 : 0);
+                    stack.pop_back();
+                }
+                const Size close = body.find(']');
+                std::string label =
+                    trimmedCopy(body.substr(1, close == std::string_view::npos ? body.size() - 1 : close - 1));
+                if (!label.empty() && label.front() == '[') label.erase(0, 1);
+                if (label.size() >= 1 && label.back() == ']') label.pop_back();
                 if (!label.empty()) {
-                    sectionRows.push_back(row);
-                    sectionIndices.push_back(pushScope("module", label, row, -1));
+                    const std::int32_t index =
+                        pushScope("module", label, row, stack.empty() ? -1 : stack.back().scope);
+                    (void)index;
                 }
                 continue;
             }
-            if (language == LanguageId::Yaml && line.size() > 1 && line.front() != '-') {
-                const std::size_t colon = line.find(':');
-                if (colon != std::string_view::npos && colon > 0 &&
-                    (colon + 1 == line.size() || line[colon + 1] == ' ' || line[colon + 1] == '\t')) {
-                    const std::string label = trimmedCopy(line.substr(0, colon));
-                    if (!label.empty()) {
-                        sectionRows.push_back(row);
-                        sectionIndices.push_back(pushScope("module", label, row, -1));
+            Size colon = std::string_view::npos;
+            if (language == LanguageId::Yaml) {
+                // `key:` / `"quoted key":` / `- key:`; a colon inside a URL value
+                // (https://) is never the first `:` + space delimiter.
+                Size search = 0;
+                bool quoted = false;
+                if (!body.empty() && (body.front() == '"' || body.front() == '\'')) {
+                    const char quote = body.front();
+                    const Size closeQuote = body.find(quote, 1);
+                    if (closeQuote != std::string_view::npos) {
+                        search = closeQuote + 1;
+                        quoted = true;
                     }
                 }
+                while (search < body.size()) {
+                    const Size candidate = body.find(':', search);
+                    if (candidate == std::string_view::npos) break;
+                    const bool delimiter =
+                        candidate + 1 == body.size() || body[candidate + 1] == ' ' ||
+                        body[candidate + 1] == '\t';
+                    if (delimiter) {
+                        colon = candidate;
+                        break;
+                    }
+                    search = candidate + 1;
+                }
+                (void)quoted;
+            } else {
+                colon = body.find('=');
             }
+            if (colon == std::string_view::npos || colon == 0) continue;
+            std::string label = trimmedCopy(body.substr(0, colon));
+            if (!label.empty() && (label.front() == '"' || label.front() == '\'')) {
+                const char quote = label.front();
+                const Size closeQuote = label.find(quote, 1);
+                if (closeQuote != std::string::npos) label = label.substr(1, closeQuote - 1);
+            }
+            if (label.empty() || label.size() > 200) continue;
+            while (!stack.empty() && stack.back().indent >= effectiveIndent) {
+                closeScope(stack.back().scope, row > 0 ? row - 1 : 0);
+                stack.pop_back();
+            }
+            const std::int32_t parent = stack.empty() ? -1 : stack.back().scope;
+            const std::int32_t index = pushScope("module", std::move(label), row, parent);
+            stack.push_back(IndentScope{effectiveIndent, index});
+            danglingScopes.push_back(index);
+            danglingStartRows.push_back(row);
         }
-        for (std::size_t i = 0; i < sectionIndices.size(); ++i) {
-            const std::uint32_t endRow =
-                i + 1 < sectionRows.size() ? (sectionRows[i + 1] > 0 ? sectionRows[i + 1] - 1 : 0) : lastRow;
-            setSpan(impl_->scopes[static_cast<std::size_t>(sectionIndices[i])], sectionRows[i], endRow);
+        while (!stack.empty()) {
+            closeScope(stack.back().scope, lastRow);
+            stack.pop_back();
+        }
+        for (std::size_t i = 0; i < danglingScopes.size(); ++i) {
+            const Scope& scope = impl_->scopes[static_cast<std::size_t>(danglingScopes[i])];
+            if (scope.endRow < scope.startRow) {
+                Scope& mutableScope = impl_->scopes[static_cast<std::size_t>(danglingScopes[i])];
+                setSpan(mutableScope, danglingStartRows[i], danglingStartRows[i]);
+            }
         }
         finishFolds();
         return;
@@ -1155,21 +1229,42 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
             const std::int32_t parent = !stack.empty() ? stack.back().scope
                                                        : (fileNamespace >= 0 ? fileNamespace : -1);
             const std::int32_t index = pushScope(kind, std::string(label), row, parent);
+            // A body-less declaration (`int add(int a, int b);` prototype or a
+            // forward `class Foo;`) must not swallow the following top-level
+            // symbols into its scope (XREF-R7-03 / BR-47).
+            const bool declarationOnly = !line.empty() && line.back() == ';' &&
+                                         line.find('{') == std::string_view::npos;
             if (fileScopedNamespace) {
                 fileNamespace = index;
                 Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
                 setSpan(scope, row, lastRow);
+            } else if (declarationOnly) {
+                Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+                setSpan(scope, row, row);
             } else {
                 stack.push_back(BraceFrame{index, depth});
             }
         }
-        depth += braceDelta(line);
+        const int delta = braceDelta(line);
+        const bool lineHasOpen = line.find('{') != std::string_view::npos;
+        depth += delta;
         for (BraceFrame& frame : stack) {
             if (depth > frame.depth) frame.opened = true;
         }
         while (!stack.empty() && stack.back().opened && depth <= stack.back().depth) {
             Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
-            setSpan(scope, scope.startRow, row > 0 ? row - 1 : 0);
+            // Close on the `}` line itself so a two-line `{ ... }` block keeps
+            // startLine < endLine and stays foldable (HL-R7-04).
+            setSpan(scope, scope.startRow, row);
+            stack.pop_back();
+        }
+        // Single-line body (`void f() { }`): the depth never grows, so `opened`
+        // stays false; close the frame right away instead of leaking it into
+        // the next declaration's breadcrumb chain.
+        if (!stack.empty() && !stack.back().opened && lineHasOpen && delta == 0 &&
+            depth == stack.back().depth) {
+            Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
+            setSpan(scope, scope.startRow, row);
             stack.pop_back();
         }
     }

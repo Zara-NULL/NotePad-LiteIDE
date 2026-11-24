@@ -42,9 +42,26 @@ TEST_CASE("language registry grammar availability is token based", "[intel][lang
     CHECK(LanguageRegistry::hasTreeSitter(LanguageId::CMake));
     CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Markdown));
     CHECK(LanguageRegistry::hasTreeSitter(LanguageId::PowerShell));
+    // v1.2.0: P1 grammars are vendored and default ON.
+#if defined(NPIDE_HAS_P1_GRAMMARS)
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Rust));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Go));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Python));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::CSharp));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::JavaScript));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::TypeScript));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Yaml));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Toml));
+    CHECK(LanguageRegistry::hasTreeSitter(LanguageId::Shell));
+    CHECK(LanguageRegistry::grammarToken(LanguageId::Rust) != nullptr);
+    CHECK(std::string(LanguageRegistry::grammarToken(LanguageId::CSharp)) == "csharp");
+    CHECK(std::string(LanguageRegistry::grammarToken(LanguageId::Shell)) == "bash");
+#else
     // P1 grammars are not compiled: availability must not be faked.
     CHECK_FALSE(LanguageRegistry::hasTreeSitter(LanguageId::Rust));
     CHECK_FALSE(LanguageRegistry::hasTreeSitter(LanguageId::Go));
+    CHECK(LanguageRegistry::grammarToken(LanguageId::Rust) == nullptr);
+#endif
     CHECK_FALSE(LanguageRegistry::hasTreeSitter(LanguageId::PlainText));
 
     CHECK(LanguageRegistry::get(LanguageId::Cpp).id == LanguageId::Cpp);
@@ -53,7 +70,9 @@ TEST_CASE("language registry grammar availability is token based", "[intel][lang
     CHECK(LanguageRegistry::get(LanguageId::Jsonc).jsonComments);
     CHECK_FALSE(LanguageRegistry::get(LanguageId::Json).jsonComments);
     CHECK(std::string(LanguageRegistry::grammarToken(LanguageId::Jsonc)) == "json");
+#if !defined(NPIDE_HAS_P1_GRAMMARS)
     CHECK(LanguageRegistry::grammarToken(LanguageId::Rust) == nullptr);
+#endif
 }
 
 TEST_CASE("language registry all() covers every language id", "[intel][language]") {

@@ -43,6 +43,33 @@ struct DependencyContext {
     std::string virtualLuarc;            // JSON text of a .luarc.json
 };
 
+// One resolved (or unresolved) cross-file dependency edge with a ranking
+// weight used by F12 / Shift+F12 / completion (v1.2.0 T0.3 / T2.4).
+struct DependencyEdge {
+    std::string text;                         // raw include / import text
+    bool systemInclude = false;               // <...> or a stdlib import
+    Size line = 0;
+    Size column = 0;
+    std::filesystem::path resolved;           // empty when unresolved
+    double weight = 0.5;                      // 1.0 same dir, 0.8 project, 0.5 system/unresolved
+};
+
+// Result of a single-document dependency sniff. Directly consumable by the UI:
+// `context` is injected into LspManager::openDocument, while
+// `dependencyFiles` feeds WorkspaceSymbolIndex::setPreferredFiles.
+struct DocumentDependencyScan {
+    std::filesystem::path file;
+    LanguageId language = LanguageId::PlainText;
+    std::vector<IncludeReference> includes;
+    std::vector<LuaModuleReference> modules;
+    std::vector<std::string> imports;      // Python / JS / TS / Go / C# / Rust import tokens
+    std::vector<DependencyEdge> edges;     // resolved include/module/import edges
+    std::vector<std::filesystem::path> dependencyFiles;  // unique, weight-sorted
+    DependencyContext context;
+
+    bool empty() const { return includes.empty() && modules.empty() && imports.empty(); }
+};
+
 class ContextDependencyResolver {
 public:
     ContextDependencyResolver();
@@ -58,6 +85,22 @@ public:
     // Static scan (SB-I04): only reads text, never invokes a compiler.
     std::vector<IncludeReference> scanIncludes(std::string_view text) const;
     std::vector<LuaModuleReference> scanLuaModules(std::string_view text) const;
+
+    // Multi-language import sniffing: Python `import x` / `from x import y`,
+    // JS/TS `import ... from 'x'` / `require('x')`, Go `import "x"`, C#
+    // `using X;`, Rust `use ...` / `mod x;`, Shell `source x`. Returns the raw
+    // module/namespace strings (never executes anything).
+    std::vector<std::string> scanImports(std::string_view text, LanguageId language) const;
+
+    // One-call entry point for the UI (T0.3): scans the document, resolves every
+    // dependency against the project/toolchain context, ranks the resolved files
+    // and returns the DependencyContext to inject into the LSP manager.
+    DocumentDependencyScan scanForDocument(const std::filesystem::path& file, LanguageId language,
+                                           std::string_view text) const;
+
+    // Resolved dependency file paths as UTF-8 strings, ordered by weight (for
+    // WorkspaceSymbolIndex::setPreferredFiles).
+    std::vector<std::string> preferredFilesFor(const DocumentDependencyScan& scan) const;
 
     // Resolves an include against: current file dir -> project include dirs ->
     // toolchain standard library / SDK include dirs.

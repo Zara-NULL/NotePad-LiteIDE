@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <map>
 #include <string>
 #include <cctype>
@@ -37,6 +38,7 @@
 #include "intelligence/DocumentAnalyzer.hpp"
 #include "intelligence/LanguageRegistry.hpp"
 #include "intelligence/LspManager.hpp"
+#include "intelligence/ProjectRootSniffer.hpp"
 #include "intelligence/WorkspaceSymbolIndex.hpp"
 #include "platform/Dpi.hpp"
 #include "platform/ProcessRunner.hpp"
@@ -77,6 +79,199 @@ std::wstring ToWide(std::string_view text) { return Utf8ToWide(text); }
 
 std::filesystem::path PathFromUtf8(const std::string& text) {
     return std::filesystem::path(Utf8ToWide(text));
+}
+
+// ---- v1.2.0 xref helpers (T2.1 / T2.2 / T2.3) ----------------------------
+
+std::string ShortPathLabel(const std::string& file) {
+    const std::filesystem::path path(Utf8ToWide(file));
+    const std::string name = npide::path::PathToUtf8(path.filename());
+    return name.empty() ? file : name;
+}
+
+std::string LineFromText(const std::string& text, int line) {
+    if (line < 0) return {};
+    int current = 0;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        if (i == text.size() || text[i] == '\n') {
+            if (current == line) {
+                std::string value = text.substr(start, i - start);
+                if (!value.empty() && value.back() == '\r') value.pop_back();
+                return value;
+            }
+            ++current;
+            start = i + 1;
+        }
+    }
+    return {};
+}
+
+std::vector<std::string> TextLines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        if (i == text.size() || text[i] == '\n') {
+            std::string value = text.substr(start, i - start);
+            if (!value.empty() && value.back() == '\r') value.pop_back();
+            lines.push_back(std::move(value));
+            start = i + 1;
+        }
+    }
+    return lines;
+}
+
+// Bounded file reader for hover prototypes / Alt+F12 peek (2 MB cap).
+bool ReadPreviewLines(const std::filesystem::path& file, int line, int before, int after,
+                      std::vector<std::string>* out, int* highlightIndex) {
+    if (out == nullptr) return false;
+    out->clear();
+    std::error_code ec;
+    const std::uintmax_t size = std::filesystem::file_size(file, ec);
+    if (ec || size > 2u * 1024u * 1024u) return false;
+    std::ifstream input(file, std::ios::in | std::ios::binary);
+    if (!input.is_open()) return false;
+    std::vector<std::string> lines;
+    std::string current;
+    while (std::getline(input, current)) {
+        if (!current.empty() && current.back() == '\r') current.pop_back();
+        lines.push_back(current);
+    }
+    if (lines.empty()) return false;
+    const int index = std::clamp(line, 0, static_cast<int>(lines.size()) - 1);
+    const int first = std::max(0, index - before);
+    const int last = std::min(static_cast<int>(lines.size()) - 1, index + after);
+    for (int i = first; i <= last; ++i) out->push_back(lines[static_cast<std::size_t>(i)]);
+    if (highlightIndex != nullptr) *highlightIndex = index - first;
+    return true;
+}
+
+// Extracts "name(params)" from one declaration line (bounded, single line).
+std::string ExtractSignatureFromLine(const std::string& line) {
+    const std::size_t open = line.find('(');
+    if (open == std::string::npos) return {};
+    std::size_t depth = 0;
+    for (std::size_t i = open; i < line.size() && i < open + 400; ++i) {
+        if (line[i] == '(') {
+            ++depth;
+        } else if (line[i] == ')') {
+            if (--depth == 0) return line.substr(0, i + 1);
+        }
+    }
+    return line.substr(0, std::min<std::size_t>(line.size(), open + 160));
+}
+
+std::vector<std::string> SplitParameters(const std::string& signature) {
+    std::vector<std::string> parameters;
+    const std::size_t open = signature.find('(');
+    const std::size_t close = signature.rfind(')');
+    if (open == std::string::npos || close == std::string::npos || close <= open + 1) {
+        return parameters;
+    }
+    const std::string inner = signature.substr(open + 1, close - open - 1);
+    std::size_t start = 0;
+    int depth = 0;
+    for (std::size_t i = 0; i <= inner.size(); ++i) {
+        const bool end = i == inner.size();
+        if (!end) {
+            if (inner[i] == '(' || inner[i] == '[') {
+                ++depth;
+            } else if (inner[i] == ')' || inner[i] == ']') {
+                --depth;
+            }
+        }
+        if (end || (inner[i] == ',' && depth == 0)) {
+            std::string parameter = inner.substr(start, i - start);
+            const std::size_t firstNonSpace = parameter.find_first_not_of(" \t");
+            if (firstNonSpace != std::string::npos) parameter = parameter.substr(firstNonSpace);
+            if (!parameter.empty()) parameters.push_back(std::move(parameter));
+            start = i + 1;
+        }
+    }
+    return parameters;
+}
+
+// Top-level comma count between the opening parenthesis and the caret.
+std::size_t ActiveParameterIndex(const std::string& text, Size openParen, Size caret) {
+    const Size begin = std::min(openParen, text.size());
+    const Size end = std::min(caret, text.size());
+    int depth = 0;
+    std::size_t commas = 0;
+    for (Size i = begin; i < end; ++i) {
+        const char ch = text[i];
+        if (ch == '(' || ch == '[' || ch == '{') {
+            ++depth;
+        } else if (ch == ')' || ch == ']' || ch == '}') {
+            --depth;
+        } else if (ch == ',' && depth <= 1) {
+            ++commas;
+        }
+    }
+    return commas;
+}
+
+StyleId StyleForLspTokenType(const std::string& type) {
+    if (type == "namespace") return StyleId::Namespace;
+    if (type == "type" || type == "class" || type == "enum" || type == "interface" ||
+        type == "struct" || type == "typeParameter") {
+        return StyleId::Type;
+    }
+    if (type == "parameter") return StyleId::Parameter;
+    if (type == "variable") return StyleId::Variable;
+    if (type == "property" || type == "enumMember" || type == "event") return StyleId::Property;
+    if (type == "function" || type == "method") return StyleId::Function;
+    if (type == "macro") return StyleId::Macro;
+    if (type == "keyword" || type == "modifier") return StyleId::Keyword;
+    if (type == "comment") return StyleId::Comment;
+    if (type == "string" || type == "regexp") return StyleId::String;
+    if (type == "number") return StyleId::Number;
+    if (type == "operator") return StyleId::Operator;
+    if (type == "decorator") return StyleId::Attribute;
+    return StyleId::Plain;
+}
+
+// Flattens LSP markdown hover text into card-friendly plain text.
+void SplitHoverMarkdown(const std::string& markdown, std::string* title, std::string* detail) {
+    std::string flattened;
+    flattened.reserve(markdown.size());
+    bool inFence = false;
+    for (std::size_t i = 0; i < markdown.size();) {
+        if (markdown.compare(i, 3, "```") == 0) {
+            inFence = !inFence;
+            i += 3;
+            continue;
+        }
+        if (markdown[i] == '\n') {
+            flattened.push_back(inFence ? ' ' : '\n');
+            ++i;
+            continue;
+        }
+        if (markdown[i] != '`' && markdown[i] != '#') flattened.push_back(markdown[i]);
+        ++i;
+    }
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= flattened.size(); ++i) {
+        if (i == flattened.size() || flattened[i] == '\n') {
+            std::string value = flattened.substr(start, i - start);
+            const std::size_t firstNonSpace = value.find_first_not_of(" \t");
+            if (firstNonSpace != std::string::npos) {
+                value = value.substr(firstNonSpace);
+                while (!value.empty() && value.back() == ' ') value.pop_back();
+                if (!value.empty()) lines.push_back(std::move(value));
+            }
+            start = i + 1;
+        }
+    }
+    if (title != nullptr && !lines.empty()) *title = lines.front();
+    if (detail != nullptr) {
+        detail->clear();
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            if (!detail->empty()) detail->push_back(' ');
+            *detail += lines[i];
+            if (detail->size() > 240) break;
+        }
+    }
 }
 
 std::vector<QuickFixDiffLine> BuildQuickFixDiffLines(const std::string& snapshot,
@@ -797,7 +992,8 @@ void MainWindow::onStatusRegionClick(int region) {
             }
             POINT anchor = statusRegionAnchor(StatusBar::RegionEncoding);
             const int selected =
-                static_cast<int>(showThemedMenu(std::move(items), anchor, true));
+                static_cast<int>(showThemedMenu(std::move(items), anchor, true,
+                                                   ThemedPopupMenu::OpenTrigger::LeftClick));
             if (selected > 0) {
                 tab->document->setEncoding(kinds[selected - 1]);
                 setTransientMessage("编码已设为 " +
@@ -821,7 +1017,8 @@ void MainWindow::onStatusRegionClick(int region) {
             }
             POINT anchor = statusRegionAnchor(StatusBar::RegionLineEnding);
             const int selected =
-                static_cast<int>(showThemedMenu(std::move(items), anchor, true));
+                static_cast<int>(showThemedMenu(std::move(items), anchor, true,
+                                                   ThemedPopupMenu::OpenTrigger::LeftClick));
             if (selected > 0) {
                 tab->document->setLineEnding(endings[selected - 1]);
                 setTransientMessage("行尾已设为 " +
@@ -845,14 +1042,15 @@ void MainWindow::onStatusRegionClick(int region) {
             }
             POINT anchor = statusRegionAnchor(StatusBar::RegionLanguage);
             const int selected =
-                static_cast<int>(showThemedMenu(std::move(items), anchor, true));
+                static_cast<int>(showThemedMenu(std::move(items), anchor, true,
+                                                   ThemedPopupMenu::OpenTrigger::LeftClick));
             if (selected > 0 && selected - 1 < static_cast<int>(languages.size())) {
                 const LanguageId language = languages[static_cast<std::size_t>(selected - 1)];
                 tab->document->setLanguage(language);
                 if (tab->analyzer) tab->analyzer->setLanguage(language);
                 updateStatusBar();
                 rebuildBreadcrumbs();
-                invalidateAll();
+                relayoutAndPaint();
             }
             break;
         }
@@ -1171,7 +1369,8 @@ void MainWindow::showQuickFixMenu() {
     POINT anchor{static_cast<LONG>(editor_.caretRect().left * scale()),
                  static_cast<LONG>(editor_.caretRect().bottom * scale())};
     ::ClientToScreen(hwnd_, &anchor);
-    const int selected = static_cast<int>(showThemedMenu(std::move(items), anchor, false));
+    const int selected = static_cast<int>(showThemedMenu(
+        std::move(items), anchor, false, ThemedPopupMenu::OpenTrigger::LeftClick));
     if (selected > 0 && selected - 1 < static_cast<int>(fixes.size())) {
         const QuickFix& fix = fixes[static_cast<std::size_t>(selected - 1)];
         // SB-D01 / RED-10: destructive multi-line rewrites require an explicit
@@ -1373,7 +1572,9 @@ void MainWindow::triggerCompletion(Size offset, bool explicitRequest) {
     const std::string snapshot = tab->document->buffer().text();
     if (snapshot.size() > limits::kWorkspaceSearchMaxFileBytes) return;
     const std::string_view prefix = CompletionEngine::prefixAt(snapshot, offset);
-    if (prefix.empty() && !explicitRequest) {
+    // FUNC-R6-09: after ".", "->" or "::" an empty prefix must still open the
+    // member completion list (prefix-less member scan).
+    if (prefix.empty() && !explicitRequest && !isMemberAccessContext()) {
         hideCompletion();
         return;
     }
@@ -1753,34 +1954,88 @@ void MainWindow::goToDefinition() {
         setTransientMessage("光标处没有可跳转的符号");
         return;
     }
+    // v1.2.0 T2.3 (3): F12 disambiguation. Priority is LSP > dependency header
+    // (WorkspaceSymbolIndex ranks its preferred #include/import files first via
+    // setPreferredFiles) > plain project symbol. Multiple results ask the user
+    // instead of blindly jumping to the first one.
+    std::vector<PopupItem> localCandidates;
+    const auto appendCandidate = [&localCandidates](const std::string& file, Position position,
+                                                    const std::string& kind,
+                                                    const std::string& detail) {
+        if (file.empty()) return;
+        for (const auto& existing : localCandidates) {
+            if (existing.position.line == position.line &&
+                existing.position.column == position.column &&
+                npide::path::EqualI(npide::path::PathToUtf8(existing.file), file)) {
+                return;
+            }
+        }
+        PopupItem item;
+        item.label = ShortPathLabel(file);
+        item.detail = detail;
+        item.kind = kind;
+        item.file = PathFromUtf8(file);
+        item.position = position;
+        localCandidates.push_back(std::move(item));
+    };
     if (services_->symbolIndex != nullptr) {
-        const auto definitions = services_->symbolIndex->findDefinitions(word);
-        if (!definitions.empty()) {
-            const SymbolRecord& record = definitions.front();
-            openDocumentAt(PathFromUtf8(record.file), record.range.start);
-            return;
+        for (const auto& record : services_->symbolIndex->findDefinitions(word)) {
+            appendCandidate(record.file, record.range.start, record.kind,
+                            record.container.empty() ? record.file
+                                                     : record.container + " · " + record.file);
+            if (localCandidates.size() >= 32) break;
         }
     }
-    if (services_->lsp != nullptr && !options_.safeMode && !tab->document->isUntitled()) {
+    const auto disambiguate = [this](std::vector<PopupItem> items, const std::string& symbol) {
+        if (items.empty()) {
+            setTransientMessage("未找到符号定义: " + symbol);
+            return;
+        }
+        if (items.size() == 1) {
+            openLocation(npide::path::PathToUtf8(items.front().file),
+                         static_cast<int>(items.front().position.line) + 1,
+                         static_cast<int>(items.front().position.column) + 1);
+            return;
+        }
+        pushNavigationHistory();
+        quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items),
+                        PointF{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f},
+                        popupWorkAreaDip(), std::string());
+        setTransientMessage("同名定义 " + std::to_string(items.size()) + " 处，请选择目标");
+        invalidateAll();
+    };
+    const bool canAskLsp = services_->lsp != nullptr && !options_.safeMode &&
+                           services_->settings.enableLsp &&
+                           !tab->document->isUntitled();
+    if (canAskLsp) {
+        const std::filesystem::path file = tab->document->path();
         const Size offset = tab->document->buffer().offsetAt(editor_.caret().position);
-        const Position position = tab->document->buffer().positionAt(offset);
         services_->lsp->requestDefinition(
-            tab->document->path(), offset,
-            [this](std::vector<LspLocation> locations) {
-                queueUiTask([this, locations]() {
-                    if (locations.empty()) {
-                        setTransientMessage("未找到定义");
-                        return;
+            file, offset,
+            [this, localCandidates, word, disambiguate](std::vector<LspLocation> locations) {
+                queueUiTask([this, localCandidates, locations, word, disambiguate]() {
+                    std::vector<PopupItem> merged;
+                    for (const auto& location : locations) {
+                        const std::string path = npide::path::UriToPath(location.uri);
+                        if (path.empty()) continue;
+                        PopupItem item;
+                        item.label = ShortPathLabel(path);
+                        item.kind = "lsp";
+                        item.detail = path;
+                        item.file = PathFromUtf8(path);
+                        item.position = Position{
+                            static_cast<Size>(location.range.start.line),
+                            static_cast<Size>(location.range.start.character)};
+                        merged.push_back(std::move(item));
                     }
-                    const std::string file = npide::path::UriToPath(locations.front().uri);
-                    openLocation(file, static_cast<int>(locations.front().range.start.line) + 1,
-                                 static_cast<int>(locations.front().range.start.character) + 1);
+                    // Dependency/header + project-symbol candidates follow.
+                    merged.insert(merged.end(), localCandidates.begin(), localCandidates.end());
+                    disambiguate(std::move(merged), word);
                 });
             });
-        (void)position;
         return;
     }
-    setTransientMessage("未找到符号定义: " + word);
+    disambiguate(std::move(localCandidates), word);
 }
 
 void MainWindow::findReferences() {
@@ -1789,8 +2044,23 @@ void MainWindow::findReferences() {
         setTransientMessage("光标处没有可查找的符号");
         return;
     }
+    // v1.2.0 T2.3 (1): Shift+F12 no longer early-returns after a same-file hit.
+    // Local text matches and cross-file WorkspaceSymbolIndex references are
+    // merged (deduplicated) into the bottom SearchResults panel, so the answer
+    // always covers the whole workspace.
+    struct ReferenceHit {
+        std::string file;
+        Position position;
+        std::string preview;
+        bool write = false;
+    };
+    std::vector<ReferenceHit> hits;
     TabState* tab = activeTab();
-    if (tab != nullptr && tab->document && !tab->document->isUntitled()) {
+    const std::string activeFile =
+        (tab != nullptr && tab->document && !tab->document->isUntitled())
+            ? npide::path::PathToUtf8(tab->document->path())
+            : std::string();
+    if (tab != nullptr && tab->document) {
         const std::string snapshot = tab->document->buffer().text();
         SearchEngine engine;
         SearchOptions options;
@@ -1799,42 +2069,175 @@ void MainWindow::findReferences() {
         std::string error;
         if (engine.setPattern(word, options, &error)) {
             const auto matches = engine.findAll(snapshot, limits::kSearchMaxResults);
+            for (const auto& match : matches) {
+                ReferenceHit hit;
+                hit.file = activeFile.empty() ? tab->document->displayName() : activeFile;
+                hit.position = match.position;
+                hit.preview = str::ToSingleLine(match.lineText);
+                hits.push_back(std::move(hit));
+            }
+            findMatches_ = matches;
+            findCurrentMatch_ = 0;
             if (!matches.empty()) {
-                findMatches_ = matches;
-                findCurrentMatch_ = 0;
-                showFindBar(false);
-                findBar_.setPattern(word);
                 editor_.setSearchHighlights(findMatches_, findMatches_.front().offset);
-                findBar_.setStatus("1/" + std::to_string(findMatches_.size()));
-                setTransientMessage("当前文件内引用: " + std::to_string(findMatches_.size()));
-                return;
             }
         }
     }
     if (services_->symbolIndex != nullptr) {
-        const auto references = services_->symbolIndex->findReferences(word);
-        if (!references.empty()) {
-            std::vector<PopupItem> items;
-            for (const auto& record : references) {
-                PopupItem item;
-                item.label = record.name;
-                item.detail = record.container;
-                item.file = PathFromUtf8(record.file);
-                item.position = record.range.start;
-                item.kind = record.kind;
-                items.push_back(std::move(item));
-            }
-            quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items),
-                            PointF{clientWidthDip_ * 0.5f - 220.0f, menuRect_.bottom + 30.0f},
-                            popupWorkAreaDip());
-            invalidateAll();
-            return;
+        for (const auto& record : services_->symbolIndex->findReferences(word)) {
+            ReferenceHit hit;
+            hit.file = record.file;
+            hit.position = record.range.start;
+            hit.write = record.writeAccess;
+            hits.push_back(std::move(hit));
+            if (hits.size() >= limits::kSearchMaxResults) break;
         }
     }
-    setTransientMessage("未找到引用: " + word);
+    std::vector<ReferenceHit> unique;
+    for (auto& hit : hits) {
+        bool duplicate = false;
+        for (const auto& seen : unique) {
+            if (seen.position.line == hit.position.line &&
+                seen.position.column == hit.position.column &&
+                npide::path::EqualI(seen.file, hit.file)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) unique.push_back(std::move(hit));
+    }
+    if (unique.empty()) {
+        setTransientMessage("未找到引用: " + word);
+        return;
+    }
+    std::stable_sort(unique.begin(), unique.end(),
+                     [](const ReferenceHit& a, const ReferenceHit& b) {
+                         if (a.file != b.file) return a.file < b.file;
+                         if (a.position.line != b.position.line) {
+                             return a.position.line < b.position.line;
+                         }
+                         return a.position.column < b.position.column;
+                     });
+    std::vector<SearchResultRow> rows;
+    std::string currentFile;
+    std::size_t fileCount = 0;
+    for (const auto& hit : unique) {
+        if (hit.file != currentFile) {
+            currentFile = hit.file;
+            ++fileCount;
+            SearchResultRow header;
+            header.file = currentFile;
+            header.fileHeader = true;
+            rows.push_back(std::move(header));
+        }
+        SearchResultRow row;
+        row.file = hit.file;
+        row.line = static_cast<int>(hit.position.line) + 1;
+        row.column = static_cast<int>(hit.position.column) + 1;
+        row.preview = hit.write ? ("写引用 · " + hit.preview) : hit.preview;
+        rows.push_back(std::move(row));
+    }
+    buildPanel_.clearSearchResults();
+    buildPanel_.setSearching(false);
+    buildPanel_.setSearchQuery(word, true);
+    buildPanel_.setSearchResults(std::move(rows));
+    buildPanel_.setVisible(true);
+    buildPanel_.setTab(BuildPanel::Tab::Search);
+    buildPanelVisible_ = true;
+    workspaceSearching_ = false;
+    setTransientMessage("已找到 " + std::to_string(unique.size()) + " 处引用（" +
+                        std::to_string(fileCount) + " 个文件）");
+    relayoutAndPaint();
+    // v1.2.0 T2.3 (1): merge the LSP textDocument/references answer (cross
+    // project / external headers) into the same panel once it arrives.
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp &&
+        tab != nullptr && tab->document && !tab->document->isUntitled()) {
+        const std::filesystem::path lspFile = tab->document->path();
+        const Size lspOffset = tab->document->buffer().offsetAt(editor_.caret().position);
+        services_->lsp->requestReferences(
+            lspFile, lspOffset, true,
+            [this, word](std::vector<LspLocation> locations) {
+                queueUiTask([this, word, locations]() { mergeLspReferences(word, locations); });
+            });
+    }
+}
+
+void MainWindow::mergeLspReferences(const std::string& word,
+                                    std::vector<LspLocation> locations) {
+    if (locations.empty()) return;
+    if (!buildPanelVisible_ || buildPanel_.activeTab() != BuildPanel::Tab::Search) return;
+    const std::vector<SearchResultRow> existing = buildPanel_.searchResults();
+    if (existing.empty()) return;
+    struct FlatHit {
+        std::string file;
+        int line = 0;
+        int column = 0;
+        std::string preview;
+    };
+    std::vector<FlatHit> flat;
+    flat.reserve(existing.size() + locations.size());
+    std::size_t headers = 0;
+    for (const auto& row : existing) {
+        if (row.fileHeader) {
+            ++headers;
+            continue;
+        }
+        flat.push_back(FlatHit{row.file, row.line, row.column, row.preview});
+    }
+    if (headers == 0) return;
+    std::size_t added = 0;
+    for (const auto& location : locations) {
+        const std::string path = npide::path::UriToPath(location.uri);
+        if (path.empty()) continue;
+        const int line = static_cast<int>(location.range.start.line) + 1;
+        const int column = static_cast<int>(location.range.start.character) + 1;
+        bool duplicate = false;
+        for (const auto& hit : flat) {
+            if (hit.line == line && hit.column == column &&
+                npide::path::EqualI(hit.file, path)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        flat.push_back(FlatHit{path, line, column, "LSP 引用"});
+        ++added;
+    }
+    if (added == 0) return;
+    std::stable_sort(flat.begin(), flat.end(), [](const FlatHit& a, const FlatHit& b) {
+        if (a.file != b.file) return a.file < b.file;
+        if (a.line != b.line) return a.line < b.line;
+        return a.column < b.column;
+    });
+    std::vector<SearchResultRow> rows;
+    std::string currentFile;
+    std::size_t fileCount = 0;
+    for (const auto& hit : flat) {
+        if (hit.file != currentFile) {
+            currentFile = hit.file;
+            ++fileCount;
+            SearchResultRow header;
+            header.file = currentFile;
+            header.fileHeader = true;
+            rows.push_back(std::move(header));
+        }
+        SearchResultRow row;
+        row.file = hit.file;
+        row.line = hit.line;
+        row.column = hit.column;
+        row.preview = hit.preview;
+        rows.push_back(std::move(row));
+    }
+    buildPanel_.setSearchResults(std::move(rows));
+    setTransientMessage("已找到 " + std::to_string(flat.size()) + " 处引用（" +
+                        std::to_string(fileCount) + " 个文件，含 LSP 跨工程结果）");
+    (void)word;
+    invalidateAll();
 }
 
 void MainWindow::openDocumentAt(const std::filesystem::path& file, Position position) {
+    // v1.2.0 T2.3 (3): every explicit jump enters the Alt+Left/Right history.
+    if (!navigating_) pushNavigationHistory();
     const int existing = findTabForPath(file);
     if (existing >= 0) {
         activateTab(existing);
@@ -1891,20 +2294,34 @@ void MainWindow::onEditorDocumentEdited() {
         if (services_->lsp != nullptr && !tab->document->isUntitled()) {
             services_->lsp->notifyDocumentChanged(tab->document->path());
         }
-        if (services_->symbolIndex != nullptr && !tab->document->isUntitled()) {
-            const auto snapshot = tab->document->snapshot();
-            if (snapshot) {
-                services_->symbolIndex->updateFile(tab->document->path(), *snapshot,
-                                                   tab->document->language());
-            }
-        }
+        // v1.2.0 T0.3 (4): the whole-file index update is debounced by 180 ms
+        // and runs on the ThreadPool, never synchronously on the UI thread.
+        scheduleWorkspaceIndexUpdate();
         if (tab->analyzer != nullptr) {
             queueUiTask([this]() { publishSyntaxDiagnostics(); });
         }
     }
+    // v1.2.0 T2.1/T0.4: refresh the same-symbol highlight and the semantic
+    // token overlay after typing stops (both debounced internally).
+    scheduleSymbolHighlight();
+    scheduleSemanticTokens();
     if (breadcrumbTimer_ == 0 && hwnd_ != nullptr) {
         breadcrumbTimer_ = ::SetTimer(hwnd_, kTimerBreadcrumb, limits::kBreadcrumbDebounceMs, nullptr);
     }
+}
+
+bool MainWindow::isMemberAccessContext() const {
+    const TabState* tab = nullptr;
+    if (activeTab_ >= 0 && activeTab_ < static_cast<int>(tabs_.size())) {
+        tab = &tabs_[static_cast<std::size_t>(activeTab_)];
+    }
+    if (tab == nullptr || !tab->document) return false;
+    const std::string& text = tab->document->buffer().text();
+    const Size offset = editor_.caretOffset();
+    if (offset < 1 || offset > text.size()) return false;
+    const char last = text[offset - 1];
+    if (last == '.' || last == ':') return true;  // . or :: (second ':' typed)
+    return false;
 }
 
 void MainWindow::onEditorCaretChanged() {
@@ -1914,7 +2331,9 @@ void MainWindow::onEditorCaretChanged() {
         breadcrumbTimer_ = ::SetTimer(hwnd_, kTimerBreadcrumb, limits::kBreadcrumbDebounceMs, nullptr);
         breadcrumbPending_ = true;
     }
-    if (intelliSense_.visible()) hideCompletion();
+    if (intelliSense_.visible() && !isMemberAccessContext()) hideCompletion();
+    // v1.2.0 T2.1 (1): 120 ms debounced same-symbol read/write highlight.
+    scheduleSymbolHighlight();
 }
 
 void MainWindow::onEditorSelectionChanged() { updateStatusBar(); }
@@ -1944,7 +2363,10 @@ void MainWindow::onEditorContextMenu(PointF clientPoint, bool fromKeyboard) {
     items.push_back(ThemedMenuItem{L"全选", L"Ctrl+A", 6});
     items.push_back(ThemedMenuItem{L"", L"", 0, true});
     items.push_back(ThemedMenuItem{L"快速修复…", L"Ctrl+.", 7});
+    items.push_back(ThemedMenuItem{L"", L"", 0, true});
     items.push_back(ThemedMenuItem{L"转到定义", L"F12", 8});
+    items.push_back(ThemedMenuItem{L"预览定义", L"Alt+F12", 10});
+    items.push_back(ThemedMenuItem{L"查找所有引用", L"Shift+F12", 11});
     items.push_back(ThemedMenuItem{L"在文件夹中查找…", L"Ctrl+Shift+F", 9});
     const UINT selected = showThemedMenu(
         std::move(items), anchor, false,
@@ -1960,6 +2382,8 @@ void MainWindow::onEditorContextMenu(PointF clientPoint, bool fromKeyboard) {
         case 7: commands_.execute(Command::QuickFix); break;
         case 8: commands_.execute(Command::GoToDefinition); break;
         case 9: commands_.execute(Command::WorkspaceSearch); break;
+        case 10: peekDefinition(); break;
+        case 11: commands_.execute(Command::FindReferences); break;
         default: break;
     }
 }
@@ -1997,6 +2421,8 @@ void MainWindow::applyHotReloadedSettings() {
     restoreWindowPlacement();
     updateStatusBar();
     refreshToolchainCapsule();
+    // v1.2.0 T0.3 (4): app.enableLsp / app.enableWorkspaceIndex apply live.
+    applyIntelligenceToggles();
     relayoutAndPaint();
     setTransientMessage("设置已热重载");
 }
@@ -2123,6 +2549,552 @@ void MainWindow::showShortcuts() {
                           WideToUtf8(CommandController::DisplayName(entry.command)));
     }
     ShowShortcutsCard(hwnd_, rows);
+}
+
+
+// ---------------------------------------------------------------- v1.2.0 xref surface
+
+void MainWindow::pushNavigationHistory() {
+    if (navigating_) return;
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || tab->document->isUntitled()) return;
+    const std::string file = npide::path::PathToUtf8(tab->document->path());
+    if (file.empty()) return;
+    const Position position = editor_.caret().position;
+    if (navigationIndex_ < navigationHistory_.size()) {
+        const auto& current = navigationHistory_[navigationIndex_];
+        if (npide::path::EqualI(current.first, file) && current.second.line == position.line &&
+            current.second.column == position.column) {
+            return;
+        }
+    }
+    navigationHistory_.resize(std::min(navigationIndex_ + 1, navigationHistory_.size()));
+    navigationHistory_.emplace_back(file, position);
+    constexpr std::size_t kMaxHistory = 100;
+    if (navigationHistory_.size() > kMaxHistory) {
+        navigationHistory_.erase(navigationHistory_.begin());
+    }
+    navigationIndex_ = navigationHistory_.size() - 1;
+}
+
+void MainWindow::scheduleSymbolHighlight() {
+    if (hwnd_ == nullptr) return;
+    if (symbolTimer_ == 0) {
+        symbolTimer_ = ::SetTimer(hwnd_, kTimerSymbolHighlight, kSymbolHighlightDebounceMs, nullptr);
+    }
+}
+
+void MainWindow::refreshSymbolHighlightNow() {
+    symbolTimer_ = 0;
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) {
+        editor_.clearSymbolHighlights();
+        return;
+    }
+    // Same-symbol highlighting is a local (no-LSP) affordance and stays active
+    // even when the workspace index / LSP switches are off.
+    editor_.refreshSymbolHighlights();
+    invalidateEditor();
+}
+
+void MainWindow::requestHoverCardFor(const std::string& word, PointF anchor) {
+    if (word.empty()) return;
+    // Moving inside one identifier fires this on every WM_MOUSEMOVE; the card
+    // and the LSP request are computed once per hovered word.
+    if (word == hoverRequestedWord_ && editor_.symbolHoverCardVisible()) return;
+    hoverRequestedWord_ = word;
+    const std::uint64_t generation = ++hoverGeneration_;
+    SymbolHoverCard card;
+    card.visible = true;
+    card.title = word;
+    std::string definitionFile;
+    int definitionLine = -1;
+    TabState* tab = activeTab();
+    const bool activeDocumentKnown =
+        tab != nullptr && tab->document != nullptr && !tab->document->isUntitled();
+    if (services_->symbolIndex != nullptr) {
+        const auto definitions = services_->symbolIndex->findDefinitions(word);
+        const auto references = services_->symbolIndex->findReferences(word);
+        if (!definitions.empty()) {
+            const SymbolRecord& definition = definitions.front();
+            definitionFile = definition.file;
+            definitionLine = static_cast<int>(definition.range.start.line);
+            std::string prototype;
+            if (activeDocumentKnown &&
+                npide::path::EqualI(npide::path::PathToUtf8(tab->document->path()),
+                                    definition.file)) {
+                prototype = ExtractSignatureFromLine(
+                    LineFromText(tab->document->buffer().text(), definitionLine));
+            } else {
+                std::vector<std::string> lines;
+                int highlight = 0;
+                if (ReadPreviewLines(PathFromUtf8(definition.file), definitionLine, 0, 0, &lines,
+                                     &highlight) &&
+                    !lines.empty()) {
+                    prototype = ExtractSignatureFromLine(lines.front());
+                }
+            }
+            if (!prototype.empty()) card.title = prototype;
+            card.kind = word;
+            if (!definition.kind.empty()) card.kind += " · " + definition.kind;
+            if (!definition.container.empty()) card.kind += " · " + definition.container;
+            card.detail = ShortPathLabel(definition.file) + ":" +
+                          std::to_string(definitionLine + 1);
+            if (definitions.size() > 1) {
+                card.detail += "（另有 " + std::to_string(definitions.size() - 1) + " 处定义）";
+            }
+            card.footer = std::to_string(references.size()) +
+                          " 处引用 · Ctrl+Click 跳转 · Alt+F12 预览";
+        } else if (!references.empty()) {
+            definitionFile = references.front().file;
+            definitionLine = static_cast<int>(references.front().range.start.line);
+            card.kind = word + " · " + references.front().kind;
+            card.detail = "引用: " + ShortPathLabel(definitionFile) + ":" +
+                          std::to_string(definitionLine + 1);
+            card.footer = std::to_string(references.size()) + " 处引用 · Shift+F12 查看全部";
+        }
+    }
+    if (card.kind.empty() && definitionFile.empty()) {
+        card.kind = "符号";
+        card.detail = "工程索引中未找到该符号（索引构建中、未信任工作区或纯文本文件）";
+    }
+    editor_.setSymbolHoverCard(card);
+    invalidateEditor();
+    // v1.2.0 T2.1 (2): an LSP hover response overrides the local card when a
+    // server is available (dual-source: LSP first, then index/resolver).
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp &&
+        activeDocumentKnown) {
+        const Size offset = std::min(editor_.offsetAt(anchor), tab->document->length());
+        services_->lsp->requestHover(tab->document->path(), offset,
+                                     [this, generation](LspHover hover) {
+                                         queueUiTask([this, generation, hover]() {
+                                             if (generation != hoverGeneration_) return;
+                                             if (!hover.valid || hover.markdown.empty()) return;
+                                             SymbolHoverCard lspCard;
+                                             lspCard.visible = true;
+                                             SplitHoverMarkdown(hover.markdown, &lspCard.title,
+                                                                &lspCard.detail);
+                                             lspCard.kind = "LSP 悬停";
+                                             lspCard.footer =
+                                                 "Ctrl+Click 跳转 · Alt+F12 预览";
+                                             editor_.setSymbolHoverCard(lspCard);
+                                             invalidateEditor();
+                                         });
+                                     });
+    }
+}
+
+void MainWindow::clearHoverCard() {
+    ++hoverGeneration_;
+    hoverRequestedWord_.clear();
+    editor_.clearSymbolHoverCard();
+    invalidateEditor();
+}
+
+void MainWindow::onEditorSignatureHelpRequested(Size offset) {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const std::string text = tab->document->buffer().text();
+    if (offset == 0 || offset > text.size()) return;
+    Size cursor = offset - 1;
+    while (cursor > 0 && (text[cursor] == ' ' || text[cursor] == '\t')) --cursor;
+    if (cursor >= text.size() || text[cursor] != '(') return;
+    const Size openParen = cursor;
+    Size nameEnd = openParen;
+    while (nameEnd > 0 && (text[nameEnd - 1] == ' ' || text[nameEnd - 1] == '\t')) --nameEnd;
+    Size nameStart = nameEnd;
+    while (nameStart > 0) {
+        const char ch = text[nameStart - 1];
+        if (!(ch == '_' || std::isalnum(static_cast<unsigned char>(ch)) != 0)) break;
+        --nameStart;
+    }
+    const std::string callee = text.substr(nameStart, nameEnd - nameStart);
+    if (callee.empty()) return;
+    // v1.2.0 T2.2 (1): local prototype signature card. The LSP
+    // textDocument/signatureHelp path is requested through LspManager once the
+    // intelligence layer exposes it; this local path never blocks typing.
+    SignatureCard card;
+    card.visible = true;
+    card.header = callee + "(...)";
+    card.source = "静态原型";
+    if (services_->symbolIndex != nullptr) {
+        for (const auto& definition : services_->symbolIndex->findDefinitions(callee)) {
+            std::string prototype;
+            std::vector<std::string> lines;
+            int highlight = 0;
+            if (tab->document &&
+                npide::path::EqualI(npide::path::PathToUtf8(tab->document->path()),
+                                    definition.file)) {
+                prototype = ExtractSignatureFromLine(
+                    LineFromText(text, static_cast<int>(definition.range.start.line)));
+            } else if (ReadPreviewLines(PathFromUtf8(definition.file),
+                                        static_cast<int>(definition.range.start.line), 0, 0,
+                                        &lines, &highlight) &&
+                       !lines.empty()) {
+                prototype = ExtractSignatureFromLine(lines.front());
+            }
+            if (prototype.find('(') == std::string::npos) continue;
+            card.header = prototype;
+            card.parameters = SplitParameters(prototype);
+            card.source = "静态原型 · " + ShortPathLabel(definition.file);
+            break;
+        }
+    }
+    card.activeParameter = ActiveParameterIndex(text, openParen, offset);
+    if (!card.parameters.empty() && card.activeParameter >= card.parameters.size()) {
+        card.activeParameter = card.parameters.size() - 1;
+    }
+    editor_.showSignatureCard(std::move(card));
+    invalidateEditor();
+    // v1.2.0 T2.2 (1): an LSP textDocument/signatureHelp answer overrides the
+    // static prototype card when a server is running (never blocks typing).
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp &&
+        !tab->document->isUntitled()) {
+        const std::uint64_t generation = ++signatureGeneration_;
+        const std::filesystem::path file = tab->document->path();
+        services_->lsp->requestSignatureHelp(
+            file, offset, [this, generation](SignatureHelp help) {
+                queueUiTask([this, generation, help]() {
+                    if (generation != signatureGeneration_ || !help.valid) return;
+                    if (!editor_.signatureCardVisible()) return;  // user dismissed it
+                    if (help.signatureLabels.empty()) return;
+                    SignatureCard lspCard;
+                    lspCard.visible = true;
+                    const std::size_t index =
+                        std::min(help.activeSignature, help.signatureLabels.size() - 1);
+                    lspCard.header = help.signatureLabels[index];
+                    lspCard.parameters = SplitParameters(lspCard.header);
+                    lspCard.activeParameter = help.activeParameter;
+                    if (!lspCard.parameters.empty() &&
+                        lspCard.activeParameter >= lspCard.parameters.size()) {
+                        lspCard.activeParameter = lspCard.parameters.size() - 1;
+                    }
+                    lspCard.source = "LSP";
+                    editor_.showSignatureCard(std::move(lspCard));
+                    invalidateEditor();
+                });
+            });
+    }
+}
+
+void MainWindow::onEditorCodeLensActivated(Size offset) {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    editor_.setCaretOffset(std::min(offset, tab->document->length()), false);
+    findReferences();
+}
+
+void MainWindow::rebuildCodeLens() {
+    std::vector<CodeLensEntry> entries;
+    TabState* tab = activeTab();
+    if (tab != nullptr && tab->document && services_->symbolIndex != nullptr &&
+        !tab->document->isUntitled() && services_->settings.enableWorkspaceIndex) {
+        const std::string file = npide::path::PathToUtf8(tab->document->path());
+        if (!file.empty()) {
+            std::size_t examined = 0;
+            for (const auto& symbol : services_->symbolIndex->outlineFor(file)) {
+                if (entries.size() >= 80 || examined >= 240) break;
+                ++examined;
+                if (symbol.name.empty()) continue;
+                if (symbol.kind != "function" && symbol.kind != "method" &&
+                    symbol.kind != "class" && symbol.kind != "struct") {
+                    continue;
+                }
+                const std::size_t referenceCount =
+                    services_->symbolIndex->findReferences(symbol.name).size();
+                if (referenceCount == 0) continue;
+                CodeLensEntry entry;
+                entry.line = symbol.range.start.line;
+                entry.offset = tab->document->buffer().offsetAt(symbol.range.start);
+                entry.text = std::to_string(referenceCount) + " refs";
+                bool duplicateLine = false;
+                for (const auto& existing : entries) {
+                    if (existing.line == entry.line) {
+                        duplicateLine = true;
+                        break;
+                    }
+                }
+                if (!duplicateLine) entries.push_back(std::move(entry));
+            }
+        }
+    }
+    editor_.setCodeLensEntries(std::move(entries));
+    invalidateEditor();
+}
+
+void MainWindow::peekDefinition() {
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document) return;
+    const std::string word = editor_.wordAtCaret();
+    if (word.empty()) {
+        setTransientMessage("光标处没有可预览的符号");
+        return;
+    }
+    if (services_->symbolIndex != nullptr) {
+        const auto definitions = services_->symbolIndex->findDefinitions(word);
+        if (!definitions.empty()) {
+            const SymbolRecord& definition = definitions.front();
+            showPeekPreviewFor(definition.file, static_cast<int>(definition.range.start.line) + 1);
+            return;
+        }
+    }
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp &&
+        !tab->document->isUntitled()) {
+        const std::filesystem::path file = tab->document->path();
+        const Size offset = tab->document->buffer().offsetAt(editor_.caret().position);
+        services_->lsp->requestDefinition(
+            file, offset, [this](std::vector<LspLocation> locations) {
+                queueUiTask([this, locations]() {
+                    if (locations.empty()) {
+                        setTransientMessage("未找到可预览的定义");
+                        return;
+                    }
+                    const std::string path = npide::path::UriToPath(locations.front().uri);
+                    showPeekPreviewFor(path,
+                                       static_cast<int>(locations.front().range.start.line) + 1);
+                });
+            });
+        return;
+    }
+    setTransientMessage("未找到可预览的定义: " + word);
+}
+
+void MainWindow::showPeekPreviewFor(const std::string& file, int line) {
+    if (file.empty() || line <= 0) return;
+    PeekPreview preview;
+    preview.title = ShortPathLabel(file) + ":" + std::to_string(line);
+    TabState* tab = activeTab();
+    const bool sameDocument =
+        tab != nullptr && tab->document != nullptr && !tab->document->isUntitled() &&
+        npide::path::EqualI(npide::path::PathToUtf8(tab->document->path()), file);
+    const auto appendLine = [&preview](int lineNumber, const std::string& text) {
+        std::string padded = std::to_string(lineNumber);
+        while (padded.size() < 5) padded.insert(padded.begin(), ' ');
+        preview.lines.push_back(padded + " | " + text);
+    };
+    if (sameDocument) {
+        const std::vector<std::string> lines = TextLines(tab->document->buffer().text());
+        if (lines.empty()) return;
+        const int index = std::clamp(line - 1, 0, static_cast<int>(lines.size()) - 1);
+        const int first = std::max(0, index - 10);
+        const int last = std::min(static_cast<int>(lines.size()) - 1, index + 10);
+        for (int i = first; i <= last; ++i) {
+            appendLine(i + 1, lines[static_cast<std::size_t>(i)]);
+        }
+        preview.highlightLine = index - first;
+    } else {
+        std::vector<std::string> lines;
+        int highlight = 0;
+        if (!ReadPreviewLines(PathFromUtf8(file), line - 1, 10, 10, &lines, &highlight)) {
+            setTransientMessage("无法读取文件预览: " + file);
+            return;
+        }
+        const int first = line - highlight;
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            appendLine(first + static_cast<int>(i), lines[i]);
+        }
+        preview.highlightLine = highlight;
+    }
+    preview.visible = true;
+    editor_.showPeekPreview(std::move(preview));
+    invalidateEditor();
+}
+
+void MainWindow::scheduleWorkspaceIndexUpdate() {
+    if (hwnd_ == nullptr) return;
+    pendingIndexDirty_ = true;
+    if (indexTimer_ == 0) {
+        indexTimer_ = ::SetTimer(hwnd_, kTimerIndexUpdate, kIndexUpdateDebounceMs, nullptr);
+    }
+}
+
+void MainWindow::flushWorkspaceIndexUpdate() {
+    indexTimer_ = 0;
+    pendingIndexDirty_ = false;
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || tab->document->isUntitled()) return;
+    if (services_->symbolIndex == nullptr || !services_->settings.enableWorkspaceIndex) return;
+    const std::shared_ptr<const std::string> snapshot = tab->document->snapshot();
+    if (!snapshot) return;
+    const std::filesystem::path path = tab->document->path();
+    const LanguageId language = tab->document->language();
+    if (services_->pool != nullptr) {
+        // Background update; the index serialises access with its own mutex.
+        services_->pool->post(
+            [this, path, language, snapshot]() {
+                if (services_->symbolIndex == nullptr) return;
+                services_->symbolIndex->updateFile(path, *snapshot, language);
+                queueUiTask([this]() {
+                    if (!pendingIndexDirty_) rebuildCodeLens();
+                });
+            },
+            true);
+    } else {
+        services_->symbolIndex->updateFile(path, *snapshot, language);
+        rebuildCodeLens();
+    }
+}
+
+void MainWindow::scheduleSemanticTokens() {
+    if (hwnd_ == nullptr) return;
+    if (semanticTimer_ == 0) {
+        semanticTimer_ =
+            ::SetTimer(hwnd_, kTimerSemanticTokens, kSemanticTokenDebounceMs, nullptr);
+    }
+}
+
+void MainWindow::requestSemanticTokensNow() {
+    semanticTimer_ = 0;
+    TabState* tab = activeTab();
+    if (tab == nullptr || !tab->document || tab->document->isUntitled()) {
+        editor_.clearSemanticOverlay();
+        return;
+    }
+    if (services_->lsp == nullptr || options_.safeMode || !services_->settings.enableLsp) {
+        editor_.clearSemanticOverlay();
+        return;
+    }
+    const std::uint64_t generation = ++semanticGeneration_;
+    services_->lsp->requestSemanticTokens(
+        tab->document->path(),
+        [this, generation](std::vector<LspSemanticToken> tokens) {
+            queueUiTask([this, generation, tokens = std::move(tokens)]() {
+                // Generation guard: a newer edit/request invalidates this reply.
+                if (generation != semanticGeneration_) return;
+                TabState* current = activeTab();
+                if (current == nullptr || !current->document) return;
+                const std::string text = current->document->buffer().text();
+                std::vector<EditorViewport::SemanticOverlaySpan> spans;
+                spans.reserve(tokens.size());
+                Size line = 0;
+                std::size_t lineStart = 0;
+                for (const auto& token : tokens) {
+                    const Size targetLine = static_cast<Size>(token.line);
+                    // Walk to the requested line (tokens arrive in order).
+                    while (line < targetLine) {
+                        const std::size_t newline = text.find('\n', lineStart);
+                        if (newline == std::string::npos) break;
+                        lineStart = newline + 1;
+                        ++line;
+                    }
+                    if (line != targetLine) continue;
+                    const std::size_t lineEnd = text.find('\n', lineStart);
+                    const std::string_view lineText(
+                        text.data() + lineStart,
+                        (lineEnd == std::string::npos ? text.size() : lineEnd) - lineStart);
+                    EditorViewport::SemanticOverlaySpan span;
+                    span.line = targetLine;
+                    span.startColumn =
+                        Utf16ColumnToUtf8Column(lineText, std::min(token.startChar, lineText.size()));
+                    span.endColumn = Utf16ColumnToUtf8Column(
+                        lineText, std::min(token.startChar + token.length, lineText.size()));
+                    if (span.endColumn <= span.startColumn) continue;
+                    span.style = static_cast<std::uint8_t>(StyleForLspTokenType(token.tokenType));
+                    if (span.style == static_cast<std::uint8_t>(StyleId::Plain)) continue;
+                    spans.push_back(span);
+                }
+                editor_.setSemanticOverlay(std::move(spans));
+                invalidateEditor();
+            });
+        });
+}
+
+void MainWindow::applyPreferredDependencyFiles() {
+    if (services_ == nullptr) return;
+    if (services_->dependencyResolver != nullptr && !workspaceRoot_.empty() &&
+        !npide::path::EqualI(npide::path::PathToUtf8(resolverConfiguredRoot_),
+                             npide::path::PathToUtf8(workspaceRoot_))) {
+        // Project-wide scan is one-shot per workspace root (it walks the
+        // filesystem); tab switches only refresh the per-document includes.
+        resolverConfiguredRoot_ = workspaceRoot_;
+        const ProjectInfo info = ProjectRootSniffer::sniff(workspaceRoot_, {});
+        services_->dependencyResolver->setProjectInfo(info);
+        services_->dependencyResolver->scanProjectIncludeDirectories(workspaceRoot_);
+        const ToolchainInfo* toolchain = activeToolchainInfo();
+        if (toolchain != nullptr && toolchain->trust != TrustLevel::L3Untrusted) {
+            services_->dependencyResolver->setToolchainContext(
+                toolchain->includeDirectories, toolchain->preprocessorDefines,
+                toolchain->standardVersion, toolchain->standardVersion, "");
+        }
+    }
+    std::vector<std::string> preferred;
+    TabState* tab = activeTab();
+    if (services_->dependencyResolver != nullptr && tab != nullptr && tab->document &&
+        !tab->document->isUntitled()) {
+        const std::shared_ptr<const std::string> snapshot = tab->document->snapshot();
+        if (snapshot) {
+            for (const auto& include : services_->dependencyResolver->scanIncludes(*snapshot)) {
+                const auto resolved =
+                    services_->dependencyResolver->resolveInclude(include, tab->document->path());
+                if (resolved.has_value()) {
+                    preferred.push_back(npide::path::PathToUtf8(*resolved));
+                }
+            }
+            for (const auto& module : services_->dependencyResolver->scanLuaModules(*snapshot)) {
+                const auto resolved =
+                    services_->dependencyResolver->resolveLuaModule(module.moduleName);
+                if (resolved.has_value()) {
+                    preferred.push_back(npide::path::PathToUtf8(*resolved));
+                }
+            }
+        }
+    }
+    if (services_->symbolIndex != nullptr) {
+        services_->symbolIndex->setPreferredFiles(std::move(preferred));
+    }
+}
+
+void MainWindow::reopenLspDocuments() {
+    if (services_ == nullptr || services_->lsp == nullptr || options_.safeMode) return;
+    if (!services_->settings.enableLsp || !workspaceTrusted()) return;
+    for (auto& tab : tabs_) {
+        notifyLspDocumentOpen(tab);
+    }
+}
+
+void MainWindow::ensureWorkspaceIndexStarted() {
+    if (services_ == nullptr || services_->symbolIndex == nullptr || options_.safeMode) return;
+    if (!services_->settings.enableWorkspaceIndex || !workspaceTrusted() ||
+        workspaceRoot_.empty()) {
+        return;
+    }
+    if (services_->symbolIndex->building()) return;
+    if (npide::path::EqualI(npide::path::PathToUtf8(indexedWorkspaceRoot_),
+                            npide::path::PathToUtf8(workspaceRoot_)) &&
+        services_->symbolIndex->indexedFileCount() > 0) {
+        return;
+    }
+    indexedWorkspaceRoot_ = workspaceRoot_;
+    services_->symbolIndex->start(workspaceRoot_, true, {}, [this]() {
+        queueUiTask([this]() { rebuildCodeLens(); });
+    });
+}
+
+void MainWindow::applyIntelligenceToggles() {
+    if (services_ == nullptr) return;
+    const bool trusted = workspaceTrusted();
+    if (services_->lsp != nullptr) {
+        const bool enabled = services_->settings.enableLsp && trusted && !options_.safeMode;
+        const bool wasEnabled = services_->lsp->enabled();
+        services_->lsp->setEnabled(enabled);
+        if (enabled && !wasEnabled) {
+            lspOpenedFiles_.clear();
+            reopenLspDocuments();
+        }
+    }
+    if (services_->symbolIndex != nullptr) {
+        const bool enabled = services_->settings.enableWorkspaceIndex && trusted &&
+                             !workspaceRoot_.empty();
+        if (enabled) {
+            ensureWorkspaceIndexStarted();
+        } else {
+            services_->symbolIndex->stop();
+            indexedWorkspaceRoot_.clear();
+        }
+    }
+    rebuildCodeLens();
+    refreshSymbolHighlightNow();
+    invalidateAll();
 }
 
 }  // namespace npide::ui

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "languageId": "json",
+  "name": "JSON",
+  "extensions": [
+    ".json",
+    ".jsonc",
+    ".json5",
+    ".jsonl"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "//"
+  ],
+  "blockComment": [
+    {
+      "start": "/*",
+      "end": "*/"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "true",
+    "false",
+    "null"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

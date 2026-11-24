@@ -79,6 +79,11 @@ Copy-Item (Join-Path $Root "docs/SBOM.md") $StandalonePkg -Force -ErrorAction Si
 Copy-Item $PortableExe (Join-Path $PortablePkg "NotePadLiteIDE.exe")
 New-Item -ItemType File -Path (Join-Path $PortablePkg "portable.flag") | Out-Null
 Copy-Item (Join-Path $Root "resources/themes") (Join-Path $PortablePkg "themes") -Recurse -Force
+# v1.2.0: the portable payload also ships the user-editable declarative syntax
+# rules and the optional LSP server manifest (both are read only from the
+# product directory; the standalone single-exe keeps them embedded/absent).
+Copy-Item (Join-Path $Root "resources/syntaxes") (Join-Path $PortablePkg "syntaxes") -Recurse -Force
+Copy-Item (Join-Path $Root "resources/lsp") (Join-Path $PortablePkg "lsp") -Recurse -Force
 Copy-Item (Join-Path $Root "README.md") $PortablePkg -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $Root "docs/SBOM.md") $PortablePkg -Force -ErrorAction SilentlyContinue
 

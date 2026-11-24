@@ -154,6 +154,9 @@ MainWindow::~MainWindow() {
         ::KillTimer(hwnd_, kTimerBenchmark);
         ::KillTimer(hwnd_, kTimerAnim);
         ::KillTimer(hwnd_, kTimerStatusPulse);
+        ::KillTimer(hwnd_, kTimerSymbolHighlight);
+        ::KillTimer(hwnd_, kTimerIndexUpdate);
+        ::KillTimer(hwnd_, kTimerSemanticTokens);
         caretTimer_ = 0;
         draftTimer_ = 0;
         externalTimer_ = 0;
@@ -162,11 +165,19 @@ MainWindow::~MainWindow() {
         messageTimer_ = 0;
         idleTrimTimer_ = 0;
         benchmarkTimer_ = 0;
+        symbolTimer_ = 0;
+        indexTimer_ = 0;
+        semanticTimer_ = 0;
         idleTrimScheduled_ = false;
     }
     animClock_.shutdown();
     if (liveWindow_) liveWindow_->store(nullptr);
     editor_.setDocument(nullptr, nullptr);
+}
+
+bool MainWindow::RouteSystemKeyForTest(UINT virtualKey, bool altDown) {
+    if (!altDown) return false;  // F10 and non-Alt system keys belong to the app
+    return virtualKey == VK_F4 || virtualKey == VK_SPACE || virtualKey == VK_TAB;
 }
 
 bool MainWindow::ShouldRequestComposition(bool experimentalMica,
@@ -725,6 +736,11 @@ void MainWindow::initializeSubsystems() {
         services_->lsp->discoverAsync([this](std::vector<DiscoveredLspServer> servers) {
             queueUiTask([this, servers]() {
                 lspServerCount_ = servers.size();
+                // T0.3 ③ cold-start race: documents opened before discovery
+                // completed were rejected by the server pool; forget the
+                // "already opened" marks and replay didOpen for every tab.
+                lspOpenedFiles_.clear();
+                reopenLspDocuments();
                 if (!servers.empty()) {
                     setTransientMessage("已发现 " + std::to_string(servers.size()) +
                                         " 个本地语言服务器");
@@ -793,6 +809,12 @@ void MainWindow::shutdown() {
         ::KillTimer(hwnd_, kTimerBenchmark);
         ::KillTimer(hwnd_, kTimerAnim);
         ::KillTimer(hwnd_, kTimerStatusPulse);
+        ::KillTimer(hwnd_, kTimerSymbolHighlight);
+        ::KillTimer(hwnd_, kTimerIndexUpdate);
+        ::KillTimer(hwnd_, kTimerSemanticTokens);
+        symbolTimer_ = 0;
+        indexTimer_ = 0;
+        semanticTimer_ = 0;
     }
     animClock_.shutdown();
     flushDrafts();
@@ -943,11 +965,17 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             onKeyDown(wParam);
             return 0;
-        case WM_SYSKEYDOWN:
-            // FUNC-R6-08: system keys (Alt+F4 / Alt+Space / Alt+Tab) must remain
-            // untouched by the application — never translated or swallowed.
+        case WM_SYSKEYDOWN: {
             lastActivityTick_ = ::GetTickCount64();
-            return ::DefWindowProcW(hwnd, message, wParam, lParam);
+            const bool altDown = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+            // Only the true OS shortcuts stay with DefWindowProc; every other
+            // Alt+Key (Alt+Up/Down/Z ...) and F10 must reach the command router.
+            if (RouteSystemKeyForTest(static_cast<UINT>(wParam), altDown)) {
+                return ::DefWindowProcW(hwnd, message, wParam, lParam);
+            }
+            onKeyDown(wParam);
+            return 0;
+        }
         case WM_CHAR:
             lastActivityTick_ = ::GetTickCount64();
             onChar(static_cast<wchar_t>(wParam));
@@ -1119,6 +1147,21 @@ void MainWindow::onTimer(UINT_PTR timerId) {
             ::KillTimer(hwnd_, kTimerBenchmark);
             benchmarkTimer_ = 0;
             finishBenchmark();
+            break;
+        case kTimerSymbolHighlight:
+            ::KillTimer(hwnd_, kTimerSymbolHighlight);
+            symbolTimer_ = 0;
+            refreshSymbolHighlightNow();
+            break;
+        case kTimerIndexUpdate:
+            ::KillTimer(hwnd_, kTimerIndexUpdate);
+            indexTimer_ = 0;
+            flushWorkspaceIndexUpdate();
+            break;
+        case kTimerSemanticTokens:
+            ::KillTimer(hwnd_, kTimerSemanticTokens);
+            semanticTimer_ = 0;
+            requestSemanticTokensNow();
             break;
         case kTimerSmoke:
             invalidateAll();
@@ -1625,7 +1668,8 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
         return;
     }
     updateSplitterHover(point);
-    if (settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
+    if (settingsVisible_ && settingsTab_ &&
+        (editorRect_.contains(point) || settingsTab_->sliderDraggingForTest())) {
         tooltip_.hide();
         settingsTab_->onMouseMove(point);
         ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
@@ -1672,7 +1716,10 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
     changed = editor_.handleMouseHover(point) || changed;
     const CursorShape cursor = editor_.cursorAt(point);
     cursorText_ = cursor == CursorShape::Text;
-    ::SetCursor(::LoadCursorW(nullptr, cursorText_ ? IDC_IBEAM : IDC_ARROW));
+    // v1.2.0 T2.2: Ctrl+Hover / CodeLens hover show the clickable hand cursor.
+    ::SetCursor(::LoadCursorW(nullptr, cursor == CursorShape::Hand
+                                          ? IDC_HAND
+                                          : (cursorText_ ? IDC_IBEAM : IDC_ARROW)));
     // Hover tooltips are evaluated after the per-component hover state so the
     // first mousemove onto a target already carries the right text.
     updateTooltip(point);
@@ -1892,7 +1939,8 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
     // every button (including right-click) there so nothing falls through to the
     // hidden editor or its context menu.
     if (settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
-        settingsTab_->onMouseDown(point);
+        if (button == MouseButton::Left) settingsTab_->onMouseDown(point, button);
+        // Right-click inside the settings page is swallowed (no editor menu).
         invalidateAll();
         return;
     }
@@ -1905,7 +1953,11 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
         const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (button == MouseButton::Right) {
+            // v1.2.0 T2.5 (3): the editor context menu acts on the clicked
+            // symbol, so move the caret there before opening it.
+            editor_.setCaretOffset(editor_.offsetAt(point), false);
             onEditorContextMenu(point, false);
+            invalidateEditor();
             return;
         }
         editor_.handleMouseDown(point, clickCount, shift, ctrl);
@@ -1922,7 +1974,8 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
 }
 
 void MainWindow::onMouseUp(PointF point, MouseButton button) {
-    if (button == MouseButton::Left && settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
+    // FUNC-R6-08: release even when the drag left the settings/editor rectangle.
+    if (button == MouseButton::Left && settingsVisible_ && settingsTab_) {
         settingsTab_->onMouseUp(point); invalidateAll(); return;
     }
     if (button == MouseButton::Left && resizeDragMode_ != 0) {
@@ -2000,6 +2053,26 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
     const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+    // v1.2.0 T2.2: Alt+F12 peeks the definition of the symbol under the caret.
+    if (virtualKey == VK_F12 && alt && !ctrl && !shift) {
+        peekDefinition();
+        return;
+    }
+    // v1.2.0 T2.3 (3): Alt+Left / Alt+Right walk the navigation history stack
+    // populated by F12 / Ctrl+Click / Shift+F12 result jumps.
+    if (alt && !ctrl && !shift && (virtualKey == VK_LEFT || virtualKey == VK_RIGHT)) {
+        if (virtualKey == VK_LEFT) {
+            navigateBack();
+        } else {
+            navigateForward();
+        }
+        return;
+    }
+    // Ctrl/Shift alone toggle the Ctrl+Hover underline affordance: repaint so
+    // the underline and hand cursor appear before the next mouse move (T2.2).
+    if (virtualKey == VK_CONTROL || virtualKey == VK_SHIFT) {
+        invalidateEditor();
+    }
     // FUNC-R6-06: F10 opens the menu bar from the keyboard (Keyboard trigger).
     if (virtualKey == VK_F10 && !ctrl && !shift && !alt) {
         openMenuBarMenu(0, ThemedPopupMenu::OpenTrigger::Keyboard);
@@ -2022,6 +2095,11 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
         return;
     }
     if (virtualKey == VK_ESCAPE) {
+        // v1.2.0 T2.2/T2.5: Esc first closes Peek / signature / snippet UI.
+        if (editor_.dismissTransientOverlays()) {
+            invalidateEditor();
+            return;
+        }
         if (quickJump_.visible()) quickJump_.hide();
         if (intelliSense_.visible()) intelliSense_.hide();
         if (findVisible_) hideFindBar();
@@ -2469,6 +2547,8 @@ void MainWindow::applySettingsFromTab(const AppSettings& settings,
     sidebarVisible_ = services_->settings.showFileTree;
     if (sidebarVisible_) ensureFileTreeLoaded();
     updateStatusBar();
+    // v1.2.0 T0.3 (4): the intelligence switches take effect immediately.
+    applyIntelligenceToggles();
     relayoutAndPaint();
 }
 

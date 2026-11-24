@@ -36,7 +36,8 @@ set(NPIDE_GRAMMAR_LIST
 
 if(NPIDE_GRAMMAR_P1)
     list(APPEND NPIDE_GRAMMAR_LIST
-        tree-sitter-rust tree-sitter-go tree-sitter-python
+        tree-sitter-rust tree-sitter-go tree-sitter-python tree-sitter-c-sharp
+        tree-sitter-bash tree-sitter-javascript tree-sitter-typescript
         tree-sitter-yaml tree-sitter-toml)
 endif()
 
@@ -44,6 +45,11 @@ endif()
 
 add_library(npide_grammars INTERFACE)
 add_library(npide::grammars ALIAS npide_grammars)
+if(NPIDE_GRAMMAR_P1)
+    # Compile-time marker consumed by TsEngine/LanguageRegistry so an OFF build
+    # stays linkable without the P1 parser objects.
+    target_compile_definitions(npide_grammars INTERFACE NPIDE_HAS_P1_GRAMMARS=1)
+endif()
 
 foreach(grammar IN LISTS NPIDE_GRAMMAR_LIST)
     set(dir "${NPIDE_GRAMMAR_DIR}/${grammar}")

@@ -38,6 +38,52 @@ class FontManager;
 class ThemeManager;
 class ImageAssets;
 
+// v1.2.0 T2.1: one same-symbol occurrence inside the active document. The
+// viewport paints read references and write references (assignment LHS / ++ /
+// --) with different frame colours and adds scrollbar ruler ticks.
+struct SymbolOccurrence {
+    Size line = 0;
+    Size startColumn = 0;  // UTF-8 byte columns
+    Size endColumn = 0;
+    bool write = false;
+};
+
+// v1.2.0 T2.2: clickable inline CodeLens badge at the end of a declaration
+// line ("N refs"). `offset` is the declaration's identifier offset; activating
+// the badge asks the host to run Find All References for it.
+struct CodeLensEntry {
+    Size line = 0;
+    Size offset = 0;
+    std::string text;
+};
+
+// v1.2.0 T2.1: dual-source hover symbol card content assembled by the host
+// (LSP hover first, then WorkspaceSymbolIndex / ContextDependencyResolver).
+struct SymbolHoverCard {
+    bool visible = false;
+    std::string title;   // prototype / markdown first line
+    std::string kind;    // function / class / variable / macro / ...
+    std::string detail;  // definition file:line, container, #include origin
+    std::string footer;  // reference count / hint
+};
+
+// v1.2.0 T2.2: parameter signature card shown after '(' / ','.
+struct SignatureCard {
+    bool visible = false;
+    std::string header;  // "int add(int left, int right)"
+    std::vector<std::string> parameters;
+    std::size_t activeParameter = 0;
+    std::string source;  // "LSP" or "静态原型"
+};
+
+// v1.2.0 T2.2: Alt+F12 read-only peek overlay (definition line +/- 10).
+struct PeekPreview {
+    bool visible = false;
+    std::string title;               // "file:line"
+    std::vector<std::string> lines;  // raw preview lines
+    int highlightLine = -1;          // index into `lines`
+};
+
 struct EditorViewportContext {
     D2DContext* d2d = nullptr;
     FontManager* fonts = nullptr;
@@ -61,6 +107,14 @@ struct EditorViewportContext {
     // existing Quick Fix entry point; the card itself never applies edits and
     // stays disabled for read-only large files.
     std::function<void(const Diagnostic& diagnostic)> onQuickFixRequested;
+    // v1.2.0 T2.1/T2.2: the host assembles the hover card content (LSP hover
+    // first, local symbol index / dependency resolver as fallback).
+    std::function<void(std::string word, PointF anchor)> onSymbolHoverRequested;
+    std::function<void()> onSymbolHoverCleared;
+    // v1.2.0 T2.2: '(' or ',' typed -> the host resolves the signature card.
+    std::function<void(Size caretOffset)> onSignatureHelpRequested;
+    // v1.2.0 T2.2: "N refs" CodeLens badge clicked / Alt+F12 peek requested.
+    std::function<void(Size declaratorOffset)> onCodeLensActivated;
 };
 
 class EditorViewport {
@@ -164,6 +218,56 @@ public:
     const AnalysisResult* analysis() const;
     std::string wordAtCaret() const;
 
+    // ---- v1.2.0 xref surface (T2.1 / T2.2 / T2.5) ---------------------------
+    // Same-symbol read/write occurrences of the word under the caret. The host
+    // debounces the call by 120 ms; the viewport only stores + paints them.
+    void refreshSymbolHighlights();
+    void clearSymbolHighlights();
+    bool symbolHighlightsActive() const { return !symbolOccurrences_.empty(); }
+    Size symbolHighlightCount() const { return symbolOccurrences_.size(); }
+    bool symbolHighlightIsWrite(Size index) const;
+    const std::string& symbolHighlightWord() const { return symbolHighlightWord_; }
+
+    // Dual-source hover symbol card (content assembled by the host).
+    void setSymbolHoverCard(SymbolHoverCard card);
+    void clearSymbolHoverCard();
+    bool symbolHoverCardVisible() const { return hoverCard_.visible; }
+    const SymbolHoverCard& symbolHoverCard() const { return hoverCard_; }
+    const std::string& hoveredWord() const { return hoverWord_; }
+
+    // Signature help card (LSP or local prototype).
+    void showSignatureCard(SignatureCard card);
+    void clearSignatureCard();
+    bool signatureCardVisible() const { return signatureCard_.visible; }
+    const SignatureCard& signatureCard() const { return signatureCard_; }
+
+    // Alt+F12 read-only peek overlay.
+    void showPeekPreview(PeekPreview preview);
+    void hidePeekPreview();
+    bool peekVisible() const { return peek_.visible; }
+    const PeekPreview& peekPreview() const { return peek_; }
+
+    // Inline CodeLens ("N refs") entries supplied by the host.
+    void setCodeLensEntries(std::vector<CodeLensEntry> entries);
+    const std::vector<CodeLensEntry>& codeLensEntries() const { return codeLens_; }
+
+    // v1.2.0 T0.4: asynchronous semantic-token colour overlay. `style` is a
+    // StyleId byte; the host guarantees generation/version checks.
+    struct SemanticOverlaySpan {
+        Size line = 0;
+        Size startColumn = 0;
+        Size endColumn = 0;
+        std::uint8_t style = 0;
+    };
+    void setSemanticOverlay(std::vector<SemanticOverlaySpan> spans);
+    void clearSemanticOverlay();
+    Size semanticOverlaySpanCount() const { return semanticOverlay_.size(); }
+
+    // Hides peek / signature / snippet UI. Returns true when something closed
+    // (so the host does not also run the default Escape handling).
+    bool dismissTransientOverlays();
+    bool snippetSessionActive() const { return snippet_.active; }
+
     float lineHeight() const;
     float charWidth() const;
     float gutterWidth() const;
@@ -213,6 +317,17 @@ private:
     void drawScrollbars(D2DContext& ctx);
     void drawImeComposition(D2DContext& ctx);
     void drawDiagnosticCard(D2DContext& ctx);
+    // v1.2.0 T2.1/T2.2/T2.5 rendering helpers.
+    void drawSymbolOccurrences(D2DContext& ctx);
+    void drawSymbolRulerTicks(D2DContext& ctx);
+    void drawSymbolHoverCard(D2DContext& ctx);
+    void drawSignatureCard(D2DContext& ctx);
+    void drawPeekOverlay(D2DContext& ctx);
+    void drawCodeLens(D2DContext& ctx);
+    void drawCtrlHoverUnderline(D2DContext& ctx);
+    void updateHoverWord(PointF point);
+    void endSnippetSession();
+    void activateCodeLens(std::size_t index);
     void drawFoldArrow(D2DContext& ctx, Size line, float top);
     bool hasFoldAt(Size line) const;
     int diagnosticAt(PointF point) const;
@@ -304,6 +419,33 @@ private:
     std::string cachedText_;
     bool textCacheDirty_ = true;
     std::uint64_t textCacheRevision_ = 0;
+
+    // ---- v1.2.0 xref surface state (T2.1 / T2.2 / T0.4 / T2.5) --------------
+    std::vector<SymbolOccurrence> symbolOccurrences_;
+    std::string symbolHighlightWord_;
+    std::string hoverWord_;
+    PointF hoverWordAnchor_{};
+    Size hoverWordLine_ = 0;
+    Size hoverWordStart_ = 0;
+    Size hoverWordEnd_ = 0;
+    SymbolHoverCard hoverCard_;
+    SignatureCard signatureCard_;
+    std::vector<CodeLensEntry> codeLens_;
+    std::vector<RectF> codeLensHitRects_;
+    int codeLensHover_ = -1;
+    PeekPreview peek_;
+    std::vector<SemanticOverlaySpan> semanticOverlay_;
+    struct SnippetSlot {
+        Size start = 0;
+        Size end = 0;
+    };
+    struct SnippetSession {
+        bool active = false;
+        std::vector<SnippetSlot> slots;
+        std::size_t next = 0;
+        Size finalCaret = 0;
+    };
+    SnippetSession snippet_;
 };
 
 }  // namespace npide::ui

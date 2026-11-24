@@ -208,3 +208,30 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 | `UI-R6-03`/`BR-42` (P2) | 3 套 v2 主题 JSON 缺 `code`/`syntax` 段 | 新增独立导出器按 `Make*Theme()` 生成 `code`(14 键)+`syntax`(23 键) 并写入全部 5 套 JSON | 5 套 v2 JSON 均含 code(14)+syntax(23)，导出器生成；JSON 完整性用例通过 | ✅ |
 | `UI-R6-04`/`BR-43` (P2) | 欢迎页硬编码 `v1.1.0`、安全日志硬编码 `1.0.0` | MainWindow 注入 `NPIDE_VERSION_STRING` 到 WelcomeView；SanitizedLogger 改用版本宏 | 欢迎页截图 `v112-welcome-dark.png` 显示 v1.1.2；SanitizedLogger 使用版本宏 | ✅ |
 | `DOC-R6-01`/`BR-44` (P2) | ACCEPTANCE 日期/性能/9 目标表/`v110` 引用矛盾；缺多语言/无障碍/交互回归 | ACCEPTANCE 日期与版本、§4 基准、§5 表格补 `npide_test_ui` 行、归档图引用清理；新增 tests/ui 多语言/对比度/弹窗/设置交互用例与 tests/unit 词法/语言识别用例 | ACCEPTANCE 日期/版本/§4 基准/§5 九目标表/归档引用已清洗；新增 tests/ui 5 文件 + tests/unit 1 文件（39 cases/1330 assertions） | ✅ |
+
+## 11 七次审查整改（`VULN-NPIDE-006` → `v1.2.0`，14 项问题 / 18 项任务）
+
+### 11.0 关键教训：v1.1.2 的“高亮修复”未生效
+
+七次审查以像素桶实测证明：`v112-demo-cs.png` 的代码区为纯灰（0 个强色相桶）。复核确认
+`EditorViewport::drawTextLines()` 中 `if (analysis != nullptr && analysis->treeSitterAvailable)`
+门槛**从未被移除**（该文件在 v1.1.1/v1.1.2 提交中无改动），且旧验收仅检查 PNG 文件大小、
+没有像素级断言，导致“全灰图”被判 PASS。v1.2.0 除修复门槛外，把像素色彩断言（同色 run≥3 +
+强色相桶计数）接入截图矩阵，作为不可绕过的发版门禁。
+
+### 11.1 逐项整改记录
+
+| 编号 | 问题摘要 | 整改措施 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `HL-R7-01`/`BR-45` (P0) | 渲染门槛丢弃 8 语言词法高亮；v1.1.2 假修复 | 移除 `treeSitterAvailable` 门槛，按 `!highlights.empty() && language != PlainText` 渲染；切语言 `relayoutAndPaint()`；像素门禁接入 | 门槛移除（lead 亲测：修复前全灰 0 runs/0 buckets，修复后 demo.cs 1062 runs/4 buckets）；像素断言接入 capture_v120_matrix | ✅ |
+| `HL-R7-02`/`SR-15` (P0) | P1 9 门语法关闭、Shell 等 5+ 语种未登记 | `NPIDE_GRAMMAR_P1=ON` + vendoring 9 个 MIT 语法；LanguageId/LanguageRegistry 扩展 Shell/SQL/HTML/XML/CSS/Java/INI/Makefile/Dockerfile + `#!` shebang | 9 门 MIT grammar vendoring 成功（v0.25.0 等，SHA256 锁定）；LanguageId 27 语种 + shebang；语法可用性实测全 true | ✅ |
+| `HL-R7-03`/`BR-46` (P1) | 缺跨行状态缓存、Go/Py/C#/Lua/YAML/Shell 词法特例 | `LineStateCache`（64-bit 行状态）+ `SyntaxRuleEngine` 跨行延续；7 语种特例修复与单测 | LineStateCache 64-bit 行状态 + 500 行跨行连续用例；7 语种特例单测全绿 | ✅ |
+| `HL-R7-04`/`BR-47` (P1) | 非 TS 语言折叠/面包屑失效、2 行块被丢、死链 | `BreadcrumbTracker` 折叠/作用域修复 + `DocumentAnalyzer` 非 TS 折叠填充 + EditorViewport 折叠交互；`markdown-inline` 清理 | 折叠/作用域/YAML 层级修复；EditorViewport 折叠交互；markdown_inline 三处清理 | ✅ |
+| `XREF-R7-01`/`BR-48` (P0) | 编辑区无同符号高亮/悬停/签名/CodeLens/Peek/Ctrl+Click，QuickFix 回调丢失 | EditorViewport 五维引用感知 + `onQuickFixRequested` 恢复 | 五维引用感知落地（同符号高亮/悬停卡/签名/CodeLens/Peek/Ctrl+Click）；QuickFix 回调恢复；ui_xref_editor 5 cases | ✅ |
+| `XREF-R7-02`/`BR-49` (P0) | Shift+F12 早退死代码、成员补全被掐、F12 无消歧/导航栈 | 跨文件引用面板、`.`/`->`/`::` 成员补全、F12 消歧 + navigateBack/Forward | Shift+F12 跨文件合并、零前缀成员补全、F12 消歧+导航历史；ui_xref_interaction 4 cases | ✅ |
+| `XREF-R7-03`/`BR-50` (P0) | WorkspaceSymbolIndex 行号漂移/漏采集/注释误扫 | 重写引用扫描与全符号采集（变量/字段/形参/枚举/宏/原型），Lua 限定符支持 | WorkspaceSymbolIndex 全符号采集与引用扫描重写；11 cases/1556 断言 | ✅ |
+| `XREF-R7-04/05`/`SR-16` (P1) | 依赖嗅探未接线、LSP 仅 2 语种、语义令牌未更新、多 Tabstop 缺失 | ContextDependencyResolver API + LSP 多语种探测/didOpen 竞态/语义令牌；Snippet `${1:arg}` Tab 跳转 + 右键引用入口 | 依赖解析 API+注入；LSP 6 语种探测/servers.json/SignatureHelp+References+SemanticTokens；Snippet 多 Tabstop+右键入口 | ✅ |
+| `UI-R7-01`/`BR-52` (P1) | 状态栏 3 选择器/QuickFix 缺 LeftClick 导致松手秒关 | 显式 `OpenTrigger::LeftClick`（Ctrl+. 走 Keyboard） | 状态栏 3 选择器+QuickFix 显式 LeftClick（真实点击截图持久） | ✅ |
+| `UI-R7-02`/`BR-53` (P1) | WM_SYSKEYDOWN 全透传击毁 Alt+Up/Down/Z 与 F10，防 Alt+F4 | 仅 Alt+F4/Alt+Space/Alt+Tab 透传，其余给命令层 | WM_SYSKEYDOWN 白名单透传，Alt+Up/Down/Z/F10 恢复、Alt+F4 保留；ui_hotkeys 5 cases | ✅ |
+| `UI-R7-03`/`BR-54` (P2) | 设置左键/越界拖拽、字体/筛选/色卡/预设细节、透明通道绕过 | SettingsTab + ThemeManager 修复（详见 B 报告） | 设置页左键/越界/字体/筛选/色卡/预设修复；ThemeManager 透明通道 alpha 钳位（恶意皮肤复亮验证） | ✅ |
+| `DOC-R7-01/02`/`BR-55/56` (P0/P2) | ACCEPTANCE 假 PASS、截图脚本零色彩断言、dist 污垢、SBOM 临时文件 | 像素色彩断言接入截图矩阵 + ACCEPTANCE 全量清洗 + dist 净化/SBOM 审计 | 像素色彩断言接入截图矩阵（全灰负样本 FAIL 验证）；ACCEPTANCE 全篇清洗；portable 附带 syntaxes/lsp、dist 零污垢、SBOM 审计 | ✅ |

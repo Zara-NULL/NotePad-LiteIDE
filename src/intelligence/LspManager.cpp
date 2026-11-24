@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -64,10 +66,25 @@ std::string pathToUtf8(const fs::path& value) {
 }
 
 bool isServerLanguage(LanguageId language) {
-    return language == LanguageId::C || language == LanguageId::Cpp || language == LanguageId::Lua ||
-           language == LanguageId::Rust;
+    switch (language) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+        case LanguageId::Lua:
+        case LanguageId::Rust:
+        case LanguageId::Python:
+        case LanguageId::Go:
+        case LanguageId::CSharp:
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+        case LanguageId::Shell:
+            return true;
+        default:
+            return false;
+    }
 }
 
+// The LSP `languageId` sent in textDocument/didOpen (not always the internal
+// token: bash-language-server expects "shellscript").
 std::string languageTokenFor(LanguageId language) {
     switch (language) {
         case LanguageId::C:
@@ -78,6 +95,18 @@ std::string languageTokenFor(LanguageId language) {
             return "lua";
         case LanguageId::Rust:
             return "rust";
+        case LanguageId::Python:
+            return "python";
+        case LanguageId::Go:
+            return "go";
+        case LanguageId::CSharp:
+            return "csharp";
+        case LanguageId::JavaScript:
+            return "javascript";
+        case LanguageId::TypeScript:
+            return "typescript";
+        case LanguageId::Shell:
+            return "shellscript";
         default:
             return "text";
     }
@@ -92,8 +121,84 @@ const char* serverNameFor(LanguageId language) {
             return "lua-language-server";
         case LanguageId::Rust:
             return "rust-analyzer";
+        case LanguageId::Python:
+            return "pyright";
+        case LanguageId::Go:
+            return "gopls";
+        case LanguageId::CSharp:
+            return "csharp-ls";
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+            return "typescript-language-server";
+        case LanguageId::Shell:
+            return "bash-language-server";
         default:
             return "lsp";
+    }
+}
+
+LanguageId languageFromToken(std::string_view token) {
+    std::string lowered;
+    lowered.reserve(token.size());
+    for (const char c : token) {
+        lowered.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+    }
+    if (lowered == "c") return LanguageId::C;
+    if (lowered == "cpp" || lowered == "c++" || lowered == "cxx") return LanguageId::Cpp;
+    if (lowered == "lua") return LanguageId::Lua;
+    if (lowered == "rust") return LanguageId::Rust;
+    if (lowered == "python" || lowered == "py") return LanguageId::Python;
+    if (lowered == "go" || lowered == "golang") return LanguageId::Go;
+    if (lowered == "csharp" || lowered == "c-sharp" || lowered == "cs") return LanguageId::CSharp;
+    if (lowered == "javascript" || lowered == "js") return LanguageId::JavaScript;
+    if (lowered == "typescript" || lowered == "ts") return LanguageId::TypeScript;
+    if (lowered == "shell" || lowered == "bash" || lowered == "shellscript" || lowered == "sh") {
+        return LanguageId::Shell;
+    }
+    return LanguageId::PlainText;
+}
+
+std::vector<std::string> argumentsFor(LanguageId language) {
+    switch (language) {
+        case LanguageId::Python:
+            return {"--stdio"};
+        case LanguageId::CSharp:
+            return {"-lsp"};
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+            return {"--stdio"};
+        case LanguageId::Shell:
+            return {"start"};
+        default:
+            return {};
+    }
+}
+
+// Well-known executable names per language (extends languageTokenFor's server).
+std::vector<std::string> executableNamesFor(LanguageId language) {
+    switch (language) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+            return {"clangd.exe", "clangd"};
+        case LanguageId::Lua:
+            return {"lua-language-server.exe", "lua-language-server"};
+        case LanguageId::Rust:
+            return {"rust-analyzer.exe", "rust-analyzer"};
+        case LanguageId::Python:
+            return {"pyright-langserver.exe", "pyright-langserver.cmd", "pyright-langserver",
+                    "pylsp.exe", "pylsp.cmd", "pylsp"};
+        case LanguageId::Go:
+            return {"gopls.exe", "gopls"};
+        case LanguageId::CSharp:
+            return {"csharp-ls.exe", "csharp-ls.cmd", "csharp-ls", "OmniSharp.exe", "omnisharp.exe"};
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+            return {"typescript-language-server.cmd", "typescript-language-server.exe",
+                    "typescript-language-server"};
+        case LanguageId::Shell:
+            return {"bash-language-server.cmd", "bash-language-server.exe", "bash-language-server"};
+        default:
+            return {};
     }
 }
 
@@ -201,7 +306,8 @@ CompletionKind completionKindFromName(std::string_view name) {
 
 void addServerIfTrusted(std::vector<DiscoveredLspServer>& servers, LanguageId language,
                         const fs::path& executable, const std::string& source,
-                        const ToolchainTrustPolicy& policy) {
+                        const ToolchainTrustPolicy& policy,
+                        std::vector<std::string> arguments = {}) {
     std::error_code error;
     if (!fs::is_regular_file(executable, error)) return;
     const TrustVerdict verdict = policy.classify(executable);
@@ -221,10 +327,94 @@ void addServerIfTrusted(std::vector<DiscoveredLspServer>& servers, LanguageId la
     server.language = language;
     server.languageToken = languageTokenFor(language);
     server.executable = executable.lexically_normal();
+    server.arguments = std::move(arguments);
+    if (server.arguments.empty()) server.arguments = argumentsFor(language);
     server.available = true;
     server.source = source;
     server.source += verdict.level == TrustLevel::L2User ? " [L2]" : " [L1]";
     servers.push_back(std::move(server));
+}
+
+std::vector<fs::path> pathDirectories();
+
+// Probes `resources/lsp/servers.json` (user-extensible manifest, never required).
+//
+//   {
+//     "servers": [
+//       { "language": "python", "command": "C:/tools/pyright-langserver.cmd",
+//         "args": ["--stdio"] }
+//     ]
+//   }
+//
+// Relative commands are resolved against the manifest directory, bare names
+// against PATH. Every executable still passes ToolchainTrustPolicy, so a
+// manifest can never widen the L1/L2 execution rule (SB-I05).
+void addManifestServers(std::vector<DiscoveredLspServer>& servers, const AppPaths& paths,
+                        const ToolchainTrustPolicy& policy) {
+    std::vector<fs::path> candidates;
+    const auto addCandidate = [&candidates](const fs::path& directory) {
+        if (directory.empty()) return;
+        const fs::path file = directory / "servers.json";
+        for (const fs::path& existing : candidates) {
+            if (path::EqualI(path::PathToUtf8(existing), path::PathToUtf8(file))) return;
+        }
+        candidates.push_back(file);
+    };
+    addCandidate(paths.exeDir / "lsp");
+    addCandidate(paths.exeDir / "resources" / "lsp");
+    addCandidate(paths.exeDir / ".." / "resources" / "lsp");
+    addCandidate(paths.baseDir / "lsp");
+    std::string content;
+    fs::path manifestPath;
+    for (const fs::path& candidate : candidates) {
+        std::error_code error;
+        if (!fs::is_regular_file(candidate, error)) continue;
+        std::ifstream stream(candidate, std::ios::binary);
+        if (!stream) continue;
+        content.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+        if (!content.empty()) {
+            manifestPath = candidate;
+            break;
+        }
+    }
+    if (content.empty() || content.size() > 512 * 1024) return;
+    const json manifest = json::parse(content, nullptr, false);
+    if (manifest.is_discarded() || !manifest.is_object()) return;
+    const auto serversIt = manifest.find("servers");
+    if (serversIt == manifest.end() || !serversIt->is_array()) return;
+    const fs::path manifestDir = manifestPath.parent_path();
+    const std::vector<fs::path> pathDirs = pathDirectories();
+    for (const json& entry : *serversIt) {
+        if (!entry.is_object()) continue;
+        const std::string languageToken = entry.value("language", std::string());
+        const LanguageId language = languageFromToken(languageToken);
+        if (language == LanguageId::PlainText) continue;
+        std::string command = entry.value("command", std::string());
+        if (command.empty()) command = entry.value("executable", std::string());
+        if (command.empty()) continue;
+        std::vector<std::string> arguments;
+        const auto argumentsIt = entry.find("args");
+        if (argumentsIt != entry.end() && argumentsIt->is_array()) {
+            for (const json& argument : *argumentsIt) {
+                if (argument.is_string()) arguments.push_back(argument.get<std::string>());
+            }
+        }
+        const std::string source = entry.value("source", std::string("manifest"));
+        fs::path executable(command);
+        if (executable.is_relative() && command.find('/') == std::string::npos &&
+            command.find('\\') == std::string::npos) {
+            for (const fs::path& directory : pathDirs) {
+                const fs::path candidate = directory / executable;
+                std::error_code error;
+                if (!fs::is_regular_file(candidate, error)) continue;
+                executable = candidate;
+                break;
+            }
+        } else if (executable.is_relative()) {
+            executable = manifestDir / executable;
+        }
+        addServerIfTrusted(servers, language, executable, source, policy, std::move(arguments));
+    }
 }
 
 std::vector<fs::path> pathDirectories() {
@@ -339,6 +529,8 @@ struct LspManager::Impl {
         LspServerConfig config;
         config.languageToken = languageTokenFor(language);
         config.executable = server.executable;
+        config.arguments = server.arguments;
+        if (config.arguments.empty()) config.arguments = argumentsFor(language);
         config.rootUri = path::PathToUri(context.projectRoot.empty() ? fs::path() : context.projectRoot);
         config.initializationOptionsJson = initializationOptionsFor(context, language);
         config.workspaceConfigurationJson = workspaceConfigurationFor(context, language, workspaceTrusted);
@@ -436,18 +628,72 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
                 it.disable_recursion_pending();
             }
         }
-        for (const fs::path& directory : pathDirs) {
-            addServerIfTrusted(found, LanguageId::Cpp, directory / "clangd.exe", "PATH", impl->policy);
-            addServerIfTrusted(found, LanguageId::C, directory / "clangd.exe", "PATH", impl->policy);
-            addServerIfTrusted(found, LanguageId::Lua, directory / "lua-language-server.exe", "PATH",
-                               impl->policy);
-            addServerIfTrusted(found, LanguageId::Rust, directory / "rust-analyzer.exe", "PATH", impl->policy);
+        // Every supported language: probe its well-known executable names on
+        // every trusted PATH directory (L1/L2 filtering happens inside
+        // addServerIfTrusted).
+        const LanguageId serverLanguages[] = {LanguageId::Cpp,        LanguageId::C,
+                                              LanguageId::Lua,        LanguageId::Rust,
+                                              LanguageId::Python,     LanguageId::Go,
+                                              LanguageId::CSharp,     LanguageId::JavaScript,
+                                              LanguageId::TypeScript, LanguageId::Shell};
+        for (const LanguageId language : serverLanguages) {
+            for (const fs::path& directory : pathDirs) {
+                for (const std::string& executableName : executableNamesFor(language)) {
+                    addServerIfTrusted(found, language, directory / executableName, "PATH", impl->policy);
+                }
+            }
         }
+
+        // Per-user toolchain installs: cargo, Go, dotnet tools, npm global and
+        // Python Scripts directories.
         if (const std::optional<std::string> profile = environmentValue("USERPROFILE"); profile.has_value()) {
-            addServerIfTrusted(found, LanguageId::Rust,
-                               fs::path(*profile) / ".cargo" / "bin" / "rust-analyzer.exe", "PATH",
+            const fs::path home(*profile);
+            addServerIfTrusted(found, LanguageId::Rust, home / ".cargo" / "bin" / "rust-analyzer.exe",
+                               "cargo", impl->policy);
+            addServerIfTrusted(found, LanguageId::Go, home / "go" / "bin" / "gopls.exe", "go", impl->policy);
+            addServerIfTrusted(found, LanguageId::CSharp, home / ".dotnet" / "tools" / "csharp-ls.exe",
+                               "dotnet-tools", impl->policy);
+            addServerIfTrusted(found, LanguageId::CSharp, home / ".dotnet" / "tools" / "omnisharp.exe",
+                               "dotnet-tools", impl->policy);
+        }
+        if (const std::optional<std::string> appData = environmentValue("APPDATA"); appData.has_value()) {
+            const fs::path npmDirectory = fs::path(*appData) / "npm";
+            addServerIfTrusted(found, LanguageId::Python, npmDirectory / "pyright-langserver.cmd", "npm",
+                               impl->policy);
+            addServerIfTrusted(found, LanguageId::Python, npmDirectory / "pylsp.cmd", "npm", impl->policy);
+            addServerIfTrusted(found, LanguageId::JavaScript,
+                               npmDirectory / "typescript-language-server.cmd", "npm", impl->policy);
+            addServerIfTrusted(found, LanguageId::TypeScript,
+                               npmDirectory / "typescript-language-server.cmd", "npm", impl->policy);
+            addServerIfTrusted(found, LanguageId::Shell, npmDirectory / "bash-language-server.cmd", "npm",
                                impl->policy);
         }
+        if (const std::optional<std::string> localAppData = environmentValue("LOCALAPPDATA");
+            localAppData.has_value()) {
+            const fs::path pythonRoot = fs::path(*localAppData) / "Programs" / "Python";
+            std::error_code error;
+            if (fs::is_directory(pythonRoot, error)) {
+                for (fs::directory_iterator it(pythonRoot, fs::directory_options::skip_permission_denied, error),
+                     end;
+                     it != end && !error; it.increment(error)) {
+                    if (!it->is_directory(error)) continue;
+                    const fs::path scripts = it->path() / "Scripts";
+                    addServerIfTrusted(found, LanguageId::Python, scripts / "pyright-langserver.exe", "pip",
+                                       impl->policy);
+                    addServerIfTrusted(found, LanguageId::Python, scripts / "pylsp.exe", "pip", impl->policy);
+                }
+            }
+            const fs::path windowsApps = fs::path(*localAppData) / "Microsoft" / "WindowsApps";
+            for (const LanguageId language : {LanguageId::Python, LanguageId::Go, LanguageId::Shell}) {
+                for (const std::string& executableName : executableNamesFor(language)) {
+                    addServerIfTrusted(found, language, windowsApps / executableName, "WindowsApps",
+                                       impl->policy);
+                }
+            }
+        }
+
+        // User-extensible manifest (resources/lsp/servers.json).
+        addManifestServers(found, impl->appPaths, impl->policy);
         {
             std::lock_guard<std::mutex> lock(impl->mutex);
             impl->servers = found;
@@ -459,6 +705,42 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
 std::vector<DiscoveredLspServer> LspManager::discovered() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->servers;
+}
+
+std::vector<DiscoveredLspServer> LspManager::discoveredFor(LanguageId language) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::vector<DiscoveredLspServer> result;
+    for (const DiscoveredLspServer& server : impl_->servers) {
+        if (server.language == language) result.push_back(server);
+    }
+    return result;
+}
+
+bool LspManager::supportsLanguage(LanguageId language) { return isServerLanguage(language); }
+
+std::string LspManager::installHintFor(LanguageId language) {
+    switch (language) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+            return "clangd（LLVM 安装包或 Visual Studio 的 LLVM 文件夹）";
+        case LanguageId::Lua:
+            return "lua-language-server";
+        case LanguageId::Rust:
+            return "rust-analyzer（rustup component add rust-analyzer）";
+        case LanguageId::Python:
+            return "pyright（npm i -g pyright）或 python-lsp-server（pip install python-lsp-server）";
+        case LanguageId::Go:
+            return "gopls（go install golang.org/x/tools/gopls@latest）";
+        case LanguageId::CSharp:
+            return "csharp-ls（dotnet tool install -g csharp-ls）或 OmniSharp";
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+            return "typescript-language-server（npm i -g typescript-language-server typescript）";
+        case LanguageId::Shell:
+            return "bash-language-server（npm i -g bash-language-server）";
+        default:
+            return {};
+    }
 }
 
 void LspManager::addManualServer(LanguageId language, const std::filesystem::path& executable) {
@@ -602,6 +884,35 @@ void LspManager::requestDefinition(const std::filesystem::path& file, Size byteO
                               });
 }
 
+void LspManager::requestReferences(const std::filesystem::path& file, Size byteOffset,
+                                   bool includeDeclaration,
+                                   std::function<void(std::vector<LspLocation>)> callback) {
+    std::shared_ptr<TextDocument> document;
+    LspClient* client = nullptr;
+    std::string uri;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        document = impl_->documentForPath(path::PathToUtf8(file));
+        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        if (found != impl_->openDocuments.end()) {
+            client = impl_->clientFor(found->second.language);
+            uri = found->second.uri;
+        }
+    }
+    if (!document || client == nullptr || !client->ready()) {
+        if (callback) callback({});
+        return;
+    }
+    const Position position = document->buffer().positionAt(byteOffset);
+    const std::string lineText = document->lineText(position.line);
+    const std::size_t utf16Column = Utf8ColumnToUtf16Column(lineText, position.column);
+    client->requestReferences(uri, position.line, utf16Column, includeDeclaration,
+                              [callback = std::move(callback)](
+                                  std::vector<LspLocation> locations) {
+                                  if (callback) callback(std::move(locations));
+                              });
+}
+
 void LspManager::requestHover(const std::filesystem::path& file, Size byteOffset,
                               std::function<void(LspHover)> callback) {
     std::shared_ptr<TextDocument> document;
@@ -627,6 +938,33 @@ void LspManager::requestHover(const std::filesystem::path& file, Size byteOffset
                          [callback = std::move(callback)](LspHover hover) {
                              if (callback) callback(std::move(hover));
                          });
+}
+
+void LspManager::requestSignatureHelp(const std::filesystem::path& file, Size byteOffset,
+                                      std::function<void(SignatureHelp)> callback) {
+    std::shared_ptr<TextDocument> document;
+    LspClient* client = nullptr;
+    std::string uri;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        document = impl_->documentForPath(path::PathToUtf8(file));
+        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        if (found != impl_->openDocuments.end()) {
+            client = impl_->clientFor(found->second.language);
+            uri = found->second.uri;
+        }
+    }
+    if (!document || client == nullptr || !client->ready()) {
+        if (callback) callback(SignatureHelp{});
+        return;
+    }
+    const Position position = document->buffer().positionAt(byteOffset);
+    const std::string lineText = document->lineText(position.line);
+    const std::size_t utf16Column = Utf8ColumnToUtf16Column(lineText, position.column);
+    client->requestSignatureHelp(uri, position.line, utf16Column,
+                                 [callback = std::move(callback)](SignatureHelp help) {
+                                     if (callback) callback(std::move(help));
+                                 });
 }
 
 void LspManager::requestCodeActions(const std::filesystem::path& file, Range range,

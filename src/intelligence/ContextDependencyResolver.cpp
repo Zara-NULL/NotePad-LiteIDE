@@ -5,6 +5,7 @@
 #include "intelligence/ContextDependencyResolver.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -317,6 +318,161 @@ std::vector<LuaModuleReference> ContextDependencyResolver::scanLuaModules(std::s
     return result;
 }
 
+namespace {
+
+bool startsWithAsciiWord(std::string_view text, std::string_view word) {
+    if (text.size() < word.size()) return false;
+    if (lowerAscii(text.substr(0, word.size())) != lowerAscii(word)) return false;
+    if (text.size() == word.size()) return true;
+    if (!word.empty() && (word.back() == ' ' || word.back() == '\t')) return true;
+    return !(std::isalnum(static_cast<unsigned char>(text[word.size()])) || text[word.size()] == '_');
+}
+
+std::string stripQuotes(std::string_view value) {
+    std::string_view trimmed = str::Trim(value);
+    if (trimmed.size() >= 2 && (trimmed.front() == '"' || trimmed.front() == '\'' || trimmed.front() == '`') &&
+        trimmed.back() == trimmed.front()) {
+        return std::string(trimmed.substr(1, trimmed.size() - 2));
+    }
+    return std::string(trimmed);
+}
+
+// Extracts the module specifier of a JS/TS import / require / re-export line.
+std::string jsModuleSpecifier(std::string_view line) {
+    for (const std::string_view marker : {"from", "require", "import"}) {
+        Size search = 0;
+        while (search < line.size()) {
+            const Size found = line.find(marker, search);
+            if (found == std::string_view::npos) break;
+            if (!startsWithAsciiWord(line.substr(found), marker)) {
+                search = found + marker.size();
+                continue;
+            }
+            Size cursor = found + marker.size();
+            while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t' ||
+                                            line[cursor] == '(')) {
+                ++cursor;
+            }
+            if (cursor < line.size() && (line[cursor] == '"' || line[cursor] == '\'' || line[cursor] == '`')) {
+                const char quote = line[cursor];
+                const Size close = line.find(quote, cursor + 1);
+                if (close != std::string_view::npos && close > cursor + 1) {
+                    return std::string(line.substr(cursor + 1, close - cursor - 1));
+                }
+            }
+            search = found + marker.size();
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+std::vector<std::string> ContextDependencyResolver::scanImports(std::string_view text,
+                                                                LanguageId language) const {
+    std::vector<std::string> result;
+    bool goImportBlock = false;
+    std::size_t offset = 0;
+    while (offset <= text.size()) {
+        const std::size_t eol = text.find('\n', offset);
+        const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+        const std::string_view line = str::Trim(text.substr(offset, end - offset));
+        if (!line.empty() && line.front() != '/' && line.front() != '*' && line.front() != '-' &&
+            line.front() != '#') {
+            switch (language) {
+                case LanguageId::Python: {
+                    if (startsWithAsciiWord(line, "from ")) {
+                        const std::string_view rest = str::Trim(line.substr(5));
+                        const Size keyword = rest.find(" import");
+                        const std::string_view module =
+                            keyword == std::string_view::npos ? rest : str::Trim(rest.substr(0, keyword));
+                        if (!module.empty()) result.emplace_back(module);
+                    } else if (startsWithAsciiWord(line, "import ")) {
+                        std::string_view rest = str::Trim(line.substr(7));
+                        while (!rest.empty()) {
+                            const Size comma = rest.find(',');
+                            std::string_view part = comma == std::string_view::npos ? rest : rest.substr(0, comma);
+                            const Size alias = part.find(" as ");
+                            if (alias != std::string_view::npos) part = part.substr(0, alias);
+                            part = str::Trim(part);
+                            if (!part.empty()) result.emplace_back(part);
+                            if (comma == std::string_view::npos) break;
+                            rest = str::Trim(rest.substr(comma + 1));
+                        }
+                    }
+                    break;
+                }
+                case LanguageId::JavaScript:
+                case LanguageId::TypeScript: {
+                    const std::string specifier = jsModuleSpecifier(line);
+                    if (!specifier.empty()) result.push_back(specifier);
+                    break;
+                }
+                case LanguageId::Go: {
+                    if (goImportBlock) {
+                        if (line.rfind(')', 0) == 0) {
+                            goImportBlock = false;
+                        } else {
+                            const std::string specifier = stripQuotes(line);
+                            if (!specifier.empty()) result.push_back(specifier);
+                        }
+                    } else if (startsWithAsciiWord(line, "import")) {
+                        const std::string_view rest = str::Trim(line.substr(6));
+                        if (rest.rfind('(', 0) == 0) {
+                            goImportBlock = true;
+                        } else {
+                            const std::string specifier = stripQuotes(rest);
+                            if (!specifier.empty()) result.push_back(specifier);
+                        }
+                    }
+                    break;
+                }
+                case LanguageId::CSharp: {
+                    if (startsWithAsciiWord(line, "using ") && line.find('(') == std::string_view::npos) {
+                        std::string_view rest = str::Trim(line.substr(6));
+                        if (rest.rfind("static ", 0) == 0) rest = str::Trim(rest.substr(7));
+                        const Size assign = rest.find('=');
+                        if (assign != std::string_view::npos) rest = str::Trim(rest.substr(assign + 1));
+                        while (!rest.empty() && rest.back() == ';') rest.remove_suffix(1);
+                        rest = str::Trim(rest);
+                        if (!rest.empty() && rest.size() < 256) result.emplace_back(rest);
+                    }
+                    break;
+                }
+                case LanguageId::Rust: {
+                    if (startsWithAsciiWord(line, "use ") || startsWithAsciiWord(line, "pub use ")) {
+                        const Size keyword = line.find("use ");
+                        std::string_view rest = str::Trim(line.substr(keyword + 4));
+                        const Size brace = rest.find('{');
+                        if (brace != std::string_view::npos) rest = str::Trim(rest.substr(0, brace));
+                        while (!rest.empty() && (rest.back() == ';' || rest.back() == ':')) rest.remove_suffix(1);
+                        if (!rest.empty() && rest.size() < 256) result.emplace_back(rest);
+                    } else if (startsWithAsciiWord(line, "mod ") || startsWithAsciiWord(line, "pub mod ")) {
+                        const Size keyword = line.find("mod ");
+                        std::string_view rest = str::Trim(line.substr(keyword + 4));
+                        while (!rest.empty() && rest.back() == ';') rest.remove_suffix(1);
+                        if (!rest.empty() && rest.size() < 128) result.emplace_back(rest);
+                    }
+                    break;
+                }
+                case LanguageId::Shell: {
+                    if (startsWithAsciiWord(line, "source ") || line.rfind(". ", 0) == 0) {
+                        const Size keyword = line.rfind(". ", 0) == 0 ? 2 : 7;
+                        const std::string value = stripQuotes(line.substr(keyword));
+                        if (!value.empty()) result.push_back(value);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+    }
+    return result;
+}
+
 std::optional<std::filesystem::path> ContextDependencyResolver::resolveInclude(
     const IncludeReference& reference, const std::filesystem::path& currentFile) const {
     if (reference.text.empty()) return std::nullopt;
@@ -461,6 +617,163 @@ void ContextDependencyResolver::scanCompileCommands(const std::filesystem::path&
             addUniquePath(projectIncludeDirs_, directoryPath);
         }
     }
+}
+
+DocumentDependencyScan ContextDependencyResolver::scanForDocument(
+    const std::filesystem::path& file, LanguageId language, std::string_view text) const {
+    DocumentDependencyScan scan;
+    scan.file = file;
+    scan.language = language;
+    const fs::path baseDir = file.parent_path();
+    const fs::path projectRoot = project_.found ? project_.root : baseDir;
+
+    const auto isFile = [](const fs::path& candidate) {
+        std::error_code error;
+        return !candidate.empty() && fs::is_regular_file(candidate, error);
+    };
+    const auto firstExisting = [&isFile](const std::vector<fs::path>& candidates) -> fs::path {
+        for (const fs::path& candidate : candidates) {
+            if (isFile(candidate)) return candidate.lexically_normal();
+        }
+        return {};
+    };
+    const auto weightFor = [&baseDir, &projectRoot](const fs::path& resolved) -> double {
+        if (resolved.empty()) return 0.4;
+        const fs::path parent = resolved.parent_path().lexically_normal();
+        if (parent == baseDir.lexically_normal()) return 1.0;
+        const std::string root = lowerAscii(path::PathToUtf8(projectRoot.lexically_normal()));
+        std::string candidate = lowerAscii(path::PathToUtf8(resolved.lexically_normal()));
+        if (!root.empty() && candidate.rfind(root, 0) == 0) return 0.8;
+        return 0.6;
+    };
+    const auto resolveImport = [&](const std::string& module) -> fs::path {
+        if (module.empty() || module.size() > 512) return {};
+        std::string relative = module;
+        switch (language) {
+            case LanguageId::Python: {
+                std::replace(relative.begin(), relative.end(), '.', '/');
+                return firstExisting({baseDir / (relative + ".py"), projectRoot / (relative + ".py"),
+                                      baseDir / relative / "__init__.py",
+                                      projectRoot / relative / "__init__.py"});
+            }
+            case LanguageId::JavaScript:
+            case LanguageId::TypeScript: {
+                std::vector<fs::path> candidates;
+                const bool pathLike = relative.rfind(".", 0) == 0 || relative.rfind("/", 0) == 0;
+                const fs::path origin = pathLike ? baseDir : (projectRoot / "node_modules");
+                const fs::path target = (origin / relative).lexically_normal();
+                for (const char* extension : {"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"}) {
+                    candidates.push_back(target.string() + extension);
+                }
+                for (const char* extension : {".ts", ".tsx", ".js", ".jsx"}) {
+                    candidates.push_back(target / (std::string("index") + extension));
+                }
+                return firstExisting(candidates);
+            }
+            case LanguageId::Rust: {
+                std::string path = relative;
+                for (const std::string_view prefix : {"crate::", "self::", "super::"}) {
+                    if (path.rfind(prefix, 0) == 0) {
+                        path = path.substr(prefix.size());
+                        break;
+                    }
+                }
+                std::string converted;
+                converted.reserve(path.size());
+                for (std::size_t i = 0; i < path.size(); ++i) {
+                    if (path[i] == ':' && i + 1 < path.size() && path[i + 1] == ':') {
+                        converted.push_back('/');
+                        ++i;
+                    } else if (path[i] == ':') {
+                        continue;
+                    } else {
+                        converted.push_back(path[i]);
+                    }
+                }
+                return firstExisting({baseDir / (converted + ".rs"), baseDir / converted / "mod.rs",
+                                      projectRoot / "src" / (converted + ".rs"),
+                                      projectRoot / "src" / converted / "mod.rs"});
+            }
+            case LanguageId::CSharp: {
+                std::string converted = relative;
+                std::replace(converted.begin(), converted.end(), '.', '/');
+                return firstExisting({baseDir / (converted + ".cs"), projectRoot / (converted + ".cs")});
+            }
+            case LanguageId::Go:
+            case LanguageId::Shell: {
+                return firstExisting({baseDir / relative, projectRoot / relative,
+                                      baseDir / (relative + ".sh"), baseDir / (relative + ".go")});
+            }
+            default:
+                return {};
+        }
+    };
+    const auto addEdge = [&scan, &weightFor](DependencyEdge edge) {
+        edge.weight = weightFor(edge.resolved);
+        scan.edges.push_back(std::move(edge));
+    };
+
+    scan.includes = language == LanguageId::C || language == LanguageId::Cpp ||
+                            language == LanguageId::CSharp || language == LanguageId::Rust
+                        ? scanIncludes(text)
+                        : std::vector<IncludeReference>{};
+    for (const IncludeReference& include : scan.includes) {
+        DependencyEdge edge;
+        edge.text = include.text;
+        edge.systemInclude = include.systemInclude;
+        edge.line = include.line;
+        edge.column = include.column;
+        edge.resolved = resolveInclude(include, file).value_or(fs::path());
+        addEdge(std::move(edge));
+    }
+    if (language == LanguageId::Lua) {
+        scan.modules = scanLuaModules(text);
+        for (const LuaModuleReference& module : scan.modules) {
+            DependencyEdge edge;
+            edge.text = module.moduleName;
+            edge.line = module.line;
+            edge.resolved = resolveLuaModule(module.moduleName).value_or(fs::path());
+            addEdge(std::move(edge));
+        }
+    }
+    scan.imports = scanImports(text, language);
+    for (const std::string& module : scan.imports) {
+        DependencyEdge edge;
+        edge.text = module;
+        edge.systemInclude = module.find('.') == 0;
+        edge.resolved = resolveImport(module);
+        addEdge(std::move(edge));
+    }
+    std::stable_sort(scan.edges.begin(), scan.edges.end(),
+                     [](const DependencyEdge& a, const DependencyEdge& b) { return a.weight > b.weight; });
+    std::vector<std::string> seen;
+    for (const DependencyEdge& edge : scan.edges) {
+        if (edge.resolved.empty()) continue;
+        const std::string key = lowerAscii(path::PathToUtf8(edge.resolved));
+        bool duplicate = false;
+        for (const std::string& existing : seen) {
+            if (existing == key) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        seen.push_back(key);
+        scan.dependencyFiles.push_back(edge.resolved);
+        if (scan.dependencyFiles.size() >= 512) break;
+    }
+    scan.context = buildDependencyContext(file, text);
+    return scan;
+}
+
+std::vector<std::string> ContextDependencyResolver::preferredFilesFor(
+    const DocumentDependencyScan& scan) const {
+    std::vector<std::string> result;
+    result.reserve(scan.dependencyFiles.size());
+    for (const fs::path& file : scan.dependencyFiles) {
+        result.push_back(path::PathToUtf8(file));
+    }
+    return result;
 }
 
 DependencyContext ContextDependencyResolver::buildDependencyContext(

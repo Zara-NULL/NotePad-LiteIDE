@@ -315,6 +315,17 @@ void ThemeManager::clampThemeVisibility(Theme* theme) {
                                       &t.badgeL3, &t.squiggleError, &t.squiggleWarning,
                                       &t.bannerAccent, &t.bannerInfoAccent};
     for (D2D1_COLOR_F* color : warnings) ClampMinAlpha(color, 0.85f);  // SB-UI-T02
+    // UI-R7-03 / SB-UI-T02: an external skin could keep high-contrast RGB values
+    // but set the code foreground / syntax alpha to 0 (invisible text bypassing
+    // the surface clamps above). Re-brighten the code canvas alpha channels:
+    // normal tokens >= 0.92, warning/error tokens >= 0.85.
+    ClampMinAlpha(&t.code.editorForeground, 0.92f);
+    for (std::size_t index = 0; index < kStyleCount; ++index) {
+        const bool warningToken = index == static_cast<std::size_t>(StyleId::Error) ||
+                                  index == static_cast<std::size_t>(StyleId::Invalid) ||
+                                  index == static_cast<std::size_t>(StyleId::Attribute);
+        ClampMinAlpha(&t.code.syntax[index], warningToken ? 0.85f : 0.92f);
+    }
 }
 
 void ThemeManager::ensureThemeContrast(Theme* theme) {

@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "languageId": "xml",
+  "name": "XML",
+  "extensions": [
+    ".xml",
+    ".xsl",
+    ".xslt",
+    ".xsd",
+    ".svg",
+    ".csproj",
+    ".props",
+    ".targets",
+    ".plist",
+    ".config"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [],
+  "blockComment": [
+    {
+      "start": "<!--",
+      "end": "-->"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "xml",
+    "xsl",
+    "xslt",
+    "xsd",
+    "schema",
+    "element",
+    "complexType",
+    "simpleType",
+    "sequence",
+    "choice",
+    "attribute",
+    "annotation",
+    "documentation",
+    "import",
+    "include",
+    "namespace",
+    "template",
+    "variable",
+    "param",
+    "if",
+    "choose",
+    "when",
+    "otherwise",
+    "for-each",
+    "value-of",
+    "copy-of",
+    "text",
+    "apply-templates",
+    "call-template",
+    "with-param",
+    "sort",
+    "key",
+    "output",
+    "strip-space"
+  ],
+  "keywordGroups": [
+    {
+      "style": "attribute",
+      "words": [
+        "xmlns",
+        "version",
+        "encoding",
+        "standalone",
+        "id",
+        "name",
+        "type",
+        "ref",
+        "select",
+        "test",
+        "match",
+        "mode",
+        "href",
+        "schemaLocation"
+      ]
+    },
+    {
+      "style": "preprocessor",
+      "words": [
+        "?xml",
+        "?xml-stylesheet",
+        "!DOCTYPE",
+        "![CDATA["
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "attribute",
+  "nestedBlocks": false
+}

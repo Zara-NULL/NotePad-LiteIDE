@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "languageId": "yaml",
+  "name": "YAML",
+  "extensions": [
+    ".yaml",
+    ".yml"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "true",
+    "false",
+    "null",
+    "yes",
+    "no",
+    "on",
+    "off",
+    "True",
+    "False",
+    "Null",
+    "YES",
+    "NO",
+    "ON",
+    "OFF"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [
+    {
+      "kind": "yaml-document",
+      "regex": "^---\\s*$",
+      "style": "heading"
+    }
+  ],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

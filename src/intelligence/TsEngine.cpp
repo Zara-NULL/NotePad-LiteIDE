@@ -25,6 +25,17 @@ TSLanguage* tree_sitter_cmake(void);
 TSLanguage* tree_sitter_markdown(void);
 TSLanguage* tree_sitter_powershell(void);
 TSLanguage* tree_sitter_batch(void);
+#if defined(NPIDE_HAS_P1_GRAMMARS)
+TSLanguage* tree_sitter_python(void);
+TSLanguage* tree_sitter_go(void);
+TSLanguage* tree_sitter_c_sharp(void);
+TSLanguage* tree_sitter_bash(void);
+TSLanguage* tree_sitter_rust(void);
+TSLanguage* tree_sitter_javascript(void);
+TSLanguage* tree_sitter_typescript(void);
+TSLanguage* tree_sitter_yaml(void);
+TSLanguage* tree_sitter_toml(void);
+#endif
 }
 
 namespace npide {
@@ -51,6 +62,26 @@ const TSLanguage* languageFor(LanguageId language) {
             return tree_sitter_powershell();
         case LanguageId::Batch:
             return tree_sitter_batch();
+#if defined(NPIDE_HAS_P1_GRAMMARS)
+        case LanguageId::Python:
+            return tree_sitter_python();
+        case LanguageId::Go:
+            return tree_sitter_go();
+        case LanguageId::CSharp:
+            return tree_sitter_c_sharp();
+        case LanguageId::Shell:
+            return tree_sitter_bash();
+        case LanguageId::Rust:
+            return tree_sitter_rust();
+        case LanguageId::JavaScript:
+            return tree_sitter_javascript();
+        case LanguageId::TypeScript:
+            return tree_sitter_typescript();
+        case LanguageId::Yaml:
+            return tree_sitter_yaml();
+        case LanguageId::Toml:
+            return tree_sitter_toml();
+#endif
         default:
             return nullptr;
     }

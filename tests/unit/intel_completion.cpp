@@ -41,20 +41,26 @@ TEST_CASE("prefixAt extracts the identifier before the caret", "[intel][completi
 
 TEST_CASE("local completion returns keywords, identifiers and snippets", "[intel][completion]") {
     CompletionEngine engine;
-    const std::string text = "class Widget { public: int compute(int value) { return value; } };\nint fo";
+    // T2.4: `foo` is a real identifier earlier in the file; the trailing `fo`
+    // is the half-typed word at the caret and must NOT become a candidate.
+    const std::string text =
+        "class Widget { public: int compute(int value) { return value; } };\nint foo = 1;\nint fo";
     const std::vector<CompletionItem> items =
         engine.complete(text, LanguageId::Cpp, text.size(), 64);
     REQUIRE_FALSE(items.empty());
     bool hasKeywordFor = false;
     bool hasIdentifierFoo = false;
+    bool hasHalfTypedPrefix = false;
     bool hasSnippet = false;
     for (const CompletionItem& item : items) {
         if (item.label == "for") hasKeywordFor = true;
-        if (item.label == "fo") hasIdentifierFoo = true;
+        if (item.label == "foo") hasIdentifierFoo = true;
+        if (item.label == "fo") hasHalfTypedPrefix = true;
         if (item.isSnippet) hasSnippet = true;
     }
     CHECK(hasKeywordFor);
     CHECK(hasIdentifierFoo);
+    CHECK_FALSE(hasHalfTypedPrefix);
     CHECK(hasSnippet);
     for (std::size_t i = 1; i < items.size(); ++i) {
         CHECK(items[i - 1].score >= items[i].score);

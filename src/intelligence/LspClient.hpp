@@ -71,6 +71,8 @@ public:
                            LocationsCallback callback);
     void requestHover(const std::string& uri, std::size_t line, std::size_t utf16Char,
                       HoverCallback callback);
+    void requestReferences(const std::string& uri, std::size_t line, std::size_t utf16Char,
+                           bool includeDeclaration, LocationsCallback callback);
     void requestSignatureHelp(const std::string& uri, std::size_t line,
                               std::size_t utf16Char, SignatureCallback callback);
     void requestCodeActions(const std::string& uri, const LspRange& range,

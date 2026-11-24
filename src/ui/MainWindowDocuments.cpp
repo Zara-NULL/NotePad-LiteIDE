@@ -232,13 +232,17 @@ void MainWindow::openFolder(const std::filesystem::path& path) {
     });
     updateTrustBanner();
     const bool trusted = workspaceTrusted();
-    if (services_->symbolIndex != nullptr && trusted) {
-        services_->symbolIndex->start(workspaceRoot_, trusted, {}, {});
+    if (services_->symbolIndex != nullptr && trusted &&
+        services_->settings.enableWorkspaceIndex) {
+        ensureWorkspaceIndexStarted();
     }
-    if (services_->lsp != nullptr && trusted && !options_.safeMode) {
+    if (services_->lsp != nullptr && trusted && !options_.safeMode &&
+        services_->settings.enableLsp) {
         // LSP server discovery/launch is gated on workspace trust (SB-I01).
         services_->lsp->setEnabled(true);
+        reopenLspDocuments();
     }
+    applyPreferredDependencyFiles();
     // The workspace root may have changed the breadcrumb root segment.
     rebuildBreadcrumbs();
     updateStatusBar();
@@ -325,6 +329,19 @@ void MainWindow::updateEditorForActiveTab() {
     context.onContextMenuRequested = [this](PointF point, bool fromKeyboard) {
         onEditorContextMenu(point, fromKeyboard);
     };
+    // v1.2.0 XREF-R7-01 (3): the Quick Fix button on the diagnostic hover card
+    // must stay wired after every tab switch (previously it was dropped here).
+    context.onQuickFixRequested = [this](const Diagnostic&) { showQuickFixMenu(); };
+    // v1.2.0 T2.1/T2.2: editor reference-perception surface.
+    context.onGoToDefinitionRequested = [this](Size) { goToDefinition(); };
+    context.onSymbolHoverRequested = [this](std::string word, PointF anchor) {
+        requestHoverCardFor(word, anchor);
+    };
+    context.onSymbolHoverCleared = [this]() { clearHoverCard(); };
+    context.onSignatureHelpRequested = [this](Size offset) {
+        onEditorSignatureHelpRequested(offset);
+    };
+    context.onCodeLensActivated = [this](Size offset) { onEditorCodeLensActivated(offset); };
     editor_.initialize(context);
     editor_.setSettings(services_->settings.editor);
     editor_.setDocument(tab.document, tab.analyzer.get());
@@ -338,6 +355,11 @@ void MainWindow::updateEditorForActiveTab() {
     notifyLspDocumentOpen(tab);
     breadcrumb_.clearSegments();
     rebuildBreadcrumbs();
+    // v1.2.0 T2.1/T2.2/T0.4: prime the per-tab reference overlays.
+    refreshSymbolHighlightNow();
+    rebuildCodeLens();
+    applyPreferredDependencyFiles();
+    scheduleSemanticTokens();
 }
 
 void MainWindow::notifyLspDocumentOpen(TabState& tab) {
@@ -346,9 +368,16 @@ void MainWindow::notifyLspDocumentOpen(TabState& tab) {
     if (!workspaceTrusted()) return;
     const std::string file = npide::path::PathToUtf8(tab.document->path());
     if (file.empty() || lspOpenedFiles_.count(file) != 0) return;
+    // v1.2.0 T0.3 (4): the dependency resolver now builds the real project
+    // context (#include / import / require include dirs + virtual compile DB).
     DependencyContext context;
-    context.projectRoot = workspaceRoot_;
-    context.buildSystem = projectBuildSystem_;
+    if (services_->dependencyResolver != nullptr && !workspaceRoot_.empty()) {
+        const std::shared_ptr<const std::string> snapshot = tab.document->snapshot();
+        context = services_->dependencyResolver->buildDependencyContext(
+            tab.document->path(), snapshot ? *snapshot : std::string_view{});
+    }
+    if (context.projectRoot.empty()) context.projectRoot = workspaceRoot_;
+    if (context.buildSystem.empty()) context.buildSystem = projectBuildSystem_;
     if (toolchainSnapshot_ != nullptr) {
         const ToolchainInfo* info = nullptr;
         if (!activeToolchainId_.empty()) info = toolchainSnapshot_->findById(activeToolchainId_);
@@ -356,13 +385,29 @@ void MainWindow::notifyLspDocumentOpen(TabState& tab) {
             info = &toolchainSnapshot_->toolchains.front();
         }
         if (info != nullptr && info->trust != TrustLevel::L3Untrusted) {
-            context.includeDirectories = info->includeDirectories;
-            context.preprocessorDefines = info->preprocessorDefines;
+            for (const auto& directory : info->includeDirectories) {
+                if (std::find(context.includeDirectories.begin(), context.includeDirectories.end(),
+                              directory) == context.includeDirectories.end()) {
+                    context.includeDirectories.push_back(directory);
+                }
+            }
+            for (const auto& define : info->preprocessorDefines) {
+                if (std::find(context.preprocessorDefines.begin(),
+                              context.preprocessorDefines.end(),
+                              define) == context.preprocessorDefines.end()) {
+                    context.preprocessorDefines.push_back(define);
+                }
+            }
             if (!info->standardVersion.empty()) context.cppStandard = info->standardVersion;
         }
     }
     services_->lsp->openDocument(tab.document, tab.document->language(), context, true);
-    lspOpenedFiles_.insert(file);
+    // v1.2.0 T0.3 (3): only mark the file as opened once the server pool is
+    // actually ready. During cold start the LSP manager silently drops the
+    // request, so an early insert permanently poisoned the didOpen replay.
+    if (services_->lsp->state(tab.document->language()) == LspServerState::Ready) {
+        lspOpenedFiles_.insert(file);
+    }
 }
 
 void MainWindow::closeActiveTab() {
@@ -633,6 +678,15 @@ void MainWindow::restoreSession() {
         tab.analyzer->setLanguage(document->language());
         tabs_.push_back(std::move(tab));
     }
+    // v1.2.0 T0.3 (3): session restore must build the workspace index and wake
+    // the LSP servers; previously restored workspaces stayed symbol-blind.
+    applyPreferredDependencyFiles();
+    if (!workspaceRoot_.empty() && workspaceTrusted()) {
+        ensureWorkspaceIndexStarted();
+        if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp) {
+            services_->lsp->setEnabled(true);
+        }
+    }
     if (!tabs_.empty()) {
         targetsRestoredFromSession_ = true;
         activeTab_ = std::clamp(state->activeTab, 0, static_cast<int>(tabs_.size()) - 1);
@@ -724,6 +778,20 @@ void MainWindow::pollExternalChanges() {
             } else {
                 openFile(fsPath, std::nullopt, FileOpenSource::Forwarded);
             }
+        }
+    }
+    // v1.2.0 T0.3 (3): while a language server is still warming up, retry the
+    // didOpen of every unmarked tab from the existing poll timer (no extra
+    // timer, no busy loop). Once the server reports Ready the file is marked.
+    if (services_->lsp != nullptr && !options_.safeMode && workspaceTrusted()) {
+        int replayed = 0;
+        for (auto& tab : tabs_) {
+            if (replayed >= 4) break;
+            if (!tab.document || tab.document->isUntitled()) continue;
+            const std::string path = npide::path::PathToUtf8(tab.document->path());
+            if (path.empty() || lspOpenedFiles_.count(path) != 0) continue;
+            notifyLspDocumentOpen(tab);
+            ++replayed;
         }
     }
     bool bannerChanged = false;
@@ -828,9 +896,7 @@ void MainWindow::trustWorkspace() {
     std::string error;
     services_->trust->save(&error);
     updateTrustBanner();
-    if (services_->symbolIndex != nullptr) {
-        services_->symbolIndex->start(workspaceRoot_, true, {}, {});
-    }
+    ensureWorkspaceIndexStarted();
     if (TabState* tab = activeTab()) notifyLspDocumentOpen(*tab);
     setTransientMessage("已信任该工作区，完整 IDE 能力已启用");
     relayoutAndPaint();
@@ -886,9 +952,16 @@ void MainWindow::scanProjectForFile(const std::filesystem::path& file) {
         fileTree_.setRoot(workspaceRoot_);
     }
     updateTrustBanner();
-    if (services_->symbolIndex != nullptr && workspaceTrusted()) {
-        services_->symbolIndex->start(workspaceRoot_, true, {}, {});
+    if (services_->symbolIndex != nullptr && workspaceTrusted() &&
+        services_->settings.enableWorkspaceIndex) {
+        ensureWorkspaceIndexStarted();
     }
+    if (services_->lsp != nullptr && workspaceTrusted() && !options_.safeMode &&
+        services_->settings.enableLsp) {
+        services_->lsp->setEnabled(true);
+    }
+    applyPreferredDependencyFiles();
+    if (TabState* tab = activeTab()) notifyLspDocumentOpen(*tab);
 }
 
 }  // namespace npide::ui

@@ -66,9 +66,11 @@ std::wstring ToWide(std::string_view text) { return D2DContext::Utf8ToWideText(t
 
 // Monospace families offered by the font dropdown (FUNC-R6-09). A custom
 // configured family is remembered separately and appended as an extra entry.
-constexpr const char* kFontFamilies[] = {"Cascadia Mono",    "Consolas",     "Courier New",
+// v1.2.0 UI-R7-03: monospace-only list - the proportional UI face
+// "Microsoft YaHei UI" must never be offered as a *code* font.
+constexpr const char* kFontFamilies[] = {"Cascadia Mono",    "Consolas",      "Courier New",
                                          "Cascadia Code",    "Lucida Console", "JetBrains Mono",
-                                         "Fira Code",        "Source Code Pro", "Microsoft YaHei UI"};
+                                         "Fira Code",        "Source Code Pro"};
 
 bool IsKnownFontFamily(const std::string& family) {
     for (const char* known : kFontFamilies) {
@@ -291,7 +293,9 @@ void SettingsTab::activate(int action) {
         if (delegate_.onOpenConfigJson) delegate_.onOpenConfigJson();
         return;
     }
-    if (action >= ActionThemeBase && action < ActionThemeBase + 8) {
+    // v1.2.0 UI-R7-03: no 8-theme cap - every rendered theme card (including
+    // external/user skins beyond the built-in five) stays activatable.
+    if (action >= ActionThemeBase && action < ActionSwitchBase) {
         const int index = action - ActionThemeBase;
         if (theme_ != nullptr) {
             const std::vector<std::string> names = theme_->availableThemes();
@@ -661,7 +665,10 @@ void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
             addContentHit(debugRect, ActionBuildDebug);
         }
         if (releaseVisible) {
-            const RectF releaseRect = RectF::FromXYWH(content.left + 162.0f, cursor.y, 150.0f, 32.0f);
+            // v1.2.0 UI-R7-03: when filtering hides the Debug pill, the Release
+            // pill moves to the first slot instead of leaving a 162 DIP hole.
+            const float releaseX = content.left + (debugVisible ? 162.0f : 0.0f);
+            const RectF releaseRect = RectF::FromXYWH(releaseX, cursor.y, 150.0f, 32.0f);
             kit_.drawPillButton(context, releaseRect, L"Release 预设", !buildDebugPreset_,
                                 hoverAction_ == ActionBuildRelease,
                                 focusAction_ == ActionBuildRelease);
@@ -740,12 +747,12 @@ bool SettingsTab::onMouseDown(PointF point, MouseButton button) {
         }
         return true;
     }
+    // v1.2.0 UI-R7-03: clicking any body/chrome control (not the filter itself)
+    // leaves the search box, so the caret/focus ring must not stay stuck there.
+    if (!(hit && action == ActionFilter)) filterFocused_ = false;
     pressedAction_ = hit ? action : 0;
     if (pressedAction_ != 0) {
         focusAction_ = pressedAction_;
-        if (pressedAction_ >= ActionNavBase + 0 && pressedAction_ < ActionNavBase + 4) {
-            filterFocused_ = false;
-        }
         return true;
     }
     filterFocused_ = false;
@@ -777,6 +784,9 @@ bool SettingsTab::onMouseWheel(PointF, float delta) {
 bool SettingsTab::onKeyDown(WPARAM key) {
     switch (key) {
         case VK_TAB:
+            // v1.2.0 UI-R7-03: tabbing out of the search box must release its
+            // focused/caret state; otherwise the focus ring stays behind.
+            filterFocused_ = false;
             moveFocus((::GetKeyState(VK_SHIFT) & 0x8000) != 0 ? -1 : 1);
             return true;
         case VK_DOWN:
@@ -796,6 +806,7 @@ bool SettingsTab::onKeyDown(WPARAM key) {
         case VK_RETURN:
         case VK_SPACE:
             if (focusAction_ != 0) {
+                filterFocused_ = false;
                 activate(focusAction_);
                 return true;
             }
@@ -803,6 +814,9 @@ bool SettingsTab::onKeyDown(WPARAM key) {
         case VK_BACK:
             if (filterFocused_ && !filter_.empty()) {
                 filter_.pop_back();
+                // v1.2.0 UI-R7-03: re-filtering while scrolled down used to show
+                // an empty page - always jump back to the top of the results.
+                scrollOffset_ = 0.0f;
                 return true;
             }
             return false;
@@ -815,6 +829,8 @@ bool SettingsTab::onChar(wchar_t character) {
     if (!filterFocused_) return false;
     if (character >= 32 && character != 127) {
         filter_.push_back(character);
+        // v1.2.0 UI-R7-03: filtering always restarts from the top.
+        scrollOffset_ = 0.0f;
         return true;
     }
     return false;

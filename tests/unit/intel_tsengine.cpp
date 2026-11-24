@@ -132,7 +132,15 @@ TEST_CASE("grammar availability matches LanguageRegistry", "[intel][tsengine]") 
     CHECK(TsEngine::grammarAvailable(LanguageId::CMake));
     CHECK(TsEngine::grammarAvailable(LanguageId::Markdown));
     CHECK(TsEngine::grammarAvailable(LanguageId::PowerShell));
+#if defined(NPIDE_HAS_P1_GRAMMARS)
+    CHECK(TsEngine::grammarAvailable(LanguageId::Rust));
+    CHECK(TsEngine::grammarAvailable(LanguageId::Python));
+    CHECK(TsEngine::grammarAvailable(LanguageId::CSharp));
+    CHECK(TsEngine::grammarAvailable(LanguageId::Shell));
+#else
     CHECK_FALSE(TsEngine::grammarAvailable(LanguageId::Rust));
+#endif
+    CHECK_FALSE(TsEngine::grammarAvailable(LanguageId::Sql));
     CHECK_FALSE(TsEngine::grammarAvailable(LanguageId::PlainText));
     CHECK(std::string_view(TsEngine::grammarToken(LanguageId::Cpp)) == "cpp");
 }
@@ -311,7 +319,7 @@ TEST_CASE("queries expose highlight and tag captures", "[intel][tsengine]") {
 TEST_CASE("languages without a grammar degrade without faking a tree", "[intel][tsengine]") {
     TsEngine engine;
     TsParseStats stats;
-    const TsTree tree = engine.parse("fn main() { println!(\"hi\"); }", LanguageId::Rust, 100.0, &stats);
+    const TsTree tree = engine.parse("SELECT * FROM t;", LanguageId::Sql, 100.0, &stats);
     CHECK_FALSE(tree.valid());
     CHECK(stats.noGrammar);
     CHECK_FALSE(stats.started);

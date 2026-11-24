@@ -1,0 +1,174 @@
+{
+  "schemaVersion": 1,
+  "languageId": "powershell",
+  "name": "PowerShell",
+  "extensions": [
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".ps1xml"
+  ],
+  "caseInsensitive": true,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [
+    {
+      "start": "<#",
+      "end": "#>"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "`",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": true
+    },
+    {
+      "start": "@\"",
+      "end": "\"@",
+      "escape": "",
+      "multiline": true
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "${",
+      "end": "}"
+    },
+    {
+      "start": "$(",
+      "end": ")"
+    },
+    {
+      "start": "$",
+      "end": "",
+      "requireIdentifier": true
+    }
+  ],
+  "keywords": [
+    "begin",
+    "break",
+    "catch",
+    "class",
+    "continue",
+    "data",
+    "define",
+    "do",
+    "dynamicparam",
+    "else",
+    "elseif",
+    "end",
+    "enum",
+    "exit",
+    "filter",
+    "finally",
+    "for",
+    "foreach",
+    "from",
+    "function",
+    "hidden",
+    "if",
+    "in",
+    "param",
+    "process",
+    "return",
+    "static",
+    "switch",
+    "throw",
+    "trap",
+    "try",
+    "until",
+    "using",
+    "var",
+    "while",
+    "workflow",
+    "configuration",
+    "parallel",
+    "sequence"
+  ],
+  "keywordGroups": [
+    {
+      "style": "function",
+      "words": [
+        "Get-Item",
+        "Get-ChildItem",
+        "Set-Item",
+        "Remove-Item",
+        "Copy-Item",
+        "Move-Item",
+        "Rename-Item",
+        "New-Item",
+        "Test-Path",
+        "Join-Path",
+        "Split-Path",
+        "Resolve-Path",
+        "Get-Content",
+        "Set-Content",
+        "Add-Content",
+        "Get-Process",
+        "Stop-Process",
+        "Start-Process",
+        "Get-Service",
+        "Start-Service",
+        "Stop-Service",
+        "Get-Date",
+        "Get-Command",
+        "Get-Help",
+        "Get-Member",
+        "Select-Object",
+        "Where-Object",
+        "ForEach-Object",
+        "Measure-Object",
+        "Sort-Object",
+        "Group-Object",
+        "Out-File",
+        "Out-Host",
+        "Out-String",
+        "Write-Host",
+        "Write-Output",
+        "Write-Error",
+        "Write-Warning",
+        "Write-Verbose",
+        "Invoke-Expression",
+        "Invoke-Command",
+        "New-Object",
+        "Import-Module",
+        "Export-ModuleMember",
+        "ConvertTo-Json",
+        "ConvertFrom-Json",
+        "ConvertTo-Html",
+        "Set-Location",
+        "Push-Location",
+        "Pop-Location",
+        "Get-Location"
+      ]
+    },
+    {
+      "style": "constant",
+      "words": [
+        "$true",
+        "$false",
+        "$null",
+        "$env",
+        "$error",
+        "$args",
+        "$input",
+        "$PSScriptRoot",
+        "$PSVersionTable"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

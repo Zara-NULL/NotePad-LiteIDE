@@ -56,12 +56,29 @@ tree-sitter-json https://codeload.github.com/tree-sitter/tree-sitter-json/tar.gz
 tree-sitter-cmake https://codeload.github.com/uyha/tree-sitter-cmake/tar.gz/refs/tags/v0.7.6
 tree-sitter-powershell https://codeload.github.com/airbus-cert/tree-sitter-powershell/tar.gz/refs/tags/v0.26.6
 tree-sitter-batch https://codeload.github.com/wharflab/tree-sitter-batch/tar.gz/refs/tags/v0.11.1
+tree-sitter-python https://codeload.github.com/tree-sitter/tree-sitter-python/tar.gz/refs/tags/v0.25.0
+tree-sitter-go https://codeload.github.com/tree-sitter/tree-sitter-go/tar.gz/refs/tags/v0.25.0
+tree-sitter-c-sharp https://codeload.github.com/tree-sitter/tree-sitter-c-sharp/tar.gz/refs/tags/v0.24.0
+tree-sitter-bash https://codeload.github.com/tree-sitter/tree-sitter-bash/tar.gz/refs/tags/v0.25.1
+tree-sitter-rust https://codeload.github.com/tree-sitter/tree-sitter-rust/tar.gz/refs/tags/v0.24.2
+tree-sitter-javascript https://codeload.github.com/tree-sitter/tree-sitter-javascript/tar.gz/refs/tags/v0.25.0
+tree-sitter-yaml https://codeload.github.com/tree-sitter-grammars/tree-sitter-yaml/tar.gz/refs/tags/v0.7.2
+tree-sitter-toml https://codeload.github.com/tree-sitter-grammars/tree-sitter-toml/tar.gz/refs/tags/v0.7.0
 EOF
 
-echo "-- grammar markdown (block+inline)"
+echo "-- grammar markdown (block only; markdown-inline removed as dead code)"
 fetch tree-sitter-markdown "https://codeload.github.com/tree-sitter-grammars/tree-sitter-markdown/tar.gz/refs/tags/v0.5.4"
 extract tree-sitter-markdown "*/tree-sitter-markdown/*" "$TP/grammars/tree-sitter-markdown"
-extract tree-sitter-markdown "*/tree-sitter-markdown-inline/*" "$TP/grammars/tree-sitter-markdown-inline"
+
+echo "-- grammar typescript (typescript/ subdir)"
+fetch tree-sitter-typescript "https://codeload.github.com/tree-sitter/tree-sitter-typescript/tar.gz/refs/tags/v0.23.2"
+extract tree-sitter-typescript "*/typescript/*" "$TP/grammars/tree-sitter-typescript"
+extract tree-sitter-typescript "*/common/*" "$TP/grammars/common"
+if [ -d "$TP/grammars/common/common" ]; then mv "$TP/grammars/common/common"/* "$TP/grammars/common"/ 2>/dev/null || true; rmdir "$TP/grammars/common/common" 2>/dev/null || true; fi
+if [ -d "$TP/grammars/tree-sitter-typescript/typescript" ]; then
+  mv "$TP/grammars/tree-sitter-typescript/typescript"/* "$TP/grammars/tree-sitter-typescript"/ 2>/dev/null || true
+  rmdir "$TP/grammars/tree-sitter-typescript/typescript" 2>/dev/null || true
+fi
 
 echo "### nlohmann/json"
 fetch nlohmann_json "https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.12.0"

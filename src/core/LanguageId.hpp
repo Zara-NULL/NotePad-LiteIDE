@@ -26,6 +26,15 @@ enum class LanguageId : std::uint8_t {
     Yaml,
     Toml,
     Python,
+    Shell,
+    Sql,
+    Html,
+    Xml,
+    Css,
+    Java,
+    Ini,
+    Makefile,
+    Dockerfile,
     Count,
 };
 
@@ -35,6 +44,12 @@ const char* DisplayName(LanguageId id);       // "C++", "Lua", "JSON with Commen
 // Maps a file extension (with or without dot, case-insensitive) to a language.
 LanguageId LanguageFromExtension(std::string_view extension);
 LanguageId LanguageFromPath(std::string_view path);
+
+// Best-effort detection from the first bytes of a document: '#!' shebang
+// (bash/env python3/env node), XML declaration, HTML doctype and a few
+// extension-less formats (INI sections / Dockerfile / Makefile). Used for
+// files without a useful extension; never executes anything.
+LanguageId LanguageFromContent(std::string_view prefix);
 
 // Deterministic single-line comment token(s) used by toggle-comment.
 std::string_view LineCommentToken(LanguageId id);

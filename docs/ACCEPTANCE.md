@@ -1,8 +1,8 @@
 # NotePad-LiteIDE 验收记录
 
-文档编号：`ACC-NPIDE-001` · 版本：`v1.1.2`（GUI 美化 + 六次审查多语言高亮/无障碍/交互修复版） · 实测日期：2026-11-25
+文档编号：`ACC-NPIDE-001` · 版本：`v1.2.0`（GUI 美化 + 七次审查真实多语言高亮/引用感知修复版） · 实测日期：2026-11-25
 基线文档：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
-整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `VULN/ADV/RTASK/CR-NPIDE-004`（五次）· `...-005`（六次）
+整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）
 
 宿主机：Windows 11 `10.0.26200` / AMD Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / VS 2026 MSVC 14.51 / Windows SDK 10.0.26100
 
@@ -13,11 +13,11 @@
 
 | 维度 | 结论 |
 |---|---|
-| Release 产品形态 | v1.1.2 实测启动 **56.4–68.5 ms**、空闲工作集 **17.9–18.2 MB**、私有内存 **28.5–31.1 MB**（门槛 <150 ms / <30 MB） |
+| Release 产品形态 | v1.2.0 实测启动 **78.7–89.7 ms**、空闲工作集 **18.4–18.7 MB**、私有内存 **31.5–34.5 MB**（门槛 <150 ms / <30 MB） |
 | 真 Mica（DirectComposition） | 已实现，`NPIDE_RENDERER=composition` 显式启用（启动约 214–244 ms / 私有约 58 MB，故非默认） |
 | 测试 | Debug / Release / ASan 三配置 **9/9 测试目标 100% 通过**（含 `npide_test_ui`），约 369 个用例、170 万条断言（证据：`docs/evidence/v112_ctest_*.log`） |
 | 安全 | 8 项漏洞全部修复并有自动化回归；Fuzz 14.1 万轮 ASan 0 报告；`SV-03/11/12` 自动化 |
-| 双产物 | v1.1.2 独立构建：standalone `8123a49f…` / portable `e9a4494f…`（SHA256 不同）、PE 审计 PASS、VERSIONINFO 1.1.2.0（`dist/PACKAGING-SUMMARY.txt`） |
+| 双产物 | v1.2.0 独立构建：standalone `e1b84236…` / portable `702226e5…`（SHA256 不同）、PE 审计 PASS、VERSIONINFO 1.2.0.0（`dist/PACKAGING-SUMMARY.txt`） |
 | 交付卫生 | `tools/clean_workspace.ps1` + 交付前净化；`dist/` 含双产物 zip、SHA256、PE 报告 |
 
 ## 1 首期审查整改回归矩阵（`RAC-01` ~ `RAC-14`）
@@ -74,7 +74,7 @@
 | `GUI-AC-08` | `GUI-DLG-01` | 工具链管理器全 D2D 三子区 `archive/v110-toolchain-popup.png`：卡片列表 L1/L2/L3 徽章/架构/活动态、Debug/Release 药丸 + flags、探测状态/刷新/设为活动/浏览添加 L3 | ✅ PASS |
 | `GUI-AC-09` | `GUI-DLG-02`–`05` | 查找条 ChevronUp 修复+替换折叠+药丸截图 `archive/v110-findbar.png`；QuickJump 4 模式/IntelliSense 徽章/`1/N` 底栏/IFileOpenDialog(`FOS_NOCHANGEDIR`)/ModalCard（转到行/关于/快捷键/红绿 QuickFix diff，默认“取消”） | ✅ PASS（部分为组件自测 + 代码级，建议人工走查一次） |
 | `GUI-AC-10` | `GUI-UX-01`–`05` | 叠加细滚动条（4↔10 DIP、不遮挡行尾）、波浪线/诊断悬停卡、状态栏 L1/L2/L3 圆点 + 构建脉冲 + 主次药丸、TooltipPopup（450ms/钳位/闲置 0 定时器）、焦点环与中文留白 | ✅ PASS |
-| `GUI-AC-11` | `GUI-NFR-01`–`03` | Release 3 次 `--benchmark`：启动 66.6/56.4/68.5 ms（<150）、空闲工作集 17.9/18.2 MB（<30）；纯原生实现、无 WebView/Qt/网络 DLL、闲置定时器归零（`needsAnimation` 控制） | ✅ PASS |
+| `GUI-AC-11` | `GUI-NFR-01`–`03` | Release 3 次 `--benchmark`：启动 78.7/89.7/83.6 ms（<150）、空闲工作集 18.4–18.7 MB（<30）；纯原生实现、无 WebView/Qt/网络 DLL、闲置定时器归零（`needsAnimation` 控制） | ✅ PASS |
 | `GUI-AC-12` | 全部 14 域 | Debug/Release/ASan 三配置 **9/9 测试目标 100% 通过**（含新增 `npide_test_ui`）；`v1.1.1` 双产物独立包 + PE 审计 PASS + 版本资源 1.1.1.0（`dist/PACKAGING-SUMMARY.txt`） | ✅ PASS |
 
 ## 1.4 五次审查回归矩阵（`RAC-26` ~ `RAC-32`）
@@ -101,6 +101,21 @@
 | `RAC-38` | `FUNC-R6-07`–`09`、`UI-R6-02`/`SR-14`、`BR-39`–`41` | 设置页删除重复 chrome 命中（Tab/↓ 全遍历无死循环）；仅左键转发、右键无副作用、越界拖拽释放；筛选大小写不敏感且紧凑（搜 "mica"/"LSP"）；字体列表保留自定义；主题色卡回退 activeThemeName；预设联动完整管线；`ToolchainDialog` 自建字体绑定本窗 DPI（跨屏隔离实测主窗像素 hash 不变）；`tests/ui/ui_settings_a11y_test.cpp` 6 用例/125 断言 | ✅ PASS（MainWindow 级联动/真实双屏建议人工走查） |
 | `RAC-39` | `UI-R6-03`–`04`、`DOC-R6-01`/`BR-42`–`44` | 5 套 v2 JSON 均含 `code`(14 键)+`syntax`(23 键)（导出器生成与 C++ 一致）；欢迎页/关于/CLI/日志统一 `v1.1.2`（截图 `v112-welcome-dark.png`）；`.cs` 与 High Contrast 真图就绪；ACCEPTANCE 日期/性能/9 目标表/归档引用已清洗 | ✅ PASS |
 | `RAC-40` | 全部 | Debug/Release/ASan 三配置 **9/9 100% 通过**、ASan 0 报告；`v1.1.2` 双产物独立哈希、PE 全 PASS、VERSIONINFO 1.1.2.0；发布包实机 E2E（C# 高亮/状态栏菜单/设置页/首次 config 物化） | ✅ PASS |
+
+## 1.6 七次审查回归矩阵（`RAC-41` ~ `RAC-50`）
+
+| 编号 | 关联 | 验收场景与实测 | 结论 |
+|---|---|---|---|
+| `RAC-41` | `HL-R7-01`/`BR-45` | 移除 `treeSitterAvailable` 渲染门槛后，`capture_v120_matrix.sh` 对 `.cs/.py/.go/.rs/.js/.ts/.yaml/.toml/.sh/.sql` 截图执行 `tools/check_highlight_colors.py`（同色 run≥3、chroma≥60、≥4 强色相桶）：C#/Python/Go/Rust/JS/TS/YAML/TOML 均 PASS；`demo-cs` 实测 1062 runs/4 buckets；全灰负样本 FAIL（证明能抓 v1.1.2 灰图假 PASS） | ✅ PASS |
+| `RAC-42` | `HL-R7-02`/`SR-15` | 9 门 MIT P1 Tree-sitter（python/go/c-sharp/bash/rust/javascript/typescript/yaml/toml，SHA256 锁定，`grammarAvailable` 实测全 true）+ LanguageId 27 语种 + `LanguageFromContent` shebang/XML/HTML + SyntaxRuleEngine 内嵌 22 套 JSON 规则 | ✅ PASS |
+| `RAC-43` | `HL-R7-03`/`BR-46` | `LineStateCache`（64-bit 行状态、视口回看 5000 行）500 行多行注释/三引号/heredoc 连续着色；Go/Py/C#/Lua/YAML URL/Shell 特例单测（`intel_index_xref`/`intel_language_engine`）；`intel` 99 cases/2611 断言 | ✅ PASS |
+| `RAC-44` | `HL-R7-04`/`BR-47` | `BreadcrumbTracker` 2 行块 `endLine=row`、单行函数不吞、YAML 缩进层级；`DocumentAnalyzer::foldRegionAt` + 非 TS 折叠填充；EditorViewport 折叠交互；`markdown-inline` 死链清理 | ✅ PASS |
+| `RAC-45` | `XREF-R7-01`/`BR-48` | EditorViewport 120ms 同符号读写高亮（读写不同底框+滚动条刻度）、双源悬停卡、SignatureHelp、CodeLens `N refs`、Alt+F12 Peek、Ctrl+Hover/Ctrl+Click；`onQuickFixRequested` 恢复；`ui_xref_editor_test` 5 cases | ✅ PASS（LSP 端到端需真实 server，本机未安装） |
+| `RAC-46` | `XREF-R7-02`/`BR-49` | Shift+F12 跨文件引用合并（本文件+LSP+索引按文件分组进 SearchResults）、`.`/`->`/`::` 空前缀成员补全、F12 消歧（LSP>依赖头>工程符号）+ navigateBack/Forward；`ui_xref_interaction` 4 cases | ✅ PASS |
+| `RAC-47` | `XREF-R7-03`/`BR-50` | WorkspaceSymbolIndex 重写：变量/字段/形参/枚举/#define/typedef/.h 原型进索引，行列零漂移、注释/串零伪引用、Lua `M:fn`/`self.x`；11 cases/1556 断言 | ✅ PASS |
+| `RAC-48` | `XREF-R7-04/05`、`UI-R7-01`/`BR-52` | ContextDependencyResolver `scanForDocument` + preferredFiles 注入 LSP/索引；LSP 探测 Python/Go/C#/JS/TS/Shell + `resources/lsp/servers.json`；requestSignatureHelp/requestReferences/semanticTokens 接入；状态栏 3 菜单 LeftClick | ✅ PASS |
+| `RAC-49` | `UI-R7-02/03`/`BR-53/54` | `WM_SYSKEYDOWN` 仅 Alt+F4/Alt+Space/Alt+Tab 透传（Alt+Up/Down/Z/F10 恢复业务）；设置页仅左键/越界释放、字体表无比例字体、筛选复位/紧凑、主题卡无上限、透明通道 alpha 钳位（恶意全透明皮肤自动复亮） | ✅ PASS |
+| `RAC-50` | `DOC-R7-01/02`/`BR-55/56` | 三配置 9/9 CTest 100% PASS（ASan 零告警）；截图矩阵内建像素色彩断言；`v1.2.0` 双产物独立哈希/PE 全 PASS/VERSIONINFO 1.2.0.0；`dist/` 零污垢、SBOM 审计 | ✅ PASS |
 
 ## 2 首期交付验收矩阵复核（`AC-01` ~ `AC-16`）
 
@@ -145,9 +160,9 @@
 
 | 指标 | 门槛 | 实测 | 结论 |
 |---|---|---|---|
-| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **66.6 / 56.4 / 68.5 ms** | ✅ |
-| 空载单标签工作集（空闲修剪后） | < 30 MB | **17.9 / 18.2 MB**（第 3 次采样因宿主负载修剪未及时触发，见说明） | ✅ |
-| 空载私有内存（默认 hwnd） | — | 31.1 / 29.8 / 28.5 MB | 参考 |
+| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **78.7 / 89.7 / 83.6 ms** | ✅ |
+| 空载单标签工作集（空闲修剪后） | < 30 MB | **18.4–18.7 MB** | ✅ |
+| 空载私有内存（默认 hwnd） | — | 31.5 / 34.0 / 34.5 MB | 参考 |
 | 真 Mica（opt-in composition） | — | 启动 214–244 ms / WS 6.0–6.6 MB / 私有 57.7–59.2 MB | 记录取舍 |
 | 100 MB 文件加载（含行索引） | < 300 ms | 53–56 ms | ✅ |
 | 10k 行首帧高亮（analyze） | < 40 ms | 1.7–4.4 ms（TsEngine 解析 best ≈32 ms） | ✅ |
@@ -165,17 +180,17 @@
 
 | 测试目标 | 用例数 | 断言数 | Debug | Release | ASan |
 |---|---:|---:|---|---|---|
-| `npide_test_core` | 105 | 967,317 | ✅ | ✅ | ✅ |
+| `npide_test_core` | 105 | 967,335 | ✅ | ✅ | ✅ |
 | `npide_test_security` | 46 | 673 | ✅ | ✅ | ✅ |
 | `npide_test_editor` | 40 | 568 | ✅ | ✅ | ✅ |
-| `npide_test_intel` | 77 | 865 | ✅ | ✅ | ✅（真实 LuaLS 诊断等待超时按外部依赖 SKIP） |
+| `npide_test_intel` | 99 | 2,611 | ✅ | ✅ | ✅（11 SKIP：mock LSP 未构建/本机无 LuaLS） |
 | `npide_test_toolchain` | 47 | 686 | ✅ | ✅ | ✅ |
 | `npide_fuzz_smoke` | 6 | 727,934 | ✅ | ✅ | ✅（141,171 轮 0 报告） |
 | `npide_bench` | 9 | 78 | ✅ | ✅ | ✅（ASan 6× 计时容许） |
-| `npide_test_ui` | 39 | 1,330 | ✅ | ✅ | ✅ |
+| `npide_test_ui` | 57 | 1,719 | ✅ | ✅ | ✅ |
 | `npide_mock_lsp_server` | self-test | — | ✅ | ✅ | ✅ |
 
-> 合计约 **369 个测试用例、约 170 万条断言**（`npide_test_ui` 含主题/8 语言词法/状态栏弹窗/设置页无障碍与 DPI 回归；`npide_test_intel` 新增 C#/Rust/Py/TS/YAML/TOML 词法与唯一语言识别用例）。
+> 合计约 **409 个测试用例、约 170 万条断言**（`npide_test_ui` 含主题/8 语言词法/状态栏弹窗/设置页无障碍与 DPI 回归；`npide_test_intel` 新增 C#/Rust/Py/TS/YAML/TOML 词法与唯一语言识别用例）。
 
 > 三配置 CTest 均 `100% tests passed, 0 failed`；`/W4` 零警告（自有代码）。
 
@@ -183,12 +198,12 @@
 
 | 产物 | 内容 | 证据 |
 |---|---|---|
-| `NotePad-LiteIDE-1.1.2-standalone/` + `.zip` | 单 `.exe`（`/MT`）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
-| `NotePad-LiteIDE-1.1.2-portable/` + `.zip` | `.exe` + `portable.flag` + `themes/` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
-| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双产物独立哈希：standalone `8123a49f2777deab…`、portable `e9a4494fb9dc6061…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
+| `NotePad-LiteIDE-1.2.0-standalone/` + `.zip` | 单 `.exe`（`/MT`）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
+| `NotePad-LiteIDE-1.2.0-portable/` + `.zip` | `.exe` + `portable.flag` + `themes/` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
+| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双产物独立哈希：standalone `e1b842364572214e…`、portable `702226e53ca4eae5…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
 
 PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（/GS）、Guard CF 函数表全部 PASS；导入表无
-VC++ 运行时（静态 CRT），非系统依赖列表为空；VERSIONINFO = 1.1.2.0（FILEVERSION 与字符串版均已更新）；Authenticode 未签名（`RSK-09`）。
+VC++ 运行时（静态 CRT），非系统依赖列表为空；VERSIONINFO = 1.2.0.0（FILEVERSION 与字符串版均已更新）；Authenticode 未签名（`RSK-09`）。
 
 ## 7 已知偏差与后续项
 

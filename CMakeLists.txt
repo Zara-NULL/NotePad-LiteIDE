@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(NotePadLiteIDE
-    VERSION 1.1.2
+    VERSION 1.2.0
     DESCRIPTION "NotePad-LiteIDE - lightweight native IDE for Windows"
     LANGUAGES C CXX RC)
 
@@ -21,7 +21,7 @@ endif()
 option(NPIDE_BUILD_TESTS "Build unit / security / bench test targets" ON)
 option(NPIDE_ENABLE_ASAN "Enable AddressSanitizer (test configurations)" OFF)
 option(NPIDE_ENABLE_LTO "Enable /GL + /LTCG for Release targets" ON)
-option(NPIDE_GRAMMAR_P1 "Build the optional P1 grammar set" OFF)
+option(NPIDE_GRAMMAR_P1 "Build the optional P1 grammar set (python/go/c-sharp/bash/rust/js/ts/yaml/toml)" ON)
 option(NPIDE_STANDALONE_EMBED_ONLY
     "Strict single-exe product: themes/grammars must be embedded, external themes/ ignored"
     OFF)

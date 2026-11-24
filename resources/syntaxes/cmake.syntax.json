@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "languageId": "cmake",
+  "name": "CMake",
+  "extensions": [
+    "CMakeLists.txt",
+    ".cmake"
+  ],
+  "caseInsensitive": true,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [
+    {
+      "start": "#[[",
+      "end": "]]"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "${",
+      "end": "}"
+    },
+    {
+      "start": "$(",
+      "end": ")"
+    },
+    {
+      "start": "$",
+      "end": "",
+      "requireIdentifier": true
+    }
+  ],
+  "keywords": [
+    "if",
+    "elseif",
+    "else",
+    "endif",
+    "foreach",
+    "endforeach",
+    "while",
+    "endwhile",
+    "function",
+    "endfunction",
+    "macro",
+    "endmacro",
+    "return",
+    "break",
+    "continue"
+  ],
+  "keywordGroups": [
+    {
+      "style": "function",
+      "words": [
+        "add_executable",
+        "add_library",
+        "add_subdirectory",
+        "add_custom_command",
+        "add_custom_target",
+        "add_definitions",
+        "add_compile_options",
+        "add_dependencies",
+        "add_test",
+        "cmake_minimum_required",
+        "project",
+        "set",
+        "unset",
+        "target_link_libraries",
+        "target_include_directories",
+        "target_compile_definitions",
+        "target_compile_options",
+        "target_compile_features",
+        "target_sources",
+        "target_link_directories",
+        "find_package",
+        "find_library",
+        "find_path",
+        "find_program",
+        "include",
+        "include_directories",
+        "include_guard",
+        "install",
+        "message",
+        "option",
+        "list",
+        "string",
+        "file",
+        "math",
+        "get_filename_component",
+        "configure_file",
+        "set_property",
+        "get_property",
+        "set_target_properties",
+        "get_target_property",
+        "mark_as_advanced",
+        "source_group",
+        "enable_testing",
+        "set_directory_properties",
+        "set_source_files_properties",
+        "cmake_policy",
+        "cmake_parse_arguments",
+        "execute_process",
+        "add_compile_definitions",
+        "link_directories",
+        "link_libraries"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

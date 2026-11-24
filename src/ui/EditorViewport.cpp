@@ -55,6 +55,137 @@ int HexValue(char ch) {
     return -1;
 }
 
+// ---- v1.2.0 xref helpers -------------------------------------------------
+
+// Extracts the identifier around `column` (byte columns) from one line.
+std::string WordAtColumn(const std::string& line, Size column, Size* startOut, Size* endOut) {
+    Size start = std::min(column, line.size());
+    while (start > 0 && IsWordCodePoint(static_cast<unsigned char>(line[start - 1]))) --start;
+    Size end = std::min(column, line.size());
+    while (end < line.size() && IsWordCodePoint(static_cast<unsigned char>(line[end]))) ++end;
+    if (startOut != nullptr) *startOut = start;
+    if (endOut != nullptr) *endOut = end;
+    return line.substr(start, end - start);
+}
+
+// Heuristic read/write classification for one occurrence (T2.1).
+// Writes: assignment LHS ("x =", "x +=", ...), increment/decrement, and the
+// declarator of a definition ("Type name =", "Type name;"). Everything else is
+// a read reference.
+bool LooksLikeWrite(const std::string& line, Size start, Size end) {
+    const auto skipSpace = [&line](Size at) {
+        while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) ++at;
+        return at;
+    };
+    // Trailing ++ / -- (postfix) or preceding ++ / -- (prefix).
+    Size after = skipSpace(end);
+    if (after + 1 < line.size() && line[after] == '+' && line[after + 1] == '+') return true;
+    if (after + 1 < line.size() && line[after] == '-' && line[after + 1] == '-') return true;
+    if (start >= 2 && line[start - 1] == '+' && line[start - 2] == '+') return true;
+    if (start >= 2 && line[start - 1] == '-' && line[start - 2] == '-') return true;
+    if (after < line.size()) {
+        const char next = line[after];
+        // Compound assignment: += -= *= /= %= &= |= ^= <<= >>=
+        if ((next == '+' || next == '-' || next == '*' || next == '/' || next == '%' ||
+             next == '&' || next == '|' || next == '^') &&
+            after + 1 < line.size() && line[after + 1] == '=') {
+            return true;
+        }
+        if (next == '=' && (after + 1 >= line.size() || line[after + 1] != '=')) return true;
+    }
+    // Declarator: previous token is a type-ish identifier.
+    Size before = start;
+    while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
+    if (before > 0) {
+        const char prev = line[before - 1];
+        const bool typeLike = IsWordCodePoint(static_cast<unsigned char>(prev)) ||
+                              prev == '*' || prev == '&' || prev == '>';
+        if (typeLike && after < line.size() &&
+            (line[after] == ';' || line[after] == '=' || line[after] == ',' ||
+             line[after] == ')')) {
+            // Only a definition line (no '(' before the declarator).
+            const std::string prefix = line.substr(0, before);
+            if (prefix.find('(') == std::string::npos) return true;
+        }
+    }
+    return false;
+}
+
+// v1.2.0 T2.5: parses a snippet template with ${N:default} / $N placeholders.
+struct ParsedSnippet {
+    std::string plain;
+    // (slotStart, slotEnd) in `plain`, ordered by tabstop index 1..N.
+    std::vector<std::pair<Size, Size>> slots;
+    Size finalCaret = static_cast<Size>(-1);
+};
+
+ParsedSnippet ParseSnippetTemplate(std::string_view templateText) {
+    ParsedSnippet parsed;
+    parsed.plain.reserve(templateText.size());
+    std::vector<std::pair<int, std::pair<Size, Size>>> ordered;
+    for (std::size_t i = 0; i < templateText.size();) {
+        const char ch = templateText[i];
+        const bool isMarker = ch == '$' && i + 1 < templateText.size() &&
+                              (templateText[i + 1] == '{' ||
+                               (templateText[i + 1] >= '0' && templateText[i + 1] <= '9'));
+        if (!isMarker) {
+            parsed.plain.push_back(ch);
+            ++i;
+            continue;
+        }
+        std::size_t cursor = i + 1;
+        bool braced = false;
+        if (templateText[cursor] == '{') {
+            braced = true;
+            ++cursor;
+        }
+        int index = 0;
+        bool haveIndex = false;
+        while (cursor < templateText.size() && templateText[cursor] >= '0' &&
+               templateText[cursor] <= '9') {
+            index = index * 10 + (templateText[cursor] - '0');
+            haveIndex = true;
+            ++cursor;
+        }
+        if (!haveIndex) {
+            parsed.plain.push_back(ch);
+            ++i;
+            continue;
+        }
+        std::string defaultValue;
+        if (braced) {
+            if (cursor < templateText.size() && templateText[cursor] == ':') {
+                ++cursor;
+                while (cursor < templateText.size() && templateText[cursor] != '}') {
+                    defaultValue.push_back(templateText[cursor]);
+                    ++cursor;
+                }
+            }
+            if (cursor >= templateText.size() || templateText[cursor] != '}') {
+                // Malformed placeholder: keep the raw text.
+                parsed.plain.append(templateText.substr(i, cursor - i));
+                i = cursor;
+                continue;
+            }
+            ++cursor;  // consume '}'
+        }
+        i = cursor;
+        const Size slotStart = parsed.plain.size();
+        parsed.plain += defaultValue;
+        const Size slotEnd = parsed.plain.size();
+        if (index == 0) {
+            parsed.finalCaret = slotStart;
+        } else {
+            ordered.push_back({index, {slotStart, slotEnd}});
+        }
+    }
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& entry : ordered) parsed.slots.push_back(entry.second);
+    if (parsed.finalCaret == static_cast<Size>(-1)) parsed.finalCaret = parsed.plain.size();
+    return parsed;
+}
+
 }  // namespace
 
 EditorViewport::EditorViewport() = default;
@@ -104,7 +235,20 @@ void EditorViewport::setDocument(std::shared_ptr<TextDocument> document,
         hasChangeListener_ = true;
         documentRevision_ = document_->revision();
         if (analyzer_ != nullptr) analyzer_->setDocument(document_);
+    } else {
+        documentRevision_ = 0;
     }
+    // Switching documents invalidates every xref overlay (T2.1/T2.2/T0.4/T2.5).
+    clearSymbolHighlights();
+    clearSymbolHoverCard();
+    clearSignatureCard();
+    hidePeekPreview();
+    clearSemanticOverlay();
+    codeLens_.clear();
+    codeLensHitRects_.clear();
+    codeLensHover_ = -1;
+    hoverWord_.clear();
+    endSnippetSession();
     ensureMetrics();
     invalidateLayout();
 }
@@ -456,15 +600,22 @@ void EditorViewport::paint(D2DContext& ctx) {
                        bounds_.right - scrollbarInset(), bounds_.bottom - scrollbarInset()});
     drawSelection(ctx);
     drawSearchHighlights(ctx);
+    drawSymbolOccurrences(ctx);
     drawIndentGuides(ctx);
     drawTextLines(ctx);
+    drawCtrlHoverUnderline(ctx);
     drawBracketMatch(ctx);
     drawSquiggles(ctx);
+    drawCodeLens(ctx);
     drawCaret(ctx);
     drawImeComposition(ctx);
     ctx.popClip();
     drawScrollbars(ctx);
+    drawSymbolRulerTicks(ctx);
     drawDiagnosticCard(ctx);
+    drawSymbolHoverCard(ctx);
+    drawSignatureCard(ctx);
+    drawPeekOverlay(ctx);
     ctx.popClip();
 }
 
@@ -670,13 +821,35 @@ void EditorViewport::drawTextLines(D2DContext& ctx) {
         // Default drawing effect for the whole line.
         layout->SetDrawingEffect(context_.d2d->brush(theme.code.editorForeground),
                                  DWRITE_TEXT_RANGE{0, textLength});
-        if (analysis != nullptr && analysis->treeSitterAvailable) {
+        // HL-R7-01: render every highlight the analyzer produced. The previous
+        // `treeSitterAvailable` gate discarded the lexical highlights of the
+        // eight non-tree-sitter languages (C#/Go/Python/...), leaving plain text.
+        if (analysis != nullptr && !analysis->highlights.empty() &&
+            analysis->language != LanguageId::PlainText) {
             for (const auto& span : analysis->highlights) {
                 if (span.line != line) continue;
                 const Size startUtf16 = Utf8ColumnToUtf16Column(rawText, std::min(span.startColumn,
                                                                                   rawText.size()));
                 const Size endUtf16 = Utf8ColumnToUtf16Column(rawText, std::min(span.endColumn,
                                                                                 rawText.size()));
+                if (endUtf16 <= startUtf16) continue;
+                const std::size_t style = static_cast<std::size_t>(span.style);
+                if (style >= static_cast<std::size_t>(StyleId::Count)) continue;
+                layout->SetDrawingEffect(
+                    context_.d2d->brush(theme.code.syntax[style]),
+                    DWRITE_TEXT_RANGE{static_cast<UINT32>(startUtf16),
+                                      static_cast<UINT32>(endUtf16 - startUtf16)});
+            }
+        }
+        // v1.2.0 T0.4: LSP semantic tokens are drawn on TOP of the lexical
+        // highlights (precise macro / field / type-template / readonly colours).
+        if (!semanticOverlay_.empty()) {
+            for (const auto& span : semanticOverlay_) {
+                if (span.line != line) continue;
+                const Size startUtf16 =
+                    Utf8ColumnToUtf16Column(rawText, std::min(span.startColumn, rawText.size()));
+                const Size endUtf16 =
+                    Utf8ColumnToUtf16Column(rawText, std::min(span.endColumn, rawText.size()));
                 if (endUtf16 <= startUtf16) continue;
                 const std::size_t style = static_cast<std::size_t>(span.style);
                 if (style >= static_cast<std::size_t>(StyleId::Count)) continue;
@@ -996,10 +1169,26 @@ bool EditorViewport::handleMouseHover(PointF point) {
             quickFixButtonRect_.contains(point)) {
             quickFixHovered_ = true;
         }
+        // v1.2.0 T2.1/T2.2: identifier hover (dual-source card) and CodeLens.
+        updateHoverWord(point);
+        const int previousLens = codeLensHover_;
+        codeLensHover_ = -1;
+        for (std::size_t i = 0; i < codeLensHitRects_.size(); ++i) {
+            if (codeLensHitRects_[i].contains(point)) {
+                codeLensHover_ = static_cast<int>(i);
+                break;
+            }
+        }
+        return hoverVerticalScrollbar_ != previousV || hoverHorizontalScrollbar_ != previousH ||
+               hoverDiagnostic_ != previousDiagnostic || hoverFoldLine_ != previousFold ||
+               quickFixHovered_ != previousQuickFixHovered || codeLensHover_ != previousLens;
     }
+    updateHoverWord(point);
+    const int previousLensOutside = codeLensHover_;
+    codeLensHover_ = -1;
     return hoverVerticalScrollbar_ != previousV || hoverHorizontalScrollbar_ != previousH ||
            hoverDiagnostic_ != previousDiagnostic || hoverFoldLine_ != previousFold ||
-           quickFixHovered_ != previousQuickFixHovered;
+           quickFixHovered_ != previousQuickFixHovered || codeLensHover_ != previousLensOutside;
 }
 
 void EditorViewport::drawDiagnosticCard(D2DContext& ctx) {
@@ -1072,6 +1261,456 @@ void EditorViewport::drawDiagnosticCard(D2DContext& ctx) {
                  enabled ? theme.accent : theme.popupMutedForeground,
                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
     if (enabled) quickFixButtonRect_ = button;
+}
+
+// ------------------------------------------------- v1.2.0 xref surface
+
+void EditorViewport::refreshSymbolHighlights() {
+    symbolOccurrences_.clear();
+    symbolHighlightWord_.clear();
+    if (!document_) return;
+    const std::string word = wordAtCaret();
+    // Single characters are noise; identifiers longer than 128 bytes are not
+    // sensible targets either.
+    if (word.size() < 2 || word.size() > 128) return;
+    // Keep the debounced scan bounded: huge buffers fall back to the old
+    // "no same-symbol highlight" behaviour instead of stalling the UI thread.
+    if (document_->length() > 8u * 1024u * 1024u) return;
+    const std::string text = document_->buffer().text();
+    const Size wordLength = word.size();
+    Size lineStart = 0;
+    Size line = 0;
+    for (Size i = 0; i <= text.size();) {
+        const Size lineEnd = text.find('\n', i);
+        const Size effectiveEnd = lineEnd == std::string::npos ? text.size() : lineEnd;
+        Size cursor = i;
+        while (cursor < effectiveEnd) {
+            if (!IsWordCodePoint(static_cast<unsigned char>(text[cursor]))) {
+                ++cursor;
+                continue;
+            }
+            const Size tokenStart = cursor;
+            while (cursor < effectiveEnd &&
+                   IsWordCodePoint(static_cast<unsigned char>(text[cursor]))) {
+                ++cursor;
+            }
+            if (cursor - tokenStart != wordLength) continue;
+            if (text.compare(tokenStart, wordLength, word) != 0) continue;
+            SymbolOccurrence occurrence;
+            occurrence.line = line;
+            occurrence.startColumn = tokenStart - lineStart;
+            occurrence.endColumn = cursor - lineStart;
+            occurrence.write = LooksLikeWrite(text.substr(lineStart, effectiveEnd - lineStart),
+                                              occurrence.startColumn, occurrence.endColumn);
+            symbolOccurrences_.push_back(occurrence);
+            if (symbolOccurrences_.size() >= 2000) break;
+        }
+        if (lineEnd == std::string::npos) break;
+        if (symbolOccurrences_.size() >= 2000) break;
+        lineStart = lineEnd + 1;
+        ++line;
+        i = lineStart;
+    }
+    symbolHighlightWord_ = word;
+}
+
+void EditorViewport::clearSymbolHighlights() {
+    symbolOccurrences_.clear();
+    symbolHighlightWord_.clear();
+}
+
+bool EditorViewport::symbolHighlightIsWrite(Size index) const {
+    if (index >= symbolOccurrences_.size()) return false;
+    return symbolOccurrences_[index].write;
+}
+
+void EditorViewport::setSymbolHoverCard(SymbolHoverCard card) {
+    hoverCard_ = std::move(card);
+}
+
+void EditorViewport::clearSymbolHoverCard() {
+    hoverCard_ = SymbolHoverCard{};
+}
+
+void EditorViewport::showSignatureCard(SignatureCard card) {
+    card.visible = !card.header.empty() || !card.parameters.empty();
+    signatureCard_ = std::move(card);
+}
+
+void EditorViewport::clearSignatureCard() { signatureCard_ = SignatureCard{}; }
+
+void EditorViewport::showPeekPreview(PeekPreview preview) {
+    preview.visible = !preview.lines.empty() || !preview.title.empty();
+    peek_ = std::move(preview);
+}
+
+void EditorViewport::hidePeekPreview() { peek_ = PeekPreview{}; }
+
+void EditorViewport::setCodeLensEntries(std::vector<CodeLensEntry> entries) {
+    codeLens_ = std::move(entries);
+    codeLensHitRects_.assign(codeLens_.size(), RectF{});
+    codeLensHover_ = -1;
+}
+
+void EditorViewport::setSemanticOverlay(std::vector<SemanticOverlaySpan> spans) {
+    semanticOverlay_ = std::move(spans);
+}
+
+void EditorViewport::clearSemanticOverlay() { semanticOverlay_.clear(); }
+
+bool EditorViewport::dismissTransientOverlays() {
+    bool closed = false;
+    if (snippet_.active) {
+        endSnippetSession();
+        closed = true;
+    }
+    if (peek_.visible) {
+        hidePeekPreview();
+        closed = true;
+    }
+    if (signatureCard_.visible) {
+        clearSignatureCard();
+        closed = true;
+    }
+    if (hoverCard_.visible) {
+        clearSymbolHoverCard();
+        closed = true;
+    }
+    return closed;
+}
+
+void EditorViewport::endSnippetSession() { snippet_ = SnippetSession{}; }
+
+void EditorViewport::activateCodeLens(std::size_t index) {
+    if (index >= codeLens_.size()) return;
+    const CodeLensEntry& entry = codeLens_[index];
+    setCaretOffset(entry.offset, false);
+    ensureCaretVisible();
+    if (context_.onCodeLensActivated) context_.onCodeLensActivated(entry.offset);
+}
+
+void EditorViewport::updateHoverWord(PointF point) {
+    std::string word;
+    Size line = 0;
+    Size start = 0;
+    Size end = 0;
+    if (document_ != nullptr && bounds_.contains(point) &&
+        point.x >= bounds_.left + gutterWidth_ && point.x <= bounds_.right - scrollbarInset() &&
+        point.y >= bounds_.top && point.y <= bounds_.bottom - scrollbarInset()) {
+        const Position position = positionAt(point);
+        line = position.line;
+        const std::string text = lineText(line);
+        word = WordAtColumn(text, position.column, &start, &end);
+        if (word.size() > 128) word.clear();
+    }
+    if (word == hoverWord_) {
+        hoverWordAnchor_ = point;
+        return;
+    }
+    hoverWord_ = word;
+    hoverWordAnchor_ = point;
+    hoverWordLine_ = line;
+    hoverWordStart_ = start;
+    hoverWordEnd_ = end;
+    if (hoverWord_.empty()) {
+        clearSymbolHoverCard();
+        if (context_.onSymbolHoverCleared) context_.onSymbolHoverCleared();
+    } else if (context_.onSymbolHoverRequested) {
+        context_.onSymbolHoverRequested(hoverWord_, point);
+    }
+}
+
+void EditorViewport::drawSymbolOccurrences(D2DContext& ctx) {
+    if (symbolOccurrences_.empty() || context_.theme == nullptr) return;
+    const Theme& theme = context_.theme->theme();
+    const int first = visibleFirstLine();
+    const int count = visibleLineCount() + 2;
+    const float baseX = bounds_.left + gutterWidth_ - scrollX_;
+    for (const auto& occurrence : symbolOccurrences_) {
+        if (occurrence.line < static_cast<Size>(std::max(0, first))) continue;
+        if (occurrence.line >= static_cast<Size>(first + count)) continue;
+        const std::string text = lineText(occurrence.line);
+        const Size start = std::min(occurrence.startColumn, text.size());
+        const Size end = std::min(occurrence.endColumn, text.size());
+        if (end <= start) continue;
+        const float x = baseX + columnX(occurrence.line, start);
+        const float width =
+            std::max(charWidth_, columnX(occurrence.line, end) - columnX(occurrence.line, start));
+        const float top = bounds_.top + lineTop(occurrence.line) - scrollY_;
+        if (top > bounds_.bottom || top + lineHeight_ < bounds_.top) continue;
+        const D2D1_COLOR_F base = occurrence.write ? theme.badgeWarning : theme.accent;
+        const RectF box = RectF::FromXYWH(x - 1.0f, top + 1.5f, width + 2.0f, lineHeight_ - 3.0f);
+        ctx.fillRoundedRect(box, 3.0f, WithAlpha(base, occurrence.write ? 0.20f : 0.13f));
+        ctx.strokeRoundedRect(box, 3.0f, WithAlpha(base, occurrence.write ? 0.78f : 0.42f),
+                              1.0f);
+        if (occurrence.write) {
+            ctx.fillRect(RectF::FromXYWH(x - 1.0f, top + 2.5f, 2.0f, lineHeight_ - 5.0f),
+                         WithAlpha(theme.badgeWarning, 0.9f));
+        }
+    }
+}
+
+void EditorViewport::drawSymbolRulerTicks(D2DContext& ctx) {
+    if (symbolOccurrences_.empty() || lineCountCache_ == 0) return;
+    const Theme& theme = context_.theme->theme();
+    const float trackTop = bounds_.top + 2.0f;
+    const float trackHeight = std::max(1.0f, bounds_.height() - 4.0f);
+    Size lastLine = static_cast<Size>(-1);
+    for (const auto& occurrence : symbolOccurrences_) {
+        if (occurrence.line == lastLine) continue;
+        lastLine = occurrence.line;
+        const float ratio =
+            std::clamp(static_cast<float>(occurrence.line + 1) / static_cast<float>(lineCountCache_),
+                       0.0f, 1.0f);
+        const float y = trackTop + ratio * trackHeight;
+        const D2D1_COLOR_F color = occurrence.write ? theme.badgeWarning : theme.accent;
+        const float width = occurrence.write ? 9.0f : 5.0f;
+        ctx.fillRect(RectF::FromXYWH(bounds_.right - width - 4.0f, y - 1.0f, width, 2.0f),
+                     WithAlpha(color, 0.85f));
+    }
+}
+
+void EditorViewport::drawCtrlHoverUnderline(D2DContext& ctx) {
+    if (hoverWord_.empty() || context_.theme == nullptr) return;
+    if ((::GetKeyState(VK_CONTROL) & 0x8000) == 0) return;
+    const Theme& theme = context_.theme->theme();
+    const std::string text = lineText(hoverWordLine_);
+    const Size start = std::min(hoverWordStart_, text.size());
+    const Size end = std::min(hoverWordEnd_, text.size());
+    if (end <= start) return;
+    const float baseX = bounds_.left + gutterWidth_ - scrollX_;
+    const float x1 = baseX + columnX(hoverWordLine_, start);
+    const float x2 = baseX + columnX(hoverWordLine_, end);
+    const float y = bounds_.top + lineTop(hoverWordLine_) - scrollY_ + lineHeight_ - 1.0f;
+    if (y < bounds_.top || y > bounds_.bottom) return;
+    ctx.drawLine({x1, y}, {x2, y}, WithAlpha(theme.accent, 0.9f), 1.5f);
+}
+
+void EditorViewport::drawSymbolHoverCard(D2DContext& ctx) {
+    if (!hoverCard_.visible || context_.theme == nullptr) return;
+    if (!bounds_.contains(PointF{hoverWordAnchor_.x, hoverWordAnchor_.y})) return;
+    const Theme& theme = context_.theme->theme();
+    const float padding = 10.0f;
+    const float cardWidth = std::min(430.0f, std::max(280.0f, bounds_.width() - 40.0f));
+    const float innerWidth = cardWidth - padding * 2.0f;
+    const std::string bodyLine = hoverCard_.detail;
+    const std::string kindLine = hoverCard_.kind;
+    float titleHeight = hoverCard_.title.empty()
+                            ? 0.0f
+                            : ctx.measureText(hoverCard_.title, context_.fonts->editor(),
+                                              innerWidth, true)
+                                  .height;
+    titleHeight = std::min(titleHeight, lineHeight_ * 4.0f);
+    const float kindHeight =
+        kindLine.empty() ? 0.0f
+                         : std::min(lineHeight_ + 2.0f,
+                                    ctx.measureText(kindLine, context_.fonts->uiSmall(),
+                                                    innerWidth, false)
+                                        .height);
+    const float bodyHeight =
+        bodyLine.empty() ? 0.0f
+                         : std::min(lineHeight_ * 4.0f,
+                                    ctx.measureText(bodyLine, context_.fonts->uiSmall(),
+                                                    innerWidth, true)
+                                        .height);
+    const float footerHeight = hoverCard_.footer.empty() ? 0.0f : lineHeight_;
+    const float cardHeight =
+        padding * 2.0f + titleHeight + kindHeight + bodyHeight + footerHeight +
+        (kindHeight > 0.0f ? 4.0f : 0.0f) + (bodyHeight > 0.0f ? 4.0f : 0.0f);
+    float left = hoverWordAnchor_.x + 14.0f;
+    if (left + cardWidth > bounds_.right - 8.0f) left = hoverWordAnchor_.x - cardWidth - 14.0f;
+    left = std::clamp(left, bounds_.left + 8.0f,
+                      std::max(bounds_.left + 8.0f, bounds_.right - cardWidth - 8.0f));
+    float top = hoverWordAnchor_.y + lineHeight_ + 8.0f;
+    if (top + cardHeight > bounds_.bottom - 8.0f) top = hoverWordAnchor_.y - cardHeight - 10.0f;
+    top = std::clamp(top, bounds_.top + 8.0f,
+                     std::max(bounds_.top + 8.0f, bounds_.bottom - cardHeight - 8.0f));
+    const RectF card = RectF::FromXYWH(left, top, cardWidth, cardHeight);
+    ctx.fillRoundedRect(card.offset(2.0f, 3.0f), 8.0f, theme.popupShadow);
+    ctx.fillRoundedRect(card, 8.0f, theme.surfaceElevated);
+    ctx.strokeRoundedRect(card, 8.0f, theme.popupBorder, 1.0f);
+    ctx.fillRect(RectF::FromXYWH(card.left, card.top + 8.0f, 3.0f, cardHeight - 16.0f),
+                 WithAlpha(theme.accent, 0.85f));
+    float y = card.top + padding;
+    if (!hoverCard_.title.empty()) {
+        ctx.drawText(hoverCard_.title, context_.fonts->editor(),
+                     RectF::FromXYWH(card.left + padding, y, innerWidth, titleHeight),
+                     theme.popupForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true, true);
+        y += titleHeight + 4.0f;
+    }
+    if (!kindLine.empty()) {
+        ctx.drawText(kindLine, context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding, y, innerWidth, kindHeight),
+                     theme.accent, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false, true);
+        y += kindHeight + 4.0f;
+    }
+    if (!bodyLine.empty()) {
+        ctx.drawText(bodyLine, context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding, y, innerWidth, bodyHeight),
+                     theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true, true);
+        y += bodyHeight + 4.0f;
+    }
+    if (!hoverCard_.footer.empty()) {
+        ctx.drawText(hoverCard_.footer, context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding, card.bottom - padding - lineHeight_,
+                                     innerWidth, lineHeight_),
+                     theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    }
+}
+
+void EditorViewport::drawSignatureCard(D2DContext& ctx) {
+    if (!signatureCard_.visible || context_.theme == nullptr || !document_) return;
+    if (!focused_) return;
+    const Theme& theme = context_.theme->theme();
+    const float padding = 10.0f;
+    const float rowHeight = lineHeight_ + 2.0f;
+    const float cardWidth =
+        std::min(460.0f, std::max(300.0f, bounds_.width() - 60.0f));
+    const float innerWidth = cardWidth - padding * 2.0f;
+    const std::size_t parameterCount = signatureCard_.parameters.size();
+    const float cardHeight = padding * 2.0f + lineHeight_ + 4.0f +
+                             rowHeight * static_cast<float>(std::max<std::size_t>(1, parameterCount)) +
+                             (signatureCard_.source.empty() ? 0.0f : lineHeight_);
+    const RectF caret = caretRect();
+    float left = caret.left + 10.0f;
+    if (left + cardWidth > bounds_.right - 8.0f) left = bounds_.right - cardWidth - 8.0f;
+    left = std::max(bounds_.left + 8.0f, left);
+    float top = caret.top - cardHeight - 6.0f;
+    if (top < bounds_.top + 8.0f) top = caret.top + lineHeight_ + 6.0f;
+    top = std::clamp(top, bounds_.top + 8.0f,
+                     std::max(bounds_.top + 8.0f, bounds_.bottom - cardHeight - 8.0f));
+    const RectF card = RectF::FromXYWH(left, top, cardWidth, cardHeight);
+    ctx.fillRoundedRect(card.offset(2.0f, 3.0f), 8.0f, theme.popupShadow);
+    ctx.fillRoundedRect(card, 8.0f, theme.surfaceElevated);
+    ctx.strokeRoundedRect(card, 8.0f, theme.popupBorder, 1.0f);
+    ctx.drawText(signatureCard_.header, context_.fonts->editor(),
+                 RectF::FromXYWH(card.left + padding, card.top + padding, innerWidth, lineHeight_),
+                 theme.popupForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    float y = card.top + padding + lineHeight_ + 4.0f;
+    if (parameterCount == 0) {
+        ctx.drawText("(无参数)", context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding, y, innerWidth, rowHeight),
+                     theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    }
+    for (std::size_t i = 0; i < parameterCount; ++i) {
+        const bool active = i == signatureCard_.activeParameter;
+        const RectF row = RectF::FromXYWH(card.left + padding - 4.0f, y, innerWidth + 8.0f,
+                                          rowHeight);
+        if (active) {
+            ctx.fillRoundedRect(row, 4.0f, WithAlpha(theme.accent, 0.16f));
+            ctx.fillRect(RectF::FromXYWH(row.left, row.top + 2.0f, 2.5f, rowHeight - 4.0f),
+                         theme.accent);
+        }
+        ctx.drawText(signatureCard_.parameters[i], context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding + 6.0f, y, innerWidth - 12.0f, rowHeight),
+                     active ? theme.accent : theme.popupForeground,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                     true);
+        y += rowHeight;
+    }
+    if (!signatureCard_.source.empty()) {
+        ctx.drawText(signatureCard_.source, context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding, y, innerWidth, lineHeight_),
+                     theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    }
+}
+
+void EditorViewport::drawPeekOverlay(D2DContext& ctx) {
+    if (!peek_.visible || context_.theme == nullptr) return;
+    const Theme& theme = context_.theme->theme();
+    const float padding = 10.0f;
+    const float headerHeight = lineHeight_ + 8.0f;
+    const float cardWidth =
+        std::max(320.0f, std::min(bounds_.width() - 40.0f, textAreaWidth() - 20.0f));
+    const std::size_t lineCount = std::min<std::size_t>(peek_.lines.size(), 24);
+    const float cardHeight =
+        padding * 2.0f + headerHeight + lineHeight_ * static_cast<float>(lineCount) +
+        (peek_.lines.size() > lineCount ? lineHeight_ : 0.0f);
+    const float left = bounds_.left + gutterWidth_ +
+                       std::max(8.0f, (textAreaWidth() - cardWidth) * 0.5f);
+    const float top = bounds_.top +
+                      std::max(8.0f, (bounds_.height() - cardHeight) * 0.35f);
+    const RectF card = RectF::FromXYWH(left, top, cardWidth, cardHeight);
+    ctx.fillRoundedRect(card.offset(3.0f, 4.0f), 10.0f, theme.popupShadow);
+    ctx.fillRoundedRect(card, 10.0f, theme.surfaceElevated);
+    ctx.strokeRoundedRect(card, 10.0f, theme.popupBorder, 1.0f);
+    ctx.fillRoundedRect(
+        RectF::FromXYWH(card.left, card.top, cardWidth, headerHeight), 10.0f,
+        WithAlpha(theme.panelHeaderBackground, 0.95f));
+    ctx.drawText(peek_.title, context_.fonts->uiBold(),
+                 RectF::FromXYWH(card.left + padding, card.top + 4.0f, cardWidth - padding * 2.0f,
+                                 lineHeight_),
+                 theme.popupForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    ctx.drawText("Alt+F12 · Esc 关闭", context_.fonts->uiSmall(),
+                 RectF::FromXYWH(card.left + padding, card.top + 4.0f, cardWidth - padding * 2.0f,
+                                 lineHeight_),
+                 theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    float y = card.top + padding + headerHeight;
+    for (std::size_t i = 0; i < lineCount; ++i) {
+        if (static_cast<int>(i) == peek_.highlightLine) {
+            ctx.fillRect(RectF::FromXYWH(card.left + 2.0f, y, cardWidth - 4.0f, lineHeight_),
+                         WithAlpha(theme.accent, 0.12f));
+        }
+        ctx.drawText(peek_.lines[i], context_.fonts->editor(),
+                     RectF::FromXYWH(card.left + padding, y, cardWidth - padding * 2.0f,
+                                     lineHeight_),
+                     static_cast<int>(i) == peek_.highlightLine ? theme.popupForeground
+                                                               : theme.popupMutedForeground,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                     true);
+        y += lineHeight_;
+    }
+    if (peek_.lines.size() > lineCount) {
+        ctx.drawText("… " + std::to_string(peek_.lines.size() - lineCount) + " 行未显示",
+                     context_.fonts->uiSmall(),
+                     RectF::FromXYWH(card.left + padding, y, cardWidth - padding * 2.0f,
+                                     lineHeight_),
+                     theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    }
+}
+
+void EditorViewport::drawCodeLens(D2DContext& ctx) {
+    codeLensHitRects_.assign(codeLens_.size(), RectF{});
+    if (codeLens_.empty() || context_.theme == nullptr || !document_) return;
+    const Theme& theme = context_.theme->theme();
+    const int first = visibleFirstLine();
+    const int count = visibleLineCount() + 2;
+    const float baseX = bounds_.left + gutterWidth_ - scrollX_;
+    for (std::size_t i = 0; i < codeLens_.size(); ++i) {
+        const CodeLensEntry& entry = codeLens_[i];
+        if (entry.line < static_cast<Size>(std::max(0, first))) continue;
+        if (entry.line >= static_cast<Size>(first + count)) continue;
+        const std::string text = lineText(entry.line);
+        if (text.empty()) continue;
+        const float lineEndX = baseX + columnX(entry.line, text.size());
+        const float lensWidth =
+            context_.fonts->measureWidth(entry.text, context_.fonts->uiSmall()) + 10.0f;
+        if (lineEndX + lensWidth + 6.0f > bounds_.right - scrollbarInset()) continue;
+        const float top = bounds_.top + lineTop(entry.line) - scrollY_;
+        if (top > bounds_.bottom || top + lineHeight_ < bounds_.top) continue;
+        const RectF box =
+            RectF::FromXYWH(lineEndX + 8.0f, top + 2.0f, lensWidth, lineHeight_ - 4.0f);
+        codeLensHitRects_[i] = box;
+        const bool hovered = codeLensHover_ == static_cast<int>(i);
+        ctx.fillRoundedRect(box, 4.0f,
+                            WithAlpha(theme.accent, hovered ? 0.22f : 0.10f));
+        ctx.strokeRoundedRect(box, 4.0f, WithAlpha(theme.accent, hovered ? 0.75f : 0.35f),
+                              1.0f);
+        ctx.drawText(entry.text, context_.fonts->uiSmall(), box,
+                     hovered ? theme.accent : theme.popupMutedForeground,
+                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                     true);
+    }
 }
 
 // ---------------------------------------------------------------- geometry
@@ -1308,6 +1947,7 @@ void EditorViewport::deleteSelection() {
 
 void EditorViewport::backspace() {
     if (!document_ || readOnly_) return;
+    if (snippet_.active) endSnippetSession();
     if (caret_.hasSelection()) {
         deleteSelection();
         return;
@@ -1335,6 +1975,7 @@ void EditorViewport::backspace() {
 
 void EditorViewport::deleteForward() {
     if (!document_ || readOnly_) return;
+    if (snippet_.active) endSnippetSession();
     if (caret_.hasSelection()) {
         deleteSelection();
         return;
@@ -1350,6 +1991,7 @@ void EditorViewport::deleteForward() {
 
 void EditorViewport::insertNewLine() {
     if (!document_ || readOnly_) return;
+    if (snippet_.active) endSnippetSession();
     if (caret_.hasSelection()) deleteSelection();
     const Size offset = caretOffset();
     Caret next = caret_;
@@ -1473,20 +2115,12 @@ void EditorViewport::redo() {
 }
 
 void EditorViewport::insertCompletion(std::string_view text) {
-    if (!document_ || text.empty()) return;
-    std::string insert(text);
-    // Snippet cursor placeholder support: "$0" / "${0}" mark the caret.
-    Size caretInSnippet = insert.size();
-    std::size_t marker = insert.find("${0}");
-    std::size_t markerLength = 4;
-    if (marker == std::string::npos) {
-        marker = insert.find("$0");
-        markerLength = 2;
-    }
-    if (marker != std::string::npos) {
-        caretInSnippet = marker;
-        insert.erase(marker, markerLength);
-    }
+    if (!document_ || text.empty() || readOnly_) return;
+    // v1.2.0 T2.5: full snippet support (${1:arg} / $2 / $0 tabstops). The
+    // placeholder defaults are inserted literally; Tab jumps between slots and
+    // the session ends on Escape or on any manual edit.
+    const ParsedSnippet parsed = ParseSnippetTemplate(text);
+    const std::string insert = parsed.plain;
     const std::string snapshot = document_->buffer().text();
     const Size offset = caretOffset();
     const std::string_view prefix = CompletionEngine::prefixAt(snapshot, offset);
@@ -1500,7 +2134,27 @@ void EditorViewport::insertCompletion(std::string_view text) {
     }
     const Size insertAt = caretOffset();
     document_->insertText(insertAt, insert, false);
-    setCaretOffset(insertAt + std::min(caretInSnippet, insert.size()), false);
+    endSnippetSession();
+    if (!parsed.slots.empty()) {
+        snippet_.active = true;
+        snippet_.finalCaret = insertAt + std::min(parsed.finalCaret, insert.size());
+        snippet_.slots.reserve(parsed.slots.size());
+        for (const auto& slot : parsed.slots) {
+            snippet_.slots.push_back(
+                SnippetSlot{insertAt + slot.first, insertAt + slot.second});
+        }
+        const SnippetSlot& firstSlot = snippet_.slots.front();
+        Caret selection;
+        selection.anchor = document_->buffer().positionAt(firstSlot.start);
+        selection.position = document_->buffer().positionAt(firstSlot.end);
+        if (selection.anchor == selection.position && firstSlot.end > firstSlot.start) {
+            selection.position = document_->buffer().positionAt(firstSlot.end);
+        }
+        setCaret(selection);
+        snippet_.next = 1;
+    } else {
+        setCaretOffset(insertAt + std::min(parsed.finalCaret, insert.size()), false);
+    }
     ensureCaretVisible();
     resetCaretBlink();
     notifyEdited();
@@ -1700,6 +2354,29 @@ bool EditorViewport::handleKeyDown(WPARAM wParam, LPARAM lParam) {
             insertNewLine();
             return true;
         case VK_TAB:
+            // v1.2.0 T2.5: Tab advances through the remaining snippet tabstops
+            // (${1:arg} -> ${2:arg} -> ... -> $0) before falling back to indent.
+            if (snippet_.active && document_ != nullptr) {
+                if (snippet_.next < snippet_.slots.size()) {
+                    const SnippetSlot& slot = snippet_.slots[snippet_.next];
+                    Caret selection;
+                    selection.anchor = document_->buffer().positionAt(
+                        std::min(slot.start, document_->length()));
+                    selection.position = document_->buffer().positionAt(
+                        std::min(slot.end, document_->length()));
+                    setCaret(selection);
+                    ensureCaretVisible();
+                    ++snippet_.next;
+                    resetCaretBlink();
+                    return true;
+                }
+                const Size finalCaret =
+                    std::min(snippet_.finalCaret, document_->length());
+                endSnippetSession();
+                setCaretOffset(finalCaret, false);
+                ensureCaretVisible();
+                return true;
+            }
             if (caret_.hasSelection() || ctrl) {
                 indentSelection(shift);
             } else if (shift) {
@@ -1717,6 +2394,11 @@ bool EditorViewport::handleKeyDown(WPARAM wParam, LPARAM lParam) {
             }
             return false;
         case VK_ESCAPE:
+            // Snippet session / peek / signature overlay all close on Escape.
+            if (dismissTransientOverlays()) {
+                resetCaretBlink();
+                return true;
+            }
             return false;
         default:
             return false;
@@ -1756,6 +2438,8 @@ bool EditorViewport::handleChar(wchar_t character) {
         insertTabCharacter();
         return true;
     }
+    // Typing (outside of completion) terminates an active snippet session.
+    if (snippet_.active) endSnippetSession();
     if (caret_.hasSelection()) deleteSelection();
     const Size offset = caretOffset();
     if (settings_.autoCloseBrackets && context_.autoFix != nullptr) {
@@ -1764,6 +2448,10 @@ bool EditorViewport::handleChar(wchar_t character) {
             context_.autoFix->onCharacterTyped(snapshot, offset, code, document_->language());
         if (micro.has_value() && !micro->edits.empty()) {
             applyMicroEdit(micro->edits, micro->caretAfter, true);
+            // v1.2.0 T2.2: auto-closed '(' still opens the signature card.
+            if ((code == U'(' || code == U',') && context_.onSignatureHelpRequested) {
+                context_.onSignatureHelpRequested(caretOffset());
+            }
             return true;
         }
         if (tedit::shouldSkipClosingChar(snapshot, offset, code)) {
@@ -1784,6 +2472,13 @@ bool EditorViewport::handleChar(wchar_t character) {
     setCaret(next);
     ensureCaretVisible();
     resetCaretBlink();
+    // v1.2.0 T2.2: '(' / ',' ask the host for a parameter signature card;
+    // ')' / ';' / '}' dismiss it.
+    if (code == U'(' || code == U',') {
+        if (context_.onSignatureHelpRequested) context_.onSignatureHelpRequested(caretOffset());
+    } else if (code == U')' || code == U';' || code == U'}') {
+        clearSignatureCard();
+    }
     if (code == U'.' || code == U'>' || code == U':' || IsWordCodePoint(code)) {
         if (context_.onCompletionRequested) context_.onCompletionRequested(offset + utf8.size(), false);
     }
@@ -1900,8 +2595,36 @@ void EditorViewport::moveCaretPage(int direction, bool select) {
 }
 
 bool EditorViewport::handleMouseDown(PointF point, int clickCount, bool shift, bool ctrl) {
-    (void)ctrl;
     if (!document_ || !bounds_.contains(point)) return false;
+    // v1.2.0 T2.2: Alt+F12 peek overlay is closed by the next click so the
+    // read-only preview never traps the caret.
+    if (peek_.visible) {
+        hidePeekPreview();
+        return true;
+    }
+    // v1.2.0 T2.2: CodeLens "N refs" badge -> Find All References.
+    for (std::size_t i = 0; i < codeLensHitRects_.size(); ++i) {
+        if (codeLensHitRects_[i].contains(point)) {
+            activateCodeLens(i);
+            return true;
+        }
+    }
+    // v1.2.0 T2.2: Ctrl+Click jumps to the definition of the clicked symbol.
+    if (ctrl) {
+        const Position position = positionAt(point);
+        const std::string text = lineText(position.line);
+        Size wordStart = 0;
+        Size wordEnd = 0;
+        const std::string word = WordAtColumn(text, position.column, &wordStart, &wordEnd);
+        if (!word.empty()) {
+            setCaretOffset(document_->buffer().offsetAt(Position{position.line, wordStart}), false);
+            if (context_.onGoToDefinitionRequested) {
+                context_.onGoToDefinitionRequested(caretOffset());
+            }
+            return true;
+        }
+    }
+    clearSignatureCard();
     // Hover diagnostic card: the Quick Fix affordance is a request only.
     if (hoverDiagnostic_ >= 0 && !quickFixButtonRect_.empty() &&
         quickFixButtonRect_.contains(point)) {
@@ -2063,6 +2786,12 @@ CursorShape EditorViewport::cursorAt(PointF point) const {
     if (!bounds_.contains(point)) return CursorShape::Arrow;
     if (hoverVerticalScrollbar_) return CursorShape::SizeNS;
     if (hoverHorizontalScrollbar_) return CursorShape::SizeWE;
+    // v1.2.0 T2.2: Ctrl+Hover over an identifier shows the "go to definition"
+    // hand cursor; CodeLens badges are clickable too.
+    if (codeLensHover_ >= 0) return CursorShape::Hand;
+    if ((::GetKeyState(VK_CONTROL) & 0x8000) != 0 && !hoverWord_.empty()) {
+        return CursorShape::Hand;
+    }
     return CursorShape::Text;
 }
 

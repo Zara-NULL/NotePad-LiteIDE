@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# NotePad-LiteIDE YAML 语法演示（七次审查 RAC-41）：层级、列表、URL 不误染、多行。
+name: NotePad-LiteIDE
+version: "1.2.0"
+stable: true
+retries: 42
+features:
+  - highlighting
+  - intelligence
+  - packaging
+project:
+  url: https://example.com/notepad-liteide
+  docs:
+    readme: README.md
+    guide: >-
+      多行折叠文本
+      第二行内容
+matrix:
+  include:
+    - os: windows
+      arch: x64

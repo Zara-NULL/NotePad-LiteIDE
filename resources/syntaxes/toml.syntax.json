@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "languageId": "toml",
+  "name": "TOML",
+  "extensions": [
+    ".toml"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"\"\"",
+      "end": "\"\"\"",
+      "escape": "\\",
+      "multiline": true
+    },
+    {
+      "start": "'''",
+      "end": "'''",
+      "escape": "\\",
+      "multiline": true
+    },
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "true",
+    "false"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [
+    {
+      "kind": "toml-table",
+      "regex": "^\\s*\\[\\[?.*\\]\\]?\\s*$",
+      "style": "type"
+    },
+    {
+      "kind": "toml-key",
+      "regex": "^\\s*[A-Za-z0-9_.\"-]+\\s*=",
+      "style": "property"
+    }
+  ],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

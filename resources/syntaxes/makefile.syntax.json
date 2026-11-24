@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 1,
+  "languageId": "makefile",
+  "name": "Makefile",
+  "extensions": [
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    ".mk"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": false
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "${",
+      "end": "}"
+    },
+    {
+      "start": "$(",
+      "end": ")"
+    },
+    {
+      "start": "$",
+      "end": "",
+      "requireIdentifier": true
+    }
+  ],
+  "keywords": [
+    "include",
+    "sinclude",
+    "-include",
+    "define",
+    "endef",
+    "ifdef",
+    "ifndef",
+    "ifeq",
+    "ifneq",
+    "else",
+    "endif",
+    "export",
+    "unexport",
+    "override",
+    "vpath"
+  ],
+  "keywordGroups": [
+    {
+      "style": "function",
+      "words": [
+        "abspath",
+        "addprefix",
+        "addsuffix",
+        "basename",
+        "dir",
+        "filter",
+        "filter-out",
+        "findstring",
+        "firstword",
+        "flavor",
+        "foreach",
+        "join",
+        "lastword",
+        "notdir",
+        "origin",
+        "patsubst",
+        "realpath",
+        "shell",
+        "sort",
+        "strip",
+        "subst",
+        "suffix",
+        "value",
+        "wildcard",
+        "word",
+        "words",
+        "call",
+        "eval",
+        "info",
+        "warning",
+        "error"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [
+    {
+      "kind": "make-target",
+      "regex": "^[A-Za-z0-9_.%/$${}().-]+\\s*:(?!=)",
+      "style": "function"
+    },
+    {
+      "kind": "make-assignment",
+      "regex": "^\\s*[A-Za-z0-9_.-]+\\s*[:+?]?=",
+      "style": "variable"
+    }
+  ],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

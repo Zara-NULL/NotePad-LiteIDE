@@ -1,0 +1,48 @@
+{
+  "$schema": "https://notepad-liteide.local/schemas/lsp-servers-v1.json",
+  "comment": "Optional user-extensible LSP server manifest. Every executable still passes ToolchainTrustPolicy (a manifest can never widen the L1/L2 execution rule). Commands are resolved against PATH first, then the manifest directory.",
+  "servers": [
+    {
+      "language": "python",
+      "command": "pyright-langserver",
+      "args": ["--stdio"],
+      "source": "manifest"
+    },
+    {
+      "language": "python",
+      "command": "pylsp",
+      "args": [],
+      "source": "manifest"
+    },
+    {
+      "language": "go",
+      "command": "gopls",
+      "args": ["serve"],
+      "source": "manifest"
+    },
+    {
+      "language": "csharp",
+      "command": "csharp-ls",
+      "args": [],
+      "source": "manifest"
+    },
+    {
+      "language": "javascript",
+      "command": "typescript-language-server",
+      "args": ["--stdio"],
+      "source": "manifest"
+    },
+    {
+      "language": "typescript",
+      "command": "typescript-language-server",
+      "args": ["--stdio"],
+      "source": "manifest"
+    },
+    {
+      "language": "shell",
+      "command": "bash-language-server",
+      "args": ["start"],
+      "source": "manifest"
+    }
+  ]
+}

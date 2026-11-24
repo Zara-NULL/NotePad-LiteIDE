@@ -10,3 +10,12 @@ nlohmann_json sha256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c
 catch2 sha256=18b3f70ac80fccc340d8c6ff0f339b2ae64944782f8d2fca2bd705cf47cadb79 url=https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.8.1
 pcre2 sha256=35ce7d21f511c4a81d7079164077d25fbc41af00f19e1b547801df905c5f0fab url=https://codeload.github.com/PCRE2Project/pcre2/tar.gz/refs/tags/pcre2-10.45
 tree-sitter-batch sha256=01a3b1b7a1dd210ff05c42324ab95a29294a4a7a38ac848498ad5727fa702054 url=https://codeload.github.com/wharflab/tree-sitter-batch/tar.gz/refs/tags/v0.11.1
+tree-sitter-python sha256=4609a3665a620e117acf795ff01b9e965880f81745f287a16336f4ca86cf270c url=https://codeload.github.com/tree-sitter/tree-sitter-python/tar.gz/refs/tags/v0.25.0
+tree-sitter-go sha256=2dc241b97872c53195e01b86542b411a3c1a6201d9c946c78d5c60c063bba1ef url=https://codeload.github.com/tree-sitter/tree-sitter-go/tar.gz/refs/tags/v0.25.0
+tree-sitter-c-sharp sha256=207d4fa4132dcb4503ba9efce808d3c42d60126910ef092a68eb41291fc1c9b2 url=https://codeload.github.com/tree-sitter/tree-sitter-c-sharp/tar.gz/refs/tags/v0.24.0
+tree-sitter-bash sha256=2e785a761225b6c433410ef9c7b63cfb0a4e83a35a19e0f2aec140b42c06b52d url=https://codeload.github.com/tree-sitter/tree-sitter-bash/tar.gz/refs/tags/v0.25.1
+tree-sitter-rust sha256=061e90a539a55a6aa65dceb0ad6425c50ab1a6e3e6d4ba430e2795ed4550f10e url=https://codeload.github.com/tree-sitter/tree-sitter-rust/tar.gz/refs/tags/v0.24.2
+tree-sitter-javascript sha256=9712fc283d3dc01d996d20b6392143445d05867a7aad76fdd723824468428b86 url=https://codeload.github.com/tree-sitter/tree-sitter-javascript/tar.gz/refs/tags/v0.25.0
+tree-sitter-typescript sha256=2c4ce711ae8d1218a3b2f899189298159d672870b5b34dff5d937bed2f3e8983 url=https://codeload.github.com/tree-sitter/tree-sitter-typescript/tar.gz/refs/tags/v0.23.2
+tree-sitter-yaml sha256=aeaff5731bb8b66c7054c8aed33cd5edea5f4cd2ac71654f3f6c2ba2073d8fac url=https://codeload.github.com/tree-sitter-grammars/tree-sitter-yaml/tar.gz/refs/tags/v0.7.2
+tree-sitter-toml sha256=7d52a7d4884f307aabc872867c69084d94456d8afcdc63b0a73031a8b29036dc url=https://codeload.github.com/tree-sitter-grammars/tree-sitter-toml/tar.gz/refs/tags/v0.7.0

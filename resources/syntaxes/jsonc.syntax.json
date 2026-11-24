@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "languageId": "jsonc",
+  "name": "JSON with Comments",
+  "extensions": [
+    ".jsonc"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "//"
+  ],
+  "blockComment": [
+    {
+      "start": "/*",
+      "end": "*/"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "true",
+    "false",
+    "null"
+  ],
+  "keywordGroups": [],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

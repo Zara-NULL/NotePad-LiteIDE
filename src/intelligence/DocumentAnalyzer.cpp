@@ -22,6 +22,7 @@
 #include "intelligence/DiagnosticBus.hpp"
 #include "intelligence/HighlightMapper.hpp"
 #include "intelligence/LanguageRegistry.hpp"
+#include "intelligence/SyntaxRuleEngine.hpp"
 #include "intelligence/TsEngine.hpp"
 #include "security/Limits.hpp"
 
@@ -30,6 +31,10 @@ namespace {
 
 constexpr Size kDefaultViewportLines = 200;
 constexpr std::size_t kMaxSyntaxDiagnostics = 200;
+// Lexical folds/outline/breadcrumbs are cheap enough to build eagerly up to this
+// size; above it they stay lazy (or are skipped entirely for degraded files).
+constexpr Size kEagerStructureBytes = 512 * 1024;
+constexpr Size kMaxLazyStructureBytes = 4 * 1024 * 1024;
 // Above this size the first analysis frame only parses the viewport window
 // (progressive two-frame first paint); the full-document parse completes on the
 // next analyze() call, so every frame stays inside the 40 ms AC-03 budget.
@@ -95,6 +100,12 @@ char matchingCloser(char open) {
 
 bool isCloserOf(char close, char open) { return matchingCloser(open) == close; }
 
+bool isBracketLanguageIdent(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool isIdentChar(char c) { return isBracketLanguageIdent(c); }
+
 // Lexical bracket scanner used for rainbow brackets. Strings and comments are
 // skipped so braces inside string literals never pair.
 struct BracketScanner {
@@ -108,10 +119,20 @@ struct BracketScanner {
             case LanguageId::PowerShell:
             case LanguageId::Yaml:
             case LanguageId::Toml:
+            case LanguageId::Shell:
                 return true;
             default:
                 return false;
         }
+    }
+
+    bool shellHashComment(std::size_t index) const {
+        // Shell: '#' only starts a comment at the beginning of a word
+        // (${VAR#prefix} / foo#bar are not comments).
+        if (index == 0) return true;
+        const char previous = text[index - 1];
+        return previous == '\n' || previous == ' ' || previous == '\t' || previous == ';' ||
+               previous == '&' || previous == '(' || previous == '|';
     }
 
     bool skipLineComment(char c, std::size_t& i) const {
@@ -124,6 +145,8 @@ struct BracketScanner {
                 // YAML/TOML '#' only starts a comment at line start / after space;
                 // Batch is not a '#' comment language at all (FUNC-R6-03).
                 hashComment = i == 0 || text[i - 1] == '\n' || text[i - 1] == ' ' || text[i - 1] == '\t';
+            } else if (language == LanguageId::Shell) {
+                hashComment = shellHashComment(i);
             } else {
                 hashComment = true;
             }
@@ -141,11 +164,28 @@ struct BracketScanner {
             i = close == std::string_view::npos ? text.size() : close + 2;
             return true;
         }
-        if (language == LanguageId::Lua && i + 2 < text.size() && text[i] == '-' && text[i + 1] == '-' &&
-            text[i + 2] == '[') {
-            const std::size_t close = text.find("]]", i + 3);
+        if (language == LanguageId::PowerShell && text[i] == '<' && text[i + 1] == '#') {
+            const std::size_t close = text.find("#>", i + 2);
             i = close == std::string_view::npos ? text.size() : close + 2;
             return true;
+        }
+        if (language == LanguageId::Lua && i + 2 < text.size() && text[i] == '-' && text[i + 1] == '-' &&
+            text[i + 2] == '[') {
+            // --[[ ... ]] and levelled variants --[==[ ... ]==] (HL-R7-03).
+            std::size_t cursor = i + 3;
+            std::size_t level = 0;
+            while (cursor < text.size() && text[cursor] == '=') {
+                ++level;
+                ++cursor;
+            }
+            if (cursor < text.size() && text[cursor] == '[') {
+                std::string closing = "]";
+                closing.append(level, '=');
+                closing += "]";
+                const std::size_t close = text.find(std::string_view(closing), cursor + 1);
+                i = close == std::string_view::npos ? text.size() : close + closing.size();
+                return true;
+            }
         }
         return false;
     }
@@ -194,12 +234,76 @@ struct BracketScanner {
         return text.size();
     }
 
+    std::size_t scanLuaLongString(std::size_t start) const {
+        std::size_t cursor = start + 1;
+        std::size_t level = 0;
+        while (cursor < text.size() && text[cursor] == '=') {
+            ++level;
+            ++cursor;
+        }
+        if (cursor >= text.size() || text[cursor] != '[') return start + 1;
+        std::string closing = "]";
+        closing.append(level, '=');
+        closing += "]";
+        const std::size_t close = text.find(std::string_view(closing), cursor + 1);
+        return close == std::string_view::npos ? text.size() : close + closing.size();
+    }
+
+    // Shell heredoc: `<<EOF`, `<<-EOF`, `<<'EOF'` run to the delimiter line.
+    bool skipHeredoc(std::size_t& i) const {
+        if (i + 1 >= text.size() || text[i] != '<' || text[i + 1] != '<') return false;
+        std::size_t cursor = i + 2;
+        if (cursor < text.size() && text[cursor] == '-') ++cursor;
+        while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == '\t')) ++cursor;
+        std::string delimiter;
+        if (cursor < text.size() && (text[cursor] == '\'' || text[cursor] == '"')) {
+            const char quote = text[cursor];
+            ++cursor;
+            const std::size_t start = cursor;
+            while (cursor < text.size() && text[cursor] != quote && text[cursor] != '\n') ++cursor;
+            delimiter = std::string(text.substr(start, cursor - start));
+        } else {
+            const std::size_t start = cursor;
+            while (cursor < text.size() && (isBracketLanguageIdent(text[cursor]) || text[cursor] == '-')) {
+                ++cursor;
+            }
+            delimiter = std::string(text.substr(start, cursor - start));
+        }
+        if (delimiter.empty()) return false;
+        std::size_t lineStart = text.find('\n', cursor);
+        if (lineStart == std::string_view::npos) {
+            i = text.size();
+            return true;
+        }
+        ++lineStart;
+        while (lineStart < text.size()) {
+            const std::size_t eol = text.find('\n', lineStart);
+            const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+            std::string_view line = text.substr(lineStart, end - lineStart);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+            while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+                line.remove_suffix(1);
+            }
+            if (line == delimiter) {
+                i = end;
+                return true;
+            }
+            if (eol == std::string_view::npos) break;
+            lineStart = eol + 1;
+        }
+        i = text.size();
+        return true;
+    }
+
     bool skipString(std::size_t& i) const {
         const char quote = text[i];
         const bool isCSharp = language == LanguageId::CSharp;
         const bool isPython = language == LanguageId::Python;
+        const bool isToml = language == LanguageId::Toml;
         const bool isTemplate =
             (language == LanguageId::JavaScript || language == LanguageId::TypeScript) && quote == '`';
+
+        if (language == LanguageId::Shell && quote == '<' && skipHeredoc(i)) return true;
 
         if (isCSharp) {
             const auto scanFrom = [&](std::size_t quotePos, bool verbatim) -> bool {
@@ -208,6 +312,11 @@ struct BracketScanner {
                 return true;
             };
             if (quote == '@' && i + 1 < text.size() && text[i + 1] == '"') return scanFrom(i + 1, true);
+            // C# 11 `@$"` (verbatim interpolated) comes BEFORE the `$@"` form;
+            // the old order mis-parsed `@$"C:\"` (HL-R7-03).
+            if (quote == '@' && i + 2 < text.size() && text[i + 1] == '$' && text[i + 2] == '"') {
+                return scanFrom(i + 2, true);
+            }
             if (quote == '$') {
                 std::size_t dollars = 0;
                 while (i + dollars < text.size() && text[i + dollars] == '$') ++dollars;
@@ -230,11 +339,53 @@ struct BracketScanner {
                 return true;
             }
         }
-        if (isPython && (quote == '"' || quote == '\'') && i + 2 < text.size() &&
+        if ((isPython || isToml) && (quote == '"' || quote == '\'') && i + 2 < text.size() &&
             text[i + 1] == quote && text[i + 2] == quote) {
             const std::size_t close = text.find(std::string(3, quote), i + 3);
             i = close == std::string_view::npos ? text.size() : close + 3;
             return true;
+        }
+        if (language == LanguageId::Go && quote == '`') {
+            // Go raw string literal: backtick delimited, no escapes (HL-R7-03).
+            const std::size_t close = text.find('`', i + 1);
+            i = close == std::string_view::npos ? text.size() : close + 1;
+            return true;
+        }
+        if (language == LanguageId::Rust && quote == 'r' && (i == 0 || !isBracketLanguageIdent(text[i - 1]))) {
+            // r"..." / r#"..."# / r##"..."##
+            std::size_t cursor = i + 1;
+            std::size_t hashes = 0;
+            while (cursor < text.size() && text[cursor] == '#') {
+                ++hashes;
+                ++cursor;
+            }
+            if (cursor < text.size() && text[cursor] == '"') {
+                std::string closing = "\"";
+                closing.append(hashes, '#');
+                const std::size_t close = text.find(std::string_view(closing), cursor + 1);
+                i = close == std::string_view::npos ? text.size() : close + closing.size();
+                return true;
+            }
+        }
+        if (language == LanguageId::Cpp && quote == 'R' && i + 1 < text.size() && text[i + 1] == '"' &&
+            (i == 0 || !isBracketLanguageIdent(text[i - 1]))) {
+            const std::size_t open = text.find('(', i + 2);
+            if (open != std::string_view::npos && open - (i + 2) <= 16) {
+                std::string closing = ")";
+                closing.append(text.substr(i + 2, open - i - 2));
+                closing += '"';
+                const std::size_t close = text.find(std::string_view(closing), open + 1);
+                i = close == std::string_view::npos ? text.size() : close + closing.size();
+                return true;
+            }
+        }
+        if (language == LanguageId::Lua && quote == '[' && i + 1 < text.size() &&
+            (text[i + 1] == '[' || text[i + 1] == '=')) {
+            const std::size_t end = scanLuaLongString(i);
+            if (end > i + 1) {
+                i = end;
+                return true;
+            }
         }
         if (isTemplate) {
             std::size_t j = i + 1;
@@ -259,8 +410,469 @@ struct BracketScanner {
     }
 };
 
-std::optional<BracketMatch> findBracketMatch(std::string_view text, Size byteOffset, LanguageId language) {
-    if (text.empty()) return std::nullopt;
+// ---------------------------------------------------------------------------
+// 64-bit lexical line-state cache (T1.4 / HL-R7-03).
+//
+// The viewport highlighter is fed a slice that starts at the line where the
+// currently open multi-line construct began (`regionStartLine`), so scrolling
+// past the opening `/*`, `"""`, `--[[` or heredoc line never loses the colour.
+// States are packed into 64 bits: construct kind (0-7), delimiter char (8-15),
+// delimiter level (16-23); the opening line lives in a parallel array.
+// ---------------------------------------------------------------------------
+
+enum class LineConstruct : std::uint8_t {
+    Normal = 0,
+    BlockComment,
+    LuaLongComment,
+    LuaLongString,
+    TripleString,
+    VerbatimString,
+    RawString,
+    TemplateString,
+    Heredoc,
+};
+
+std::uint64_t encodeLineState(LineConstruct kind, char quote = '\0', std::uint8_t level = 0) {
+    return static_cast<std::uint64_t>(kind) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(quote)) << 8) |
+           (static_cast<std::uint64_t>(level) << 16);
+}
+
+LineConstruct lineStateKind(std::uint64_t state) {
+    return static_cast<LineConstruct>(state & 0xFFull);
+}
+
+char lineStateQuote(std::uint64_t state) { return static_cast<char>((state >> 8) & 0xFFull); }
+
+std::uint8_t lineStateLevel(std::uint64_t state) {
+    return static_cast<std::uint8_t>((state >> 16) & 0xFFull);
+}
+
+struct LineStateTraits {
+    bool blockComment = false;
+    bool luaComments = false;
+    bool luaLongBrackets = false;
+    bool tripleStrings = false;
+    bool csharpStrings = false;
+    bool jsTemplate = false;
+    bool goRaw = false;
+    bool rustRaw = false;
+    bool cppRaw = false;
+    bool shellHeredoc = false;
+    bool slashLine = false;
+    bool hashLine = false;
+};
+
+LineStateTraits lineStateTraitsFor(LanguageId language) {
+    LineStateTraits traits;
+    switch (language) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+            traits.blockComment = true;
+            traits.slashLine = true;
+            traits.cppRaw = language == LanguageId::Cpp;
+            break;
+        case LanguageId::CSharp:
+            traits.blockComment = true;
+            traits.slashLine = true;
+            traits.csharpStrings = true;
+            break;
+        case LanguageId::Rust:
+            traits.blockComment = true;
+            traits.slashLine = true;
+            traits.rustRaw = true;
+            break;
+        case LanguageId::Go:
+            traits.blockComment = true;
+            traits.slashLine = true;
+            traits.goRaw = true;
+            break;
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+            traits.blockComment = true;
+            traits.slashLine = true;
+            traits.jsTemplate = true;
+            break;
+        case LanguageId::Lua:
+            traits.luaComments = true;
+            traits.luaLongBrackets = true;
+            break;
+        case LanguageId::Python:
+            traits.hashLine = true;
+            traits.tripleStrings = true;
+            break;
+        case LanguageId::Toml:
+            traits.hashLine = true;
+            traits.tripleStrings = true;
+            break;
+        case LanguageId::Yaml:
+            traits.hashLine = true;
+            break;
+        case LanguageId::Shell:
+            traits.hashLine = true;
+            traits.slashLine = true;
+            traits.shellHeredoc = true;
+            break;
+        default:
+            break;
+    }
+    return traits;
+}
+
+class LineStateTracker {
+public:
+    struct Info {
+        LineConstruct kind = LineConstruct::Normal;
+        std::uint32_t regionStartLine = 0;
+    };
+
+    // Beyond this many lines the cache is disabled (the analyzer is already in
+    // degraded mode for large files).
+    static constexpr Size kMaxCachedLines = 300000;
+
+    void reset() {
+        states_.assign(1, encodeLineState(LineConstruct::Normal));
+        regionStarts_.assign(1, 0);
+        scannedBytes_ = 0;
+        line_ = 0;
+        kind_ = LineConstruct::Normal;
+        quote_ = '\0';
+        level_ = 0;
+        regionStartLine_ = 0;
+        heredocDelimiter_.clear();
+        rawDelimiter_.clear();
+        finished_ = false;
+    }
+
+    // Scans forward until the state at the beginning of `row` is known.
+    void ensureUpTo(std::string_view text, LanguageId language, Size row) {
+        if (finished_ || row >= kMaxCachedLines) return;
+        if (states_.size() > row) return;
+        const LineStateTraits traits = lineStateTraitsFor(language);
+        Size i = scannedBytes_;
+        const Size size = text.size();
+        while (i < size && states_.size() <= row) {
+            const char c = text[i];
+            if (c == '\n') {
+                ++line_;
+                states_.push_back(encodeLineState(kind_, quote_, level_));
+                regionStarts_.push_back(regionStartLine_);
+                ++i;
+                continue;
+            }
+            if (c == '\r') {
+                ++i;
+                continue;
+            }
+            switch (kind_) {
+                case LineConstruct::BlockComment: {
+                    if (c == '*' && i + 1 < size && text[i + 1] == '/') {
+                        kind_ = LineConstruct::Normal;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                    continue;
+                }
+                case LineConstruct::LuaLongComment:
+                case LineConstruct::LuaLongString: {
+                    if (c == ']') {
+                        Size cursor = i + 1;
+                        Size equals = 0;
+                        while (cursor < size && text[cursor] == '=') {
+                            ++equals;
+                            ++cursor;
+                        }
+                        if (cursor < size && text[cursor] == ']' && equals == level_) {
+                            kind_ = LineConstruct::Normal;
+                            i = cursor + 1;
+                            continue;
+                        }
+                    }
+                    ++i;
+                    continue;
+                }
+                case LineConstruct::TripleString: {
+                    if (c == quote_ && i + 2 < size && text[i + 1] == quote_ && text[i + 2] == quote_) {
+                        kind_ = LineConstruct::Normal;
+                        i += 3;
+                    } else {
+                        ++i;
+                    }
+                    continue;
+                }
+                case LineConstruct::VerbatimString: {
+                    if (c == '"') {
+                        if (i + 1 < size && text[i + 1] == '"') {
+                            i += 2;
+                        } else {
+                            kind_ = LineConstruct::Normal;
+                            ++i;
+                        }
+                    } else {
+                        ++i;
+                    }
+                    continue;
+                }
+                case LineConstruct::TemplateString: {
+                    if (c == '\\' && i + 1 < size) {
+                        i += 2;
+                    } else if (c == '`') {
+                        kind_ = LineConstruct::Normal;
+                        ++i;
+                    } else {
+                        ++i;
+                    }
+                    continue;
+                }
+                case LineConstruct::RawString: {
+                    if (traits.goRaw && c == '`') {
+                        kind_ = LineConstruct::Normal;
+                        ++i;
+                        continue;
+                    }
+                    if (traits.rustRaw && c == '"') {
+                        Size cursor = i + 1;
+                        Size hashes = 0;
+                        while (cursor < size && text[cursor] == '#') {
+                            ++hashes;
+                            ++cursor;
+                        }
+                        if (hashes == level_) {
+                            kind_ = LineConstruct::Normal;
+                            i = cursor;
+                            continue;
+                        }
+                        ++i;
+                        continue;
+                    }
+                    if (traits.cppRaw && c == ')') {
+                        const std::string closing = ")" + rawDelimiter_ + "\"";
+                        if (i + closing.size() <= size && text.compare(i, closing.size(), closing) == 0) {
+                            kind_ = LineConstruct::Normal;
+                            i += closing.size();
+                            continue;
+                        }
+                        ++i;
+                        continue;
+                    }
+                    ++i;
+                    continue;
+                }
+                case LineConstruct::Heredoc: {
+                    const Size eol = text.find('\n', i);
+                    const Size end = eol == std::string_view::npos ? size : eol;
+                    std::string_view body = text.substr(i, end - i);
+                    while (!body.empty() && (body.front() == ' ' || body.front() == '\t')) body.remove_prefix(1);
+                    while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r')) {
+                        body.remove_suffix(1);
+                    }
+                    if (body == heredocDelimiter_) {
+                        heredocDelimiter_.clear();
+                        kind_ = LineConstruct::Normal;
+                        i = end;
+                        continue;
+                    }
+                    i = end == size ? size : end + 1;
+                    if (i > scannedBytes_ && end < size) {
+                        ++line_;
+                        states_.push_back(encodeLineState(kind_, quote_, level_));
+                        regionStarts_.push_back(regionStartLine_);
+                    }
+                    continue;
+                }
+                case LineConstruct::Normal:
+                    break;
+            }
+            // ---- normal code: detect multi-line construct openers ----------
+            const char next = i + 1 < size ? text[i + 1] : '\0';
+            if (traits.blockComment && c == '/' && next == '*') {
+                kind_ = LineConstruct::BlockComment;
+                regionStartLine_ = line_;
+                i += 2;
+                continue;
+            }
+            if (traits.luaComments && c == '-' && next == '-') {
+                if (traits.luaLongBrackets && i + 2 < size && text[i + 2] == '[') {
+                    Size cursor = i + 3;
+                    Size equals = 0;
+                    while (cursor < size && text[cursor] == '=') {
+                        ++equals;
+                        ++cursor;
+                    }
+                    if (cursor < size && text[cursor] == '[') {
+                        kind_ = LineConstruct::LuaLongComment;
+                        level_ = static_cast<std::uint8_t>(std::min<Size>(equals, 32));
+                        regionStartLine_ = line_;
+                        i = cursor + 1;
+                        continue;
+                    }
+                }
+                const Size eol = text.find('\n', i);
+                i = eol == std::string_view::npos ? size : eol;
+                continue;
+            }
+            if (traits.luaLongBrackets && c == '[' && (next == '[' || next == '=')) {
+                Size cursor = i + 1;
+                Size equals = 0;
+                while (cursor < size && text[cursor] == '=') {
+                    ++equals;
+                    ++cursor;
+                }
+                if (cursor < size && text[cursor] == '[') {
+                    kind_ = LineConstruct::LuaLongString;
+                    level_ = static_cast<std::uint8_t>(std::min<Size>(equals, 32));
+                    regionStartLine_ = line_;
+                    i = cursor + 1;
+                    continue;
+                }
+            }
+            if (traits.slashLine && c == '/' && next == '/') {
+                const Size eol = text.find('\n', i);
+                i = eol == std::string_view::npos ? size : eol;
+                continue;
+            }
+            if (traits.hashLine && c == '#') {
+                const Size eol = text.find('\n', i);
+                i = eol == std::string_view::npos ? size : eol;
+                continue;
+            }
+            if (traits.csharpStrings) {
+                const bool atVerbatim = (c == '@' && next == '"') ||
+                                        (c == '@' && next == '$' && i + 2 < size && text[i + 2] == '"') ||
+                                        (c == '$' && next == '@' && i + 2 < size && text[i + 2] == '"');
+                if (atVerbatim) {
+                    kind_ = LineConstruct::VerbatimString;
+                    quote_ = '"';
+                    regionStartLine_ = line_;
+                    i += (c == '@' && next == '"') ? 2 : 3;
+                    continue;
+                }
+                if (c == '$' && i + 3 < size && text[i + 1] == '"' && text[i + 2] == '"' &&
+                    text[i + 3] == '"') {
+                    kind_ = LineConstruct::TripleString;
+                    quote_ = '"';
+                    regionStartLine_ = line_;
+                    i += 4;
+                    continue;
+                }
+            }
+            if ((traits.tripleStrings || traits.csharpStrings) && (c == '"' || c == '\'') &&
+                i + 2 < size && text[i + 1] == c && text[i + 2] == c) {
+                kind_ = LineConstruct::TripleString;
+                quote_ = c;
+                regionStartLine_ = line_;
+                i += 3;
+                continue;
+            }
+            if (traits.jsTemplate && c == '`') {
+                kind_ = LineConstruct::TemplateString;
+                regionStartLine_ = line_;
+                ++i;
+                continue;
+            }
+            if (traits.goRaw && c == '`') {
+                kind_ = LineConstruct::RawString;
+                regionStartLine_ = line_;
+                ++i;
+                continue;
+            }
+            if (traits.rustRaw && c == 'r' && (i == 0 || !isIdentChar(text[i - 1]))) {
+                Size cursor = i + 1;
+                Size hashes = 0;
+                while (cursor < size && text[cursor] == '#') {
+                    ++hashes;
+                    ++cursor;
+                }
+                if (cursor < size && text[cursor] == '"') {
+                    kind_ = LineConstruct::RawString;
+                    level_ = static_cast<std::uint8_t>(std::min<Size>(hashes, 32));
+                    regionStartLine_ = line_;
+                    i = cursor + 1;
+                    continue;
+                }
+            }
+            if (traits.cppRaw && c == 'R' && next == '"' && (i == 0 || !isIdentChar(text[i - 1]))) {
+                const Size open = text.find('(', i + 2);
+                if (open != std::string_view::npos && open - (i + 2) <= 16) {
+                    rawDelimiter_ = std::string(text.substr(i + 2, open - i - 2));
+                    kind_ = LineConstruct::RawString;
+                    regionStartLine_ = line_;
+                    i = open + 1;
+                    continue;
+                }
+            }
+            if (traits.shellHeredoc && c == '<' && next == '<') {
+                Size cursor = i + 2;
+                if (cursor < size && text[cursor] == '-') ++cursor;
+                while (cursor < size && (text[cursor] == ' ' || text[cursor] == '\t')) ++cursor;
+                std::string delimiter;
+                if (cursor < size && (text[cursor] == '\'' || text[cursor] == '"')) {
+                    const char quote = text[cursor];
+                    ++cursor;
+                    const Size start = cursor;
+                    while (cursor < size && text[cursor] != quote && text[cursor] != '\n') ++cursor;
+                    delimiter = std::string(text.substr(start, cursor - start));
+                } else {
+                    const Size start = cursor;
+                    while (cursor < size && (isIdentChar(text[cursor]) || text[cursor] == '-')) ++cursor;
+                    delimiter = std::string(text.substr(start, cursor - start));
+                }
+                if (!delimiter.empty()) {
+                    heredocDelimiter_ = delimiter;
+                    kind_ = LineConstruct::Heredoc;
+                    regionStartLine_ = line_;
+                    const Size eol = text.find('\n', i);
+                    i = eol == std::string_view::npos ? size : eol;
+                    continue;
+                }
+            }
+            if (c == '"' || c == '\'') {
+                // Single-line literal: skip to the closing quote or end of line.
+                const char quote = c;
+                ++i;
+                while (i < size && text[i] != '\n') {
+                    if (text[i] == '\\' && i + 1 < size) {
+                        i += 2;
+                        continue;
+                    }
+                    if (text[i] == quote) {
+                        ++i;
+                        break;
+                    }
+                    ++i;
+                }
+                continue;
+            }
+            ++i;
+        }
+        scannedBytes_ = i;
+        if (i >= size) finished_ = true;
+    }
+
+    bool has(Size row) const { return row < states_.size(); }
+
+    Info at(Size row) const {
+        if (row >= states_.size()) return Info{};
+        return Info{lineStateKind(states_[row]),
+                    row < regionStarts_.size() ? regionStarts_[row] : 0};
+    }
+
+private:
+    std::vector<std::uint64_t> states_;
+    std::vector<std::uint32_t> regionStarts_;
+    Size scannedBytes_ = 0;
+    std::uint32_t line_ = 0;
+    LineConstruct kind_ = LineConstruct::Normal;
+    char quote_ = '\0';
+    std::uint8_t level_ = 0;
+    std::uint32_t regionStartLine_ = 0;
+    std::string heredocDelimiter_;
+    std::string rawDelimiter_;
+    bool finished_ = false;
+};
+
+std::optional<BracketMatch> findBracketMatch(std::string_view text, Size byteOffset, LanguageId language) {    if (text.empty()) return std::nullopt;
     Size candidate = text.size();
     if (byteOffset < text.size() && isBracketChar(text[byteOffset])) {
         candidate = byteOffset;
@@ -559,6 +1171,19 @@ struct DocumentAnalyzer::Impl {
     bool scopesBuilt = false;
     bool foldsBuilt = false;
 
+    // T1.4: 64-bit lexical line-state cache. It lets the viewport slice start at
+    // the line where the currently open multi-line comment/string began, so
+    // scrolling through a 500-line block keeps its colour.
+    LineStateTracker lineStates;
+    std::uint64_t lineStateRevision = 0;
+    bool lineStateRevisionValid = false;
+
+    // T1.5: non-tree-sitter folds/outline/breadcrumbs are built eagerly for
+    // documents small enough to stay inside the frame budget instead of only on
+    // the first UI query (P1 grammars used to leave these empty).
+    std::uint64_t lexicalStructureRevision = 0;
+    bool lexicalStructureValid = false;
+
     bool degraded = false;
     std::string degradationReason;
     bool nestingChecked = false;
@@ -597,6 +1222,11 @@ struct DocumentAnalyzer::Impl {
         fullReload = true;
         fullParsePending = false;
         lastAnalyzedRevision = 0;
+        lineStates.reset();
+        lineStateRevision = 0;
+        lineStateRevisionValid = false;
+        lexicalStructureRevision = 0;
+        lexicalStructureValid = false;
     }
 
     void detectLanguage() {
@@ -652,10 +1282,49 @@ struct DocumentAnalyzer::Impl {
         trackerValid = false;
         scopesBuilt = false;
         foldsBuilt = false;
+        lexicalStructureValid = false;
         tracker.reset();
         result.folds.clear();
         result.outline.clear();
         result.breadcrumbs.clear();
+    }
+
+    // Returns the earliest line whose lexical state differs from "plain code",
+    // i.e. the opening line of the multi-line construct that contains
+    // `firstLine`. `firstLine` itself when the viewport starts in normal code.
+    Size lexicalResumeLine(std::string_view text, Size firstLine) {
+        const std::uint64_t revision = document ? document->revision() : 0;
+        if (!lineStateRevisionValid || lineStateRevision != revision) {
+            lineStates.reset();
+            lineStateRevision = revision;
+            lineStateRevisionValid = true;
+        }
+        lineStates.ensureUpTo(text, language, firstLine);
+        if (!lineStates.has(firstLine)) return firstLine;
+        const LineStateTracker::Info info = lineStates.at(firstLine);
+        if (info.kind == LineConstruct::Normal) return firstLine;
+        constexpr Size kMaxResumeLookback = 5000;
+        Size resume = info.regionStartLine;
+        if (resume > firstLine) resume = firstLine;
+        if (firstLine - resume > kMaxResumeLookback) resume = firstLine - kMaxResumeLookback;
+        return resume;
+    }
+
+    // Eager folds/outline/breadcrumbs for languages whose tree-sitter grammar
+    // does not provide scope queries (C#/Go/Python/JS/TS/Rust/YAML/TOML/...).
+    void ensureLexicalStructure(std::string_view text) {
+        const std::uint64_t revision = document ? document->revision() : 0;
+        if (lexicalStructureValid && lexicalStructureRevision == revision) return;
+        if (text.size() > kEagerStructureBytes) return;
+        tracker.reset();
+        tracker.buildLexical(text, language, /*includeFolds=*/true);
+        trackerValid = true;
+        scopesBuilt = true;
+        foldsBuilt = true;
+        lexicalStructureRevision = revision;
+        lexicalStructureValid = true;
+        result.folds = tracker.folds();
+        result.outline = tracker.outline();
     }
 
     // Materialises the scope index (breadcrumbs/outline). JSON uses the O(n)
@@ -670,12 +1339,20 @@ struct DocumentAnalyzer::Impl {
         if (!tree.valid()) {
             // Non-Tree-sitter languages (C#/Rust/Go/JS/TS/Python/YAML/TOML):
             // lexical brace/indent/section fallback keeps breadcrumbs & outline.
+            if (lastText->size() > kMaxLazyStructureBytes) return false;
             tracker.buildLexical(*lastText, language, /*includeFolds=*/false);
             trackerValid = true;
             scopesBuilt = true;
             return true;
         }
         tracker.build(engine, tree, *lastText, language, /*includeFolds=*/false);
+        if (tracker.scopes().empty() && language != LanguageId::PlainText) {
+            // P1 grammars are now compiled in but carry no scope query/name
+            // mapping for every language, so a valid tree can still produce an
+            // empty outline. Fall back to the lexical structure scanner
+            // (C#/Go/Python/JS/TS/Rust/YAML/TOML, HL-R7-04).
+            tracker.buildLexical(*lastText, language, /*includeFolds=*/false);
+        }
         trackerValid = true;
         scopesBuilt = true;
         return true;
@@ -702,6 +1379,7 @@ struct DocumentAnalyzer::Impl {
         if (isJsonLanguage()) return true;
         if (!tree.valid()) {
             if (!lastText) return false;
+            if (lastText->size() > kMaxLazyStructureBytes) return false;
             tracker.buildLexical(*lastText, language, /*includeFolds=*/true);
             trackerValid = true;
             scopesBuilt = true;
@@ -712,6 +1390,11 @@ struct DocumentAnalyzer::Impl {
         }
         if (!lastText) return false;
         tracker.buildFolds(engine, tree, *lastText, language);
+        if (tracker.folds().empty() && language != LanguageId::PlainText) {
+            // Same fallback as ensureScopes(): a valid tree without a folds
+            // query must not leave the line-number gutter without regions.
+            tracker.buildLexical(*lastText, language, /*includeFolds=*/true);
+        }
         foldsBuilt = true;
         result.folds = tracker.folds();
         return true;
@@ -733,13 +1416,22 @@ struct DocumentAnalyzer::Impl {
     // Two-layer highlight pipeline (W3.2): the lexical state machine provides
     // full coverage (comments/strings/keywords the vendored queries may not
     // cover), then tree-sitter captures are painted on top of the viewport.
-    std::vector<StyledSpan> treeSitterHighlights(std::string_view text, std::string_view viewportSlice,
-                                                 Size firstLine, Size sliceLineCount,
-                                                 std::uint32_t startRow, std::uint32_t endRow) const {
+    // `lexSlice` may start ABOVE the viewport (`lexFirstLine`) so a multi-line
+    // comment/string that opened off-screen keeps its colour (T1.4).
+    std::vector<StyledSpan> treeSitterHighlights(std::string_view text, std::string_view lexSlice,
+                                                 Size lexFirstLine, Size lexLineCount, Size firstLine,
+                                                 Size lastLine, std::uint32_t startRow,
+                                                 std::uint32_t endRow) const {
         std::vector<StyledSpan> base;
-        if (!viewportSlice.empty() && sliceLineCount > 0) {
-            base = HighlightMapper::lexicalHighlights(viewportSlice, language, 0, sliceLineCount - 1);
-            for (StyledSpan& span : base) span.line += firstLine;
+        if (!lexSlice.empty() && lexLineCount > 0) {
+            std::vector<StyledSpan> lexical =
+                HighlightMapper::lexicalHighlights(lexSlice, language, 0, lexLineCount - 1);
+            base.reserve(lexical.size());
+            for (StyledSpan span : lexical) {
+                span.line += lexFirstLine;
+                if (span.line < firstLine || span.line > lastLine) continue;
+                base.push_back(span);
+            }
         }
         std::vector<StyledSpan> treeSpans;
         const std::vector<TsCaptureSpan> captures =
@@ -975,19 +1667,56 @@ struct DocumentAnalyzer::Impl {
         bus->notify(fileKey);
     }
 
-    // Fills the result using the local lexical highlighter only.
-    void applyLexicalAnalysis(std::string_view slice, Size sliceLineCount, Size firstLine, Size sliceStart) {
+    // Fills the result using SyntaxRuleEngine / the local lexical highlighter.
+    // `lexSlice` starts at `lexFirstLine`, which may be above the viewport so a
+    // multi-line comment/string that opened off-screen keeps its colour (T1.4).
+    void applyLexicalAnalysis(std::string_view text, std::string_view lexSlice, Size lexFirstLine,
+                              Size lexLineCount, Size firstLine, Size lastLine) {
         result.treeSitterAvailable = TsEngine::grammarAvailable(language);
         result.degraded = degraded;
         result.degradationReason = degraded ? degradationReason : std::string();
-        result.highlights = HighlightMapper::lexicalHighlights(slice, language, 0, sliceLineCount);
-        for (StyledSpan& span : result.highlights) span.line += firstLine;
-        result.matchingBrackets = viewportBracketPairs(slice, sliceStart, language);
+        result.language = language;
+        result.highlights.clear();
+        bool highlighted = false;
+        if (SyntaxRuleEngine::hasRules(language)) {
+            const Size engineLineCount = lastLine >= firstLine ? lastLine - firstLine + 1 : 0;
+            if (engineLineCount > 0) {
+                result.highlights =
+                    SyntaxRuleEngine::instance().highlight(text, language, firstLine, engineLineCount);
+                highlighted = !result.highlights.empty();
+            }
+        }
+        if (!highlighted && !lexSlice.empty() && lexLineCount > 0) {
+            std::vector<StyledSpan> lexical =
+                HighlightMapper::lexicalHighlights(lexSlice, language, 0, lexLineCount - 1);
+            result.highlights.reserve(lexical.size());
+            for (StyledSpan span : lexical) {
+                span.line += lexFirstLine;
+                if (span.line < firstLine || span.line > lastLine) continue;
+                result.highlights.push_back(span);
+            }
+        }
         result.syntaxDiagnostics.clear();
         result.folds.clear();
         result.outline.clear();
         result.breadcrumbs.clear();
-        result.language = language;
+        if (!degraded && !isJsonLanguage()) {
+            // T1.5: fill folds/outline/breadcrumbs for grammars without scope
+            // queries (C#/Go/Python/JS/TS/Rust/YAML/TOML/...) instead of
+            // returning an empty structure result.
+            ensureLexicalStructure(text);
+            if (lexicalStructureValid) {
+                if (options.enableFolds) result.folds = tracker.folds();
+                if (options.enableBreadcrumbs) {
+                    result.outline = tracker.outline();
+                    const Size caretOffset = document && document->lineCount() > 0
+                                                 ? document->buffer().lineStart(
+                                                       std::min(firstLine, document->lineCount() - 1))
+                                                 : 0;
+                    result.breadcrumbs = tracker.breadcrumbsAt(caretOffset, text);
+                }
+            }
+        }
     }
 
     void applyJsonStructure(std::string_view text, Size firstLine, Size lineCount) {
@@ -1085,6 +1814,22 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
     Size sliceStart = 0;
     const bool hasSlice = state.buildViewportSlice(firstLine, lastLine, slice, sliceStart);
     const Size sliceLineCount = lastLine >= firstLine ? lastLine - firstLine + 1 : 0;
+    // T1.4 / HL-R7-03: if the viewport starts inside a multi-line comment or
+    // string, extend the lexical slice back to the line that opened it so the
+    // segment keeps its colour while scrolling.
+    const Size lexFirstLine = state.lexicalResumeLine(text, firstLine);
+    std::string lexSlice;
+    Size lexSliceStart = 0;
+    Size lexLineCount = sliceLineCount;
+    bool hasLexSlice = hasSlice;
+    if (lexFirstLine == firstLine) {
+        lexSlice = slice;
+        lexSliceStart = sliceStart;
+    } else {
+        hasLexSlice = state.buildViewportSlice(lexFirstLine, lastLine, lexSlice, lexSliceStart);
+        lexLineCount = lastLine >= lexFirstLine ? lastLine - lexFirstLine + 1 : 0;
+    }
+    (void)lexSliceStart;
 
     const auto markDegraded = [&](std::string reason) {
         state.degraded = true;
@@ -1103,15 +1848,16 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
         return state.result;
     };
     const auto applyLexical = [&]() {
+        state.result = AnalysisResult{};
+        state.result.revision = revision;
+        state.result.language = state.language;
+        state.result.treeSitterAvailable = TsEngine::grammarAvailable(state.language);
+        state.result.degraded = state.degraded;
+        state.result.degradationReason = state.degraded ? state.degradationReason : std::string();
+        state.applyLexicalAnalysis(text, hasLexSlice ? std::string_view(lexSlice) : std::string_view(),
+                                   lexFirstLine, lexLineCount, firstLine, lastLine);
         if (hasSlice) {
-            state.applyLexicalAnalysis(slice, sliceLineCount, firstLine, sliceStart);
-        } else {
-            state.result = AnalysisResult{};
-            state.result.revision = revision;
-            state.result.language = state.language;
-            state.result.treeSitterAvailable = TsEngine::grammarAvailable(state.language);
-            state.result.degraded = state.degraded;
-            state.result.degradationReason = state.degradationReason;
+            state.result.matchingBrackets = viewportBracketPairs(slice, sliceStart, state.language);
         }
         if (state.isJsonLanguage()) state.applyJsonStructure(text, firstLine, lineCount);
     };
@@ -1337,9 +2083,9 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
     state.result.treeSitterAvailable = grammar;
     state.result.degraded = false;
     state.result.degradationReason.clear();
-    state.result.highlights =
-        state.treeSitterHighlights(text, hasSlice ? std::string_view(slice) : std::string_view(), firstLine,
-                                   sliceLineCount, queryStartRow, queryEndRow);
+    state.result.highlights = state.treeSitterHighlights(
+        text, hasLexSlice ? std::string_view(lexSlice) : std::string_view(), lexFirstLine, lexLineCount,
+        firstLine, lastLine, queryStartRow, queryEndRow);
     state.result.matchingBrackets =
         hasSlice ? viewportBracketPairs(slice, sliceStart, state.language)
                  : std::vector<std::pair<Size, Size>>{};
@@ -1404,6 +2150,14 @@ std::vector<FoldRegion> DocumentAnalyzer::foldRegions() const {
     if (!impl_->hasResult) const_cast<DocumentAnalyzer*>(this)->analyze();
     if (!impl_->ensureFolds()) return {};
     return impl_->result.folds;
+}
+
+std::optional<FoldRegion> DocumentAnalyzer::foldRegionAt(Size startLine) const {
+    const std::vector<FoldRegion> regions = foldRegions();
+    for (const FoldRegion& region : regions) {
+        if (region.startLine == startLine) return region;
+    }
+    return std::nullopt;
 }
 
 bool DocumentAnalyzer::degraded() const { return impl_->degraded; }

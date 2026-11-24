@@ -256,6 +256,20 @@ bool ThemedPopupMenu::openPopup(HWND owner, std::vector<ThemedMenuItem> items,
     }
     const int preference = kDwmWindowCornerRound;
     ::DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPreference, &preference, sizeof(preference));
+    // v1.2.0: the popup's own window can report a different effective DPI than
+    // its owner (DPI-virtualized owner / mixed-monitor layout). Rendering the
+    // content with the popup DPI while sizing with the owner DPI clipped the
+    // last menu rows (e.g. 转到定义 / 预览定义 / 查找所有引用). Measure the
+    // height against the popup's own DPI so every row stays reachable.
+    const UINT popupDpi = ::GetDpiForWindow(hwnd_);
+    if (popupDpi != 0 && popupDpi != dpi_) {
+        dpi_ = popupDpi;
+        const float popupScale = static_cast<float>(dpi_) / 96.0f;
+        const int correctedHeightPx =
+            static_cast<int>(std::lround(heightDip_ * popupScale));
+        originPx_ = screenAnchor;
+        if (alignBottom) originPx_.y = screenAnchor.y - correctedHeightPx;
+    }
     layoutWindow();
     return true;
 }

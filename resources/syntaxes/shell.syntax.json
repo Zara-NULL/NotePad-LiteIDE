@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "languageId": "shell",
+  "name": "Shell",
+  "extensions": [
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".ksh",
+    ".profile",
+    ".bashrc"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "#"
+  ],
+  "blockComment": [],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "",
+      "multiline": true
+    }
+  ],
+  "interpolations": [
+    {
+      "start": "${",
+      "end": "}"
+    },
+    {
+      "start": "$(",
+      "end": ")"
+    },
+    {
+      "start": "$",
+      "end": "",
+      "requireIdentifier": true
+    }
+  ],
+  "keywords": [
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "for",
+    "while",
+    "until",
+    "do",
+    "done",
+    "case",
+    "esac",
+    "in",
+    "function",
+    "select",
+    "time",
+    "coproc",
+    "break",
+    "continue",
+    "return",
+    "exit"
+  ],
+  "keywordGroups": [
+    {
+      "style": "function",
+      "words": [
+        "alias",
+        "bg",
+        "bind",
+        "builtin",
+        "caller",
+        "cd",
+        "command",
+        "compgen",
+        "complete",
+        "declare",
+        "dirs",
+        "disown",
+        "echo",
+        "enable",
+        "eval",
+        "exec",
+        "export",
+        "false",
+        "fc",
+        "fg",
+        "getopts",
+        "hash",
+        "help",
+        "history",
+        "jobs",
+        "kill",
+        "let",
+        "local",
+        "logout",
+        "mapfile",
+        "popd",
+        "printf",
+        "pushd",
+        "pwd",
+        "read",
+        "readarray",
+        "readonly",
+        "set",
+        "shift",
+        "shopt",
+        "source",
+        "suspend",
+        "test",
+        "times",
+        "trap",
+        "true",
+        "type",
+        "typeset",
+        "ulimit",
+        "umask",
+        "unalias",
+        "unset",
+        "wait",
+        "printf",
+        "read",
+        "printenv"
+      ]
+    },
+    {
+      "style": "type",
+      "words": [
+        "awk",
+        "sed",
+        "grep",
+        "egrep",
+        "find",
+        "xargs",
+        "cut",
+        "sort",
+        "uniq",
+        "head",
+        "tail",
+        "wc",
+        "tr",
+        "tee",
+        "chmod",
+        "chown",
+        "cp",
+        "mv",
+        "rm",
+        "mkdir",
+        "rmdir",
+        "touch",
+        "ln",
+        "ls",
+        "cat",
+        "ps",
+        "kill"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false,
+  "heredoc": {
+    "startRegex": "<<-?\\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?",
+    "endRegex": "^\\s*\\1\\s*$",
+    "style": "string"
+  }
+}

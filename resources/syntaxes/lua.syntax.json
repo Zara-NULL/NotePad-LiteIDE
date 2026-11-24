@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "languageId": "lua",
+  "name": "Lua",
+  "extensions": [
+    ".lua",
+    ".rockspec"
+  ],
+  "caseInsensitive": false,
+  "lineComment": [
+    "--"
+  ],
+  "blockComment": [
+    {
+      "start": "--[[",
+      "end": "]]"
+    }
+  ],
+  "strings": [
+    {
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "'",
+      "end": "'",
+      "escape": "\\",
+      "multiline": false
+    },
+    {
+      "start": "[[",
+      "end": "]]",
+      "escape": "",
+      "multiline": true
+    },
+    {
+      "start": "[=[",
+      "end": "]=]",
+      "escape": "",
+      "multiline": true
+    }
+  ],
+  "interpolations": [],
+  "keywords": [
+    "and",
+    "break",
+    "do",
+    "else",
+    "elseif",
+    "end",
+    "false",
+    "for",
+    "function",
+    "goto",
+    "if",
+    "in",
+    "local",
+    "nil",
+    "not",
+    "or",
+    "repeat",
+    "return",
+    "then",
+    "true",
+    "until",
+    "while"
+  ],
+  "keywordGroups": [
+    {
+      "style": "function",
+      "words": [
+        "print",
+        "pairs",
+        "ipairs",
+        "next",
+        "type",
+        "tostring",
+        "tonumber",
+        "pcall",
+        "xpcall",
+        "error",
+        "assert",
+        "rawget",
+        "rawset",
+        "rawequal",
+        "rawlen",
+        "select",
+        "setmetatable",
+        "getmetatable",
+        "require",
+        "dofile",
+        "load",
+        "loadstring",
+        "collectgarbage",
+        "string",
+        "table",
+        "math",
+        "io",
+        "os",
+        "coroutine",
+        "utf8",
+        "bit32",
+        "debug"
+      ]
+    },
+    {
+      "style": "constant",
+      "words": [
+        "true",
+        "false",
+        "nil",
+        "_G",
+        "_VERSION"
+      ]
+    }
+  ],
+  "numbers": true,
+  "decoratorPrefix": "",
+  "sectionRules": [],
+  "keyStyle": "property",
+  "nestedBlocks": false
+}

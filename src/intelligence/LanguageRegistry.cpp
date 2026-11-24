@@ -38,6 +38,16 @@ constexpr std::array<LanguageEntry, kLanguageCount> kLanguages = {{
     {{LanguageId::CMake, "CMake", "cmake", true, false}, "cmake"},
     {{LanguageId::PowerShell, "PowerShell", "powershell", true, false}, "powershell"},
     {{LanguageId::Batch, "Batch", "batch", true, false}, "batch"},
+#if defined(NPIDE_HAS_P1_GRAMMARS)
+    {{LanguageId::Rust, "Rust", "rust", true, false}, "rust"},
+    {{LanguageId::Go, "Go", "go", true, false}, "go"},
+    {{LanguageId::CSharp, "C#", "csharp", true, false}, "csharp"},
+    {{LanguageId::JavaScript, "JavaScript", "javascript", true, false}, "javascript"},
+    {{LanguageId::TypeScript, "TypeScript", "typescript", true, false}, "typescript"},
+    {{LanguageId::Yaml, "YAML", "yaml", true, false}, "yaml"},
+    {{LanguageId::Toml, "TOML", "toml", true, false}, "toml"},
+    {{LanguageId::Python, "Python", "python", true, false}, "python"},
+#else
     {{LanguageId::Rust, "Rust", "rust", false, false}, nullptr},
     {{LanguageId::Go, "Go", "go", false, false}, nullptr},
     {{LanguageId::CSharp, "C#", "csharp", false, false}, nullptr},
@@ -46,6 +56,20 @@ constexpr std::array<LanguageEntry, kLanguageCount> kLanguages = {{
     {{LanguageId::Yaml, "YAML", "yaml", false, false}, nullptr},
     {{LanguageId::Toml, "TOML", "toml", false, false}, nullptr},
     {{LanguageId::Python, "Python", "python", false, false}, nullptr},
+#endif
+#if defined(NPIDE_HAS_P1_GRAMMARS)
+    {{LanguageId::Shell, "Shell", "shell", true, false}, "bash"},
+#else
+    {{LanguageId::Shell, "Shell", "shell", false, false}, nullptr},
+#endif
+    {{LanguageId::Sql, "SQL", "sql", false, false}, nullptr},
+    {{LanguageId::Html, "HTML", "html", false, false}, nullptr},
+    {{LanguageId::Xml, "XML", "xml", false, false}, nullptr},
+    {{LanguageId::Css, "CSS", "css", false, false}, nullptr},
+    {{LanguageId::Java, "Java", "java", false, false}, nullptr},
+    {{LanguageId::Ini, "INI", "ini", false, false}, nullptr},
+    {{LanguageId::Makefile, "Makefile", "makefile", false, false}, nullptr},
+    {{LanguageId::Dockerfile, "Dockerfile", "dockerfile", false, false}, nullptr},
 }};
 
 static_assert(kLanguages.size() == kLanguageCount, "language table out of sync");
@@ -195,10 +219,64 @@ constexpr const char* kRustKeywords[] = {
 };
 
 constexpr const char* kGoKeywords[] = {
-    "break",  "case",   "chan",     "const",  "continue", "default", "defer",
-    "else",   "fallthrough", "for", "func",   "go",       "goto",    "if",
-    "import", "interface", "map",   "package", "range",   "return",  "select",
-    "struct", "switch", "type",     "var",
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
+    "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range",
+    "return", "select", "struct", "switch", "type", "var",
+    "append", "cap", "close", "complex", "copy", "delete", "imag", "len", "make", "new",
+    "panic", "print", "println", "real", "recover",
+    "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64",
+    "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16",
+    "uint32", "uint64", "uintptr", "any", "true", "false", "nil", "iota",
+};
+
+constexpr const char* kShellKeywords[] = {
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+    "esac", "function", "select", "time", "coproc", "in", "local", "export", "readonly",
+    "declare", "typeset", "unset", "return", "exit", "break", "continue", "shift", "source",
+    "eval", "exec", "trap", "set", "alias", "unalias", "read", "printf", "echo",
+};
+
+constexpr const char* kSqlKeywords[] = {
+    "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS",
+    "ON", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "INSERT", "INTO", "VALUES",
+    "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "VIEW", "INDEX", "ALTER", "DROP", "AND",
+    "OR", "NOT", "NULL", "IS", "IN", "AS", "DISTINCT", "UNION", "ALL", "CASE", "WHEN",
+    "THEN", "ELSE", "END", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "BEGIN", "COMMIT",
+    "ROLLBACK", "WITH", "EXISTS", "BETWEEN", "LIKE", "COUNT", "SUM", "AVG", "MIN", "MAX",
+};
+
+constexpr const char* kHtmlKeywords[] = {
+    "html", "head", "body", "div", "span", "script", "style", "link", "meta", "title",
+    "class", "id", "href", "src", "type", "rel", "name", "content", "section", "article",
+    "header", "footer", "nav", "main", "form", "input", "button", "label", "table", "tr",
+    "td", "th", "ul", "ol", "li", "a", "img", "br", "hr", "template", "slot",
+};
+
+constexpr const char* kCssKeywords[] = {
+    "media", "import", "keyframes", "font-face", "supports", "from", "to", "important",
+};
+
+constexpr const char* kJavaKeywords[] = {
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+    "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
+    "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int",
+    "interface", "long", "native", "new", "package", "private", "protected", "public",
+    "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this",
+    "throw", "throws", "transient", "try", "void", "volatile", "while", "var", "record",
+    "sealed", "permits", "yield",
+};
+
+constexpr const char* kIniKeywords[] = {"true", "false", "on", "off", "yes", "no", "null"};
+
+constexpr const char* kMakefileKeywords[] = {
+    "include", "define", "endef", "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif",
+    "override", "export", "unexport", "vpath",
+};
+
+constexpr const char* kDockerfileKeywords[] = {
+    "FROM", "RUN", "CMD", "LABEL", "MAINTAINER", "EXPOSE", "ENV", "ADD", "COPY",
+    "ENTRYPOINT", "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL",
+    "HEALTHCHECK", "SHELL",
 };
 
 constexpr const char* kCSharpKeywords[] = {
@@ -296,6 +374,24 @@ KeywordTable tableFor(LanguageId id) {
             return make(kTomlKeywords, std::size(kTomlKeywords));
         case LanguageId::Python:
             return make(kPythonKeywords, std::size(kPythonKeywords));
+        case LanguageId::Shell:
+            return make(kShellKeywords, std::size(kShellKeywords));
+        case LanguageId::Sql:
+            return make(kSqlKeywords, std::size(kSqlKeywords));
+        case LanguageId::Html:
+            return make(kHtmlKeywords, std::size(kHtmlKeywords));
+        case LanguageId::Xml:
+            return make(nullptr, 0);
+        case LanguageId::Css:
+            return make(kCssKeywords, std::size(kCssKeywords));
+        case LanguageId::Java:
+            return make(kJavaKeywords, std::size(kJavaKeywords));
+        case LanguageId::Ini:
+            return make(kIniKeywords, std::size(kIniKeywords));
+        case LanguageId::Makefile:
+            return make(kMakefileKeywords, std::size(kMakefileKeywords));
+        case LanguageId::Dockerfile:
+            return make(kDockerfileKeywords, std::size(kDockerfileKeywords));
         case LanguageId::Batch:
             return make(kBatchKeywords, std::size(kBatchKeywords));
         case LanguageId::Markdown:

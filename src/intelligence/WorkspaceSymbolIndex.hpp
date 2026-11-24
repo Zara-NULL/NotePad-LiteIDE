@@ -16,12 +16,20 @@
 
 namespace npide {
 
+// One indexed symbol. Definitions carry `declaration == true`; reference hits
+// carry `kind == "reference"` together with the read/write kind and the
+// receiver/namespace qualifier observed at the call site (v1.2.0 T2.4).
 struct SymbolRecord {
     std::string name;
-    std::string kind;      // function/class/struct/enum/macro/table-field/variable
+    std::string kind;      // function/class/struct/enum/macro/type/variable/
+                           // field/parameter/method/enum-member/namespace/
+                           // module/table-field/property/reference
     std::string file;
     Range range;
-    std::string container; // enclosing scope label, may be empty
+    std::string container;  // enclosing scope label, may be empty
+    std::string qualifier;  // reference receiver/namespace: "M", "ns", "self", "obj"
+    bool writeAccess = false;  // reference appears on the assignment LHS / ++ / --
+    bool declaration = true;   // false for pure reference occurrences
 };
 
 class WorkspaceSymbolIndex {
@@ -46,6 +54,14 @@ public:
     void updateFile(const std::filesystem::path& file, std::string_view text,
                     LanguageId language);
 
+    // T0.3 / T2.4: files the active document depends on (#include / import /
+    // require). Records living in these files are ranked first so F12 /
+    // Shift+F12 / completion prefer the project's own headers and modules.
+    void setPreferredFiles(std::vector<std::string> files);
+    std::size_t preferredFileCount() const;
+
+    // Qualifier-aware lookup: "Game:start", "ns::fn" and "obj.field" are
+    // resolved against the stored container when the plain name is ambiguous.
     std::vector<SymbolRecord> findDefinitions(std::string_view name) const;
     std::vector<SymbolRecord> findReferences(std::string_view name) const;
     std::vector<SymbolRecord> search(std::string_view query,

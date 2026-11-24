@@ -3,6 +3,7 @@
 // symbols + language keywords + built-in snippets, fuzzy filtered and ranked.
 #include "intelligence/CompletionEngine.hpp"
 
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,161 @@ bool isAllUpper(std::string_view word) {
         if (c >= 'A' && c <= 'Z') sawLetter = true;
     }
     return sawLetter;
+}
+
+// Blanks out comments and string literals (same byte length, newlines kept) so
+// the identifier scan never suggests words from comments, strings or #include
+// paths and never mistakes them for references (XREF-R7-02 / T2.3).
+std::string sanitizeForCompletion(std::string_view text, LanguageId language) {
+    const bool slashLine = language != LanguageId::Python && language != LanguageId::Yaml &&
+                           language != LanguageId::Toml && language != LanguageId::CMake &&
+                           language != LanguageId::Markdown && language != LanguageId::Batch &&
+                           language != LanguageId::Lua && language != LanguageId::PlainText;
+    const bool cBlock = slashLine;
+    const bool hashLine = language == LanguageId::Python || language == LanguageId::Yaml ||
+                          language == LanguageId::Toml || language == LanguageId::CMake ||
+                          language == LanguageId::Markdown || language == LanguageId::PowerShell ||
+                          language == LanguageId::Shell;
+    const bool luaComments = language == LanguageId::Lua;
+    const bool backtickLiterals = language == LanguageId::JavaScript || language == LanguageId::TypeScript ||
+                                  language == LanguageId::Go;
+    const bool tripleStrings = language == LanguageId::Python || language == LanguageId::Toml ||
+                               language == LanguageId::CSharp;
+    std::string sanitized(text);
+    const auto blank = [&sanitized](std::size_t start, std::size_t end) {
+        const std::size_t limit = std::min(end, sanitized.size());
+        for (std::size_t i = start; i < limit; ++i) {
+            if (sanitized[i] != '\n' && sanitized[i] != '\r') sanitized[i] = ' ';
+        }
+    };
+    const auto singleLine = [&text](std::size_t start, char quote) {
+        std::size_t i = start + 1;
+        while (i < text.size()) {
+            if (text[i] == '\\' && i + 1 < text.size()) {
+                i += 2;
+                continue;
+            }
+            if (text[i] == quote) return i + 1;
+            if (text[i] == '\n') return i;
+            ++i;
+        }
+        return text.size();
+    };
+    const auto tripleLine = [&text](std::size_t start, char quote) {
+        std::size_t i = start + 3;
+        while (i + 2 < text.size()) {
+            if (text[i] == '\\' && i + 1 < text.size()) {
+                i += 2;
+                continue;
+            }
+            if (text[i] == quote && text[i + 1] == quote && text[i + 2] == quote) return i + 3;
+            ++i;
+        }
+        return text.size();
+    };
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const char c = text[i];
+        if (luaComments && c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            if (i + 2 < text.size() && text[i + 2] == '[') {
+                const std::size_t close = text.find("]]", i + 3);
+                const std::size_t end = close == std::string_view::npos ? text.size() : close + 2;
+                blank(i, end);
+                i = end;
+            } else {
+                const std::size_t eol = text.find('\n', i);
+                const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+                blank(i, end);
+                i = end;
+            }
+            continue;
+        }
+        if (slashLine && c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            const std::size_t eol = text.find('\n', i);
+            const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+            blank(i, end);
+            i = end;
+            continue;
+        }
+        if (cBlock && c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            const std::size_t close = text.find("*/", i + 2);
+            const std::size_t end = close == std::string_view::npos ? text.size() : close + 2;
+            blank(i, end);
+            i = end;
+            continue;
+        }
+        if (hashLine && c == '#') {
+            const std::size_t eol = text.find('\n', i);
+            const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
+            blank(i, end);
+            i = end;
+            continue;
+        }
+        if ((c == '"' || c == '\'') && tripleStrings && i + 2 < text.size() && text[i + 1] == c &&
+            text[i + 2] == c) {
+            const std::size_t end = tripleLine(i, c);
+            blank(i, end);
+            i = end;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            const std::size_t end = singleLine(i, c);
+            blank(i, end);
+            i = end;
+            continue;
+        }
+        if (c == '`' && backtickLiterals) {
+            std::size_t j = i + 1;
+            while (j < text.size()) {
+                if (text[j] == '\\' && j + 1 < text.size()) {
+                    j += 2;
+                    continue;
+                }
+                if (text[j] == '`') {
+                    ++j;
+                    break;
+                }
+                ++j;
+            }
+            blank(i, j);
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    return sanitized;
+}
+
+// True when the caret sits directly after `.` / `->` / `::` / `:` (member or
+// qualified access) and returns the receiver identifier before it.
+std::string receiverBeforeCaret(std::string_view text, Size caretOffset, Size prefixLength) {
+    std::size_t cursor = caretOffset >= prefixLength ? caretOffset - prefixLength : 0;
+    while (cursor > 0 && (text[cursor - 1] == ' ' || text[cursor - 1] == '\t')) --cursor;
+    if (cursor == 0) return {};
+    std::size_t operatorStart = cursor;
+    if (text[cursor - 1] == ':') {
+        if (cursor >= 2 && text[cursor - 2] == ':') {
+            operatorStart = cursor - 2;
+        } else {
+            operatorStart = cursor - 1;
+        }
+    } else if (text[cursor - 1] == '>') {
+        if (cursor >= 2 && text[cursor - 2] == '-') {
+            operatorStart = cursor - 2;
+        } else {
+            return {};
+        }
+    } else if (text[cursor - 1] == '.') {
+        operatorStart = cursor - 1;
+    } else {
+        return {};
+    }
+    std::size_t end = operatorStart;
+    while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+    std::size_t start = end;
+    while (start > 0 && isIdentChar(text[start - 1])) --start;
+    if (start == end) return {};
+    return std::string(text.substr(start, end - start));
 }
 
 const char* sourceRank(std::string_view source) {
@@ -189,43 +345,59 @@ std::vector<CompletionItem> CompletionEngine::complete(std::string_view text, La
         mergeCandidate(std::move(item));
     }
 
-    // ---- current file identifiers (lexical scan, de-duplicated) ------------
+    // ---- member / qualified access context --------------------------------
+    const std::string receiver = receiverBeforeCaret(text, caretOffset, prefix.size());
+    const bool memberAccess = !receiver.empty();
+
+    // ---- current file identifiers (full-text lexical scan) -----------------
     {
         std::unordered_map<std::string, int> counts;
-        counts.reserve(256);
-        const Size limit = std::min(caretOffset, text.size());
+        counts.reserve(512);
+        const std::string sanitized = sanitizeForCompletion(text, language);
+        const Size caret = std::min(caretOffset, text.size());
+        const Size caretWordStart = caret >= prefix.size() ? caret - prefix.size() : 0;
         Size i = 0;
-        while (i < limit) {
-            const char c = text[i];
+        while (i < sanitized.size()) {
+            const char c = sanitized[i];
             if (!isIdentStart(c)) {
                 ++i;
                 continue;
             }
             const Size start = i;
             ++i;
-            while (i < limit && isIdentChar(text[i])) ++i;
+            while (i < sanitized.size() && isIdentChar(sanitized[i])) ++i;
             if (i - start < 2) continue;
-            const std::string_view word = text.substr(start, i - start);
+            // Skip the half-typed word at the caret itself.
+            if (start == caretWordStart) continue;
+            const std::string_view word(sanitized.data() + start, i - start);
             if (langdata::isKeyword(language, word)) continue;
-            const Size cursor = i;
+            const Size afterWord = i;
             const auto found = counts.find(std::string(word));
             if (found != counts.end()) {
                 ++found->second;
                 continue;
             }
-            if (counts.size() >= 4000) continue;
+            if (counts.size() >= 6000) continue;
             int weight = 600;
-            char kindChar = 'v';
-            if (cursor < text.size() && text[cursor] == '(') kindChar = 'f';
-            if (isAllUpper(word)) kindChar = 'c';
+            CompletionKind itemKind = CompletionKind::Variable;
+            std::string detail = "当前文件标识符";
+            Size probe = afterWord;
+            while (probe < text.size() && (text[probe] == ' ' || text[probe] == '\t')) ++probe;
+            if (probe < text.size() && text[probe] == '(') {
+                itemKind = CompletionKind::Function;
+                detail = "当前文件函数";
+            } else if (isAllUpper(word)) {
+                itemKind = CompletionKind::Constant;
+                detail = "当前文件常量";
+            }
+            if (memberAccess) weight += 20;
             counts.emplace(std::string(word), 1);
             CompletionItem item;
             item.label = std::string(word);
             item.insertText = std::string(word);
             item.filterText = std::string(word);
-            item.kind = kindChar == 'f' ? CompletionKind::Function
-                                        : (kindChar == 'c' ? CompletionKind::Constant : CompletionKind::Variable);
-            item.detail = kindChar == 'f' ? "当前文件函数" : "当前文件标识符";
+            item.kind = itemKind;
+            item.detail = detail;
             item.score = weight;
             item.source = "local";
             mergeCandidate(std::move(item));
@@ -248,12 +420,38 @@ std::vector<CompletionItem> CompletionEngine::complete(std::string_view text, La
             item.insertText = symbol.name;
             item.filterText = symbol.name;
             item.detail = symbol.kind + (symbol.container.empty() ? std::string() : (" · " + symbol.container));
-            item.kind = symbol.kind == "function" || symbol.kind == "method"
-                            ? CompletionKind::Function
-                            : (symbol.kind == "class" ? CompletionKind::Class
-                                                      : (symbol.kind == "struct" ? CompletionKind::Struct
-                                                                                 : CompletionKind::Variable));
+            if (symbol.kind == "function" || symbol.kind == "method") {
+                item.kind = CompletionKind::Function;
+            } else if (symbol.kind == "class") {
+                item.kind = CompletionKind::Class;
+            } else if (symbol.kind == "struct" || symbol.kind == "union") {
+                item.kind = CompletionKind::Struct;
+            } else if (symbol.kind == "enum") {
+                item.kind = CompletionKind::Enum;
+            } else if (symbol.kind == "enum-member") {
+                item.kind = CompletionKind::EnumMember;
+            } else if (symbol.kind == "macro") {
+                item.kind = CompletionKind::Macro;
+            } else if (symbol.kind == "type") {
+                item.kind = CompletionKind::Class;
+            } else if (symbol.kind == "field" || symbol.kind == "property") {
+                item.kind = CompletionKind::Property;
+            } else if (symbol.kind == "module" || symbol.kind == "namespace") {
+                item.kind = CompletionKind::Module;
+            } else {
+                item.kind = CompletionKind::Variable;
+            }
             item.score = 700;
+            if (memberAccess) {
+                // Prefer members of the receiver (`obj.` / `ptr->` / `ns::`).
+                if (symbol.container.size() >= receiver.size() &&
+                    symbol.container.compare(symbol.container.size() - receiver.size(), receiver.size(),
+                                             receiver) == 0) {
+                    item.score += 900;
+                } else if (symbol.container.empty()) {
+                    item.score -= 100;
+                }
+            }
             item.source = "workspace";
             mergeCandidate(std::move(item));
         }
