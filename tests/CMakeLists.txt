@@ -64,6 +64,18 @@ npide_test_exe(npide_test_intel
     PATTERNS "${NPIDE_TEST_DIR}/unit/intel_*.cpp"
     LIBS npide_core npide_security npide_platform npide_editor npide_intel)
 
+# v1.3.0 (SR-17 / RAC-51): compressed grammar-table pipeline. Kept as its own
+# binary so first-use inflate latency is measured in a fresh process where no
+# grammar has been requested yet.
+npide_test_exe(npide_test_tables
+    PATTERNS "${NPIDE_TEST_DIR}/tables/*.cpp"
+    LIBS npide_core npide_security npide_platform npide_editor npide_intel)
+if(TARGET npide_test_tables AND NPIDE_GRAMMAR_COMPRESS)
+    # The lazy-inflate assertions only hold for the compressed pipeline; a
+    # -DNPIDE_GRAMMAR_COMPRESS=OFF build embeds the tables directly.
+    target_compile_definitions(npide_test_tables PRIVATE NPIDE_GRAMMAR_TABLES_COMPRESSED=1)
+endif()
+
 npide_test_exe(npide_test_toolchain
     PATTERNS "${NPIDE_TEST_DIR}/unit/toolchain_*.cpp"
     LIBS npide_core npide_security npide_platform npide_toolchain)

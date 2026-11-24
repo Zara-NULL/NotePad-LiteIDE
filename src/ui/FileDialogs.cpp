@@ -229,30 +229,6 @@ void ShowAboutCard(HWND owner, std::string_view version) {
     ModalCard::show(owner, spec);
 }
 
-void ShowShortcutsCard(HWND owner,
-                       const std::vector<std::pair<std::string, std::string>>& rows) {
-    ModalCardSpec spec = BaseSpec("键盘快捷方式");
-    spec.width = 560.0f;
-    spec.maxLines = 200;
-    spec.footerHint = "Esc 关闭";
-    spec.lines.push_back({"常用快捷键", ModalLineStyle::Heading});
-    char buffer[512]{};
-    std::size_t added = 0;
-    for (const auto& [shortcut, command] : rows) {
-        if (shortcut.empty()) continue;
-        std::snprintf(buffer, sizeof(buffer), "%-26s %s", shortcut.c_str(), command.c_str());
-        spec.lines.push_back({buffer, ModalLineStyle::Mono});
-        if (++added >= 36) {
-            spec.lines.push_back({"…（其余快捷键省略）", ModalLineStyle::Muted});
-            break;
-        }
-    }
-    spec.lines.push_back({"Ctrl+滚轮 缩放编辑器，F11 专注模式，Ctrl+B 文件树，Ctrl+J 输出面板。",
-                          ModalLineStyle::Muted});
-    spec.buttons = {{0, "关闭", false, true, false}};
-    ModalCard::show(owner, spec);
-}
-
 bool ShowQuickFixPreviewCard(HWND owner, std::string_view fixTitle,
                              const std::vector<QuickFixDiffLine>& lines) {
     ModalCardSpec spec = BaseSpec("差异预览 — 确认应用此修复？");

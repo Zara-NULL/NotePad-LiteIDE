@@ -61,6 +61,24 @@ echo "== generator : $NPIDE_CMAKE_GENERATOR"
 echo "== cmake     : $CMAKE"
 echo "== cmake ver : $("$CMAKE" --version | head -1)"
 
+# v1.3.0 (SR-17 / SIZE-R8-01): the Tree-sitter parse tables are compressed at
+# build time and lazily inflated at runtime, which needs a Python 3 interpreter
+# (core Python only, no third-party modules). Honour $NPIDE_PYTHON when set.
+if [ -z "${NPIDE_PYTHON:-}" ]; then
+    for candidate in python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            NPIDE_PYTHON="$(command -v "$candidate")"
+            break
+        fi
+    done
+fi
+if [ -n "${NPIDE_PYTHON:-}" ]; then
+    echo "== python    : $NPIDE_PYTHON"
+    export NPIDE_PYTHON
+else
+    echo "== python    : (not found; configure will need -DNPIDE_PYTHON=... or -DNPIDE_GRAMMAR_COMPRESS=OFF)"
+fi
+
 MODE="${1:-debug}"
 RUN_TESTS=1
 for arg in "$@"; do
@@ -77,7 +95,7 @@ case "$MODE" in
 esac
 
 echo "== configure ($PRESET)"
-"$CMAKE" --preset "$PRESET" -G "$NPIDE_CMAKE_GENERATOR"
+"$CMAKE" --preset "$PRESET" -G "$NPIDE_CMAKE_GENERATOR" ${NPIDE_PYTHON:+-DNPIDE_PYTHON="$NPIDE_PYTHON"}
 
 echo "== build ($CONFIG)"
 "$CMAKE" --build "$BUILD_DIR" --config "$CONFIG" --parallel

@@ -16,6 +16,12 @@
 
 namespace npide {
 
+// T2.7 / BR-65: blanks out comments and string literals (same byte length,
+// line breaks preserved) using the shared language-aware lexer. The completion
+// engine and the reference scan both consume this so a word inside a comment or
+// a literal can never become a completion candidate / reference.
+std::string BlankCommentsAndStrings(std::string_view text, LanguageId language);
+
 // One indexed symbol. Definitions carry `declaration == true`; reference hits
 // carry `kind == "reference"` together with the read/write kind and the
 // receiver/namespace qualifier observed at the call site (v1.2.0 T2.4).

@@ -220,3 +220,47 @@ ASan 全量回归曾报 `container-overflow`（`LspProtocol.cpp:191 jsonBody.ass
 ### 9.3 已知测试噪声（非本次整改引入）
 
 - mock LSP 用例（`intel_lsp_client.cpp`）在宿主机持续高负载（并行 MSVC 构建等）时，偶发 `publishDiagnostics`/completion 回调超过 20 s 等待而失败；单跑与空闲时全绿。该现象在 v1.0.0 已有（回调等待已从 5 s 提高到 20 s），属测试时序噪声，不代表 LSP 协议实现错误；最终发布门禁建议在无并行构建时执行。
+
+## 10 v1.3.0 增补：Windows 多语言探测、参数隔离与 npm shim 安全拉起（八次审查 `SR-18`）
+
+### 10.1 探测顺序（`LspManager::probeExecutableIn`）
+
+- 统一探针：对候选名依次尝试裸名（仅接受真实 PE）、`name.exe`、`name.cmd`；PATH、`ProgramFiles`、
+  Visual Studio 安装目录、npm 全局前缀、`dotnet tools`、WindowsApps 与 `resources/lsp/servers.json`
+  声明的路径全部走同一探针。修复了 Windows 下 `pyright-langserver`/`gopls`/`csharp-ls`/
+  `typescript-language-server`/`bash-language-server` 探测失败（真实缺口是 manifest 裸名解析与顺序，
+  **并非** `.exe/.cmd` 枚举缺失——报告单此处与代码不符，已在整改报告中如实标注）。
+
+### 10.2 参数保真与初始化选项隔离
+
+- `LspServerConfig::hasExplicitArgs`：配置显式写了 `"args": []` 时不再被语言默认 `-lsp` / `--stdio` 覆写
+  （`csharp-ls`、`pylsp` 曾因此传错参数）。
+- `initializationOptionsJsonFor()` 只对 C/C++ 下发 clangd `fallbackFlags`（`-std=c++20`/`-I...`），
+  其余语言发送 `{}`。
+
+### 10.3 握手时序与语义令牌
+
+- `LspClient` 严格按 `initialize → initialized → workspace/didChangeConfiguration → flushPendingOpens
+  （循环至空）→ docsMutex 内置 Ready → 回调` 推进；修复了“先置 Ready 再发 initialized/didOpen”的竞态。
+- `initialize` 能力声明补齐 LSP 3.17 标准 **23 个 tokenTypes + 10 个 tokenModifiers**（此前为空数组，
+  服务端因此不返回语义令牌）。
+
+### 10.4 npm `.cmd` shim → `node.exe` 直启（不触碰 `cmd.exe`）
+
+- Windows 上 npm 安装的 LSP（pyright / typescript-language-server / bash-language-server）落地为
+  `*.cmd` 批处理 shim，而 `ProcessRunner` 按 `RED-05` 禁止 `cmd.exe`/`ShellExecute`。
+  `LspManager::ResolveBatchShim(shimPath)` 于是做**静态解析**：读取 ≤64 KB shim（UTF-8→GBK→原字节尽力解码），
+  只取“引号包裹且以 `.js/.mjs/.cjs` 结尾的唯一现存入口”（支持 `%dp0%`/`%~dp0`/绝对路径；忽略 `%*`、
+  IF/ELSE/SETLOCAL/title/`SET PATHEXT`、跳过 `REM`/`::` 行），node 优先 shim 同目录否则 PATH；
+  返回 `{node.exe, {js, 原始args...}, cwd=shim 父目录}`。
+- **fail-closed**：非批处理、缺失、空、无 js、js 不存在、二义入口、`>64 KB`、只有 `node.cmd` 等情况一律
+  不启动并给出可诊断状态（“检测到 npm shim 但无法安全启动，请安装原生 exe 版本”），绝不回退 cmd.exe。
+- 测试（Debug + Release 双配置）：`[shim]` 8 cases / 104 assertions，含路径/参数顺序/cwd/编码/fail-closed
+  矩阵，以及“任何 launch plan 的 program 都不是 `.cmd/.bat`”的全局断言；并用本机真实
+  `node.exe`（v22.23.2）完成一次 initialize + hover 往返（未 skip）。全套 intel：137 cases / 3,335
+  assertions（唯一 skip 为本机未安装的 real lua-language-server）。
+
+### 10.5 未覆盖项
+
+- 真实 pyright/gopls/csharp-ls 长会话仍未验证（本机未安装）；shim 解析是启发式实现，npm 若改变 shim
+  格式将 fail-closed 而非不安全回退；`node` 版本/安装布局多样性未覆盖。

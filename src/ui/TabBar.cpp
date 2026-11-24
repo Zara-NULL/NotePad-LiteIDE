@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Tab strip drawing and interaction.
+//
+// v1.3.0 BR-58 / UX-R8-02 overflow rework:
+//   * tab cards and the "new tab" button are clipped to tabAreaRight();
+//   * a fixed right-hand control strip (58 DIP) paints an opaque
+//     theme.tabBarBackground under < > and the new "v" all-tabs dropdown;
+//   * hitTest()/isInteractive() include the three buttons so WM_NCHITTEST can
+//     no longer turn a paging click into a window drag, and a click can never
+//     fall through to a tab hidden below the controls;
+//   * maxScroll() subtracts the control strip width, the wheel scrolls 72 DIP
+//     per notch and setTabs() clamps the offset + reveals the active tab.
 #include "ui/TabBar.hpp"
 
 #include <algorithm>
@@ -21,7 +31,7 @@ constexpr float kTabSpacing = 2.0f;
 constexpr float kCloseButtonWidth = 24.0f;
 constexpr float kNewTabWidth = 34.0f;
 constexpr float kPageButtonWidth = 18.0f;
-constexpr float kPageAreaWidth = kPageButtonWidth * 2.0f + 2.0f;
+constexpr float kOverflowButtonGap = 2.0f;
 constexpr float kFileTypeIconWidth = 13.0f;
 constexpr float kActiveTopRadius = 8.0f;
 
@@ -48,6 +58,18 @@ void TabBar::setTabs(std::vector<TabVisualInfo> tabs) {
     }
     if (hoverIndex_ >= static_cast<int>(tabs_.size())) hoverIndex_ = -1;
     if (closeHoverIndex_ >= static_cast<int>(tabs_.size())) closeHoverIndex_ = -1;
+    // v1.3.0 BR-58: overflow state, scroll bounds and active-tab reveal are all
+    // refreshed here, so activate()/new tab/Ctrl+Tab (every path ends in
+    // updateTabStrip() -> setTabs()) always bring the active page into view.
+    updateOverflow();
+    scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll());
+    if (tabs_.empty()) return;
+    for (int index = 0; index < static_cast<int>(tabs_.size()); ++index) {
+        if (tabs_[static_cast<std::size_t>(index)].active) {
+            ensureIndexVisible(index);
+            break;
+        }
+    }
 }
 
 float TabBar::tabWidth(const TabVisualInfo& tab) const {
@@ -68,23 +90,43 @@ float TabBar::contentWidth() const {
 }
 
 float TabBar::tabAreaRight() const {
-    return overflow_ ? bounds_.right - kPageAreaWidth : bounds_.right;
+    return overflow_ ? bounds_.right - kOverflowControlsWidth : bounds_.right;
 }
 
 void TabBar::updateOverflow() {
-    const bool overflow = contentWidth() > bounds_.width() - 4.0f;
+    const bool overflow = !bounds_.empty() && contentWidth() > bounds_.width() - 4.0f;
     if (overflow == overflow_) return;
     overflow_ = overflow;
-    if (!overflow_) scrollOffset_ = 0.0f;
+    if (!overflow_) {
+        scrollOffset_ = 0.0f;
+        prevPageHover_ = false;
+        nextPageHover_ = false;
+        allTabsHover_ = false;
+    }
 }
 
+float TabBar::maxScroll() const {
+    if (!overflow_) return 0.0f;
+    // v1.3.0 BR-58: the right-hand control strip is never part of the scrollable
+    // tab area, so the last tab and the "+" button can both scroll fully out.
+    const float visibleWidth = tabAreaRight() - bounds_.left - 4.0f;
+    return std::max(0.0f, contentWidth() + kTabSpacing - visibleWidth);
+}
+
+float TabBar::maxScrollForTest() const { return maxScroll(); }
+
 RectF TabBar::prevPageRect() const {
-    return RectF::FromXYWH(bounds_.right - kPageAreaWidth + 1.0f, bounds_.top + 6.0f,
+    return RectF::FromXYWH(bounds_.right - kOverflowControlsWidth, bounds_.top + 6.0f,
                            kPageButtonWidth, bounds_.height() - 12.0f);
 }
 
 RectF TabBar::nextPageRect() const {
-    return RectF::FromXYWH(bounds_.right - kPageButtonWidth - 2.0f, bounds_.top + 6.0f,
+    return RectF::FromXYWH(bounds_.right - kPageButtonWidth * 2.0f - kOverflowButtonGap,
+                           bounds_.top + 6.0f, kPageButtonWidth, bounds_.height() - 12.0f);
+}
+
+RectF TabBar::allTabsDropdownRect() const {
+    return RectF::FromXYWH(bounds_.right - kPageButtonWidth, bounds_.top + 6.0f,
                            kPageButtonWidth, bounds_.height() - 12.0f);
 }
 
@@ -114,6 +156,11 @@ RectF TabBar::newTabRect() const {
 }
 
 int TabBar::hitTest(PointF point) const {
+    // v1.3.0 BR-58: nothing inside the overflow control strip or outside the
+    // strip may ever resolve to a tab (prevents clicking < > from closing the
+    // tab that happens to be painted underneath).
+    if (!bounds_.contains(point)) return -1;
+    if (point.x > tabAreaRight()) return -1;
     for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
         if (tabRect(i).contains(point)) return i;
     }
@@ -122,12 +169,28 @@ int TabBar::hitTest(PointF point) const {
 
 bool TabBar::isInteractive(PointF point) const {
     if (!bounds_.contains(point)) return false;
+    // v1.3.0 BR-58: the overflow controls are client controls, not caption area
+    // (otherwise WM_NCHITTEST turns a paging click into a whole-window drag).
+    if (overflow_) {
+        if (prevPageRect().contains(point) || nextPageRect().contains(point) ||
+            allTabsDropdownRect().contains(point)) {
+            return true;
+        }
+    }
     if (hitTest(point) >= 0) return true;
+    if (point.x > tabAreaRight()) return false;
     return newTabRect().contains(point);
+}
+
+bool TabBar::isOverflowControl(PointF point) const {
+    if (!overflow_ || !bounds_.contains(point)) return false;
+    return prevPageRect().contains(point) || nextPageRect().contains(point) ||
+           allTabsDropdownRect().contains(point);
 }
 
 void TabBar::ensureIndexVisible(int index) {
     updateOverflow();
+    if (index < 0) return;
     const RectF tab = tabRect(index);
     if (tab.empty()) return;
     if (tab.left < bounds_.left) {
@@ -135,7 +198,7 @@ void TabBar::ensureIndexVisible(int index) {
     } else if (tab.right > tabAreaRight()) {
         scrollOffset_ += (tab.right - tabAreaRight()) + 4.0f;
     }
-    if (scrollOffset_ < 0.0f) scrollOffset_ = 0.0f;
+    scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll());
 }
 
 void TabBar::paint(D2DContext& context) {
@@ -148,10 +211,17 @@ void TabBar::paint(D2DContext& context) {
     context.fillRect(bounds_, WithAlpha(theme.tabBarBackground, 0.55f * dim));
     context.pushClip(bounds_);
 
+    const float areaRight = tabAreaRight();
+    const RectF tabClip =
+        RectF::FromXYWH(bounds_.left, bounds_.top, std::max(0.0f, areaRight - bounds_.left),
+                        bounds_.height());
+    // v1.3.0 BR-58: tabs and the "+" button live strictly inside the tab area;
+    // the right-hand control strip never overlaps their text.
+    context.pushClip(tabClip);
     for (std::size_t i = 0; i < tabs_.size(); ++i) {
         const TabVisualInfo& tab = tabs_[i];
         const RectF rect = tabRect(static_cast<int>(i));
-        if (rect.right < bounds_.left || rect.left > bounds_.right) continue;
+        if (rect.right < bounds_.left || rect.left > areaRight) continue;
         const bool hovered = static_cast<int>(i) == hoverIndex_;
         const bool pressed = static_cast<int>(i) == pressedIndex_ && hovered;
         if (tab.active) {
@@ -222,8 +292,10 @@ void TabBar::paint(D2DContext& context) {
         }
     }
 
+    // "+" button: part of the scrollable strip (clipped), so a fully scrolled
+    // strip reveals it right next to the overflow controls instead of hiding it.
     const RectF newTab = newTabRect();
-    if (newTab.right < tabAreaRight()) {
+    if (newTab.right > bounds_.left && newTab.left < areaRight) {
         if (newTabHover_) {
             context.fillRoundedRect(newTab, 6.0f, DimColor(theme.tabHoverBackground, dim));
         }
@@ -241,28 +313,42 @@ void TabBar::paint(D2DContext& context) {
                              DimColor(theme.tabAccent, dim));
         }
     }
-    // GUI-TAB-01: overflow paging micro buttons.
+    context.popClip();
+
+    // v1.3.0 BR-58: fixed overflow control strip. An opaque tab-bar background
+    // is laid down first so < > v never visually bleed into a tab underneath.
     if (overflow_) {
+        const RectF controlStrip =
+            RectF::FromXYWH(areaRight, bounds_.top, bounds_.right - areaRight, bounds_.height());
+        D2D1_COLOR_F stripFill = theme.tabBarBackground;
+        stripFill.a = 1.0f;  // deliberately opaque: the strip must occlude tabs
+        context.fillRect(controlStrip, stripFill);
+
         const RectF prev = prevPageRect();
         const RectF next = nextPageRect();
-        for (int which = 0; which < 2; ++which) {
-            const RectF button = which == 0 ? prev : next;
-            const bool hovered = which == 0 ? prevPageHover_ : nextPageHover_;
-            if (hovered) {
+        const RectF allTabs = allTabsDropdownRect();
+        const RectF buttons[3] = {prev, next, allTabs};
+        const bool hovered[3] = {prevPageHover_, nextPageHover_, allTabsHover_};
+        for (int which = 0; which < 3; ++which) {
+            const RectF& button = buttons[which];
+            if (hovered[which]) {
                 context.fillRoundedRect(button, 4.0f, DimColor(theme.tabHoverBackground, dim));
             }
             const float cx = button.center().x;
             const float cy = button.center().y;
+            const D2D1_COLOR_F iconColor = DimColor(
+                hovered[which] ? theme.tabActiveForeground : theme.tabInactiveForeground, dim);
             if (which == 0) {
-                context.drawLine({cx + 2.0f, cy - 4.0f}, {cx - 2.0f, cy},
-                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
-                context.drawLine({cx - 2.0f, cy}, {cx + 2.0f, cy + 4.0f},
-                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
+                context.drawLine({cx + 2.0f, cy - 4.0f}, {cx - 2.0f, cy}, iconColor, 1.4f);
+                context.drawLine({cx - 2.0f, cy}, {cx + 2.0f, cy + 4.0f}, iconColor, 1.4f);
+            } else if (which == 1) {
+                context.drawLine({cx - 2.0f, cy - 4.0f}, {cx + 2.0f, cy}, iconColor, 1.4f);
+                context.drawLine({cx + 2.0f, cy}, {cx - 2.0f, cy + 4.0f}, iconColor, 1.4f);
             } else {
-                context.drawLine({cx - 2.0f, cy - 4.0f}, {cx + 2.0f, cy},
-                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
-                context.drawLine({cx + 2.0f, cy}, {cx - 2.0f, cy + 4.0f},
-                                 DimColor(theme.tabInactiveForeground, dim), 1.4f);
+                // "v": down chevron over a list line = all open tabs dropdown.
+                context.drawLine({cx - 3.0f, cy - 3.0f}, {cx, cy}, iconColor, 1.4f);
+                context.drawLine({cx, cy}, {cx + 3.0f, cy - 3.0f}, iconColor, 1.4f);
+                context.drawLine({cx - 3.0f, cy + 3.0f}, {cx + 3.0f, cy + 3.0f}, iconColor, 1.2f);
             }
         }
     }
@@ -279,14 +365,16 @@ bool TabBar::onMouseMove(PointF point) {
     }
     const bool prevHover = overflow_ && prevPageRect().contains(point);
     const bool nextHover = overflow_ && nextPageRect().contains(point);
-    if (prevHover != prevPageHover_ || nextHover != nextPageHover_) {
-        prevPageHover_ = prevHover;
-        nextPageHover_ = nextHover;
-    }
-    const bool newTabHover = hit < 0 && newTabRect().contains(point) &&
-                             !prevHover && !nextHover;
+    const bool allTabsHover = overflow_ && allTabsDropdownRect().contains(point);
+    const bool controlsChanged = prevHover != prevPageHover_ || nextHover != nextPageHover_ ||
+                                 allTabsHover != allTabsHover_;
+    prevPageHover_ = prevHover;
+    nextPageHover_ = nextHover;
+    allTabsHover_ = allTabsHover;
+    const bool newTabHover = hit < 0 && !prevHover && !nextHover && !allTabsHover &&
+                             point.x <= tabAreaRight() && newTabRect().contains(point);
     const bool changed = hit != hoverIndex_ || closeHover != closeHoverIndex_ ||
-                         newTabHover != newTabHover_;
+                         newTabHover != newTabHover_ || controlsChanged;
     hoverIndex_ = hit;
     closeHoverIndex_ = closeHover;
     newTabHover_ = newTabHover;
@@ -310,9 +398,13 @@ bool TabBar::onMouseDown(PointF point, MouseButton button) {
             return true;
         }
         if (nextPageRect().contains(point)) {
-            const float maxScroll =
-                std::max(0.0f, contentWidth() + 2.0f - (bounds_.width() - 4.0f));
-            scrollOffset_ = std::min(maxScroll, scrollOffset_ + 140.0f);
+            scrollOffset_ = std::min(maxScroll(), scrollOffset_ + 140.0f);
+            return true;
+        }
+        if (allTabsDropdownRect().contains(point)) {
+            if (delegate_.onShowAllTabsMenu) {
+                delegate_.onShowAllTabsMenu(allTabsDropdownRect());
+            }
             return true;
         }
     }
@@ -342,7 +434,7 @@ bool TabBar::onMouseDown(PointF point, MouseButton button) {
         ensureIndexVisible(hit);
         return true;
     }
-    if (newTabRect().contains(point)) {
+    if (point.x <= tabAreaRight() && newTabRect().contains(point)) {
         if (delegate_.onNewTab) delegate_.onNewTab();
         return true;
     }
@@ -376,10 +468,8 @@ bool TabBar::onMouseUp(PointF point, MouseButton button) {
 bool TabBar::onMouseWheel(PointF point, float delta) {
     if (!bounds_.contains(point)) return false;
     updateOverflow();
-    const float maxScroll = overflow_
-                                ? std::max(0.0f, contentWidth() + 2.0f - (bounds_.width() - 4.0f))
-                                : 0.0f;
-    scrollOffset_ = std::clamp(scrollOffset_ - delta * 0.6f * 30.0f, 0.0f, maxScroll);
+    // v1.3.0 BR-58: one notch = 72 DIP (was 18 DIP: ~10 notches per tab).
+    scrollOffset_ = std::clamp(scrollOffset_ - delta * kWheelStepDip, 0.0f, maxScroll());
     return true;
 }
 

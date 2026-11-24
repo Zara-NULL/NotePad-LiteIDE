@@ -226,3 +226,34 @@ TEST_CASE("A bad custom skin with a dark editor background auto-brightens syntax
 
     std::filesystem::remove(temp, ec);
 }
+
+TEST_CASE("clampThemeVisibility floors the code canvas and caret alpha",
+          "[ui][theme][contrast][v130]") {
+    // v1.3.0 BR-67 / UI-R8-02: an external theme JSON that zeroes the code
+    // canvas alpha must never make the editor window "invisible". The clamp is
+    // a public static helper so this regression needs no D2D target.
+    Theme theme;
+    theme.code.editorBackground.a = 0.0f;
+    theme.code.gutterBackground.a = 0.0f;
+    theme.code.gutterForeground.a = 0.0f;
+    theme.code.caret.a = 0.0f;
+    theme.code.editorForeground.a = 0.0f;
+    theme.code.syntax[0].a = 0.0f;
+
+    ThemeManager::clampThemeVisibility(&theme);
+    CHECK(theme.code.editorBackground.a >= 0.92f);
+    CHECK(theme.code.gutterBackground.a >= 0.80f);
+    CHECK(theme.code.gutterForeground.a >= 0.85f);
+    CHECK(theme.code.caret.a >= 0.85f);
+    CHECK(theme.code.editorForeground.a >= 0.92f);
+    CHECK(theme.code.syntax[0].a >= 0.85f);
+
+    // Valid alpha values are preserved (the clamp is a floor, not a rewrite).
+    Theme intact;
+    const float editorAlpha = intact.code.editorBackground.a;
+    const float caretAlpha = intact.code.caret.a;
+    ThemeManager::clampThemeVisibility(&intact);
+    CHECK(intact.code.editorBackground.a == Catch::Approx(editorAlpha));
+    CHECK(intact.code.caret.a == Catch::Approx(caretAlpha));
+    CHECK(intact.code.gutterBackground.a == Catch::Approx(1.0f));
+}

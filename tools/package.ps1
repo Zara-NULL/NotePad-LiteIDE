@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: MIT
-# Release packaging for NotePad-LiteIDE v1.0.1 (Q-05 / BR-07 / RAC-10).
+# Release packaging for NotePad-LiteIDE v1.3.0 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
 #
 # Produces two genuinely different products:
 #   * release-standalone : single .exe with embedded themes (NPIDE_STANDALONE_EMBED_ONLY=ON)
 #   * release-portable   : .exe + portable.flag + external themes/ directory
 #
+# v1.3.0 gates (SIZE-R8-01 / DOC-R8-01 / DOC-R8-02):
+#   * both executables must stay <= 6,500 KB (compressed Tree-sitter tables);
+#   * the packaged directories must be clean (no userdata/, no logs, no cache).
+#
 # Tool locations (CMake, dumpbin, VS generator) are discovered through the
 # official vswhere.exe instead of hard-coded Visual Studio paths (NFR-10).
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.3.0",
     [switch]$SkipBuild
 )
 
@@ -43,13 +47,27 @@ $Dumpbin = (& $VsWhere -latest -products '*' -find 'VC\Tools\MSVC\*\bin\Hostx64\
 if (-not $Dumpbin -or -not (Test-Path $Dumpbin)) { throw "dumpbin.exe not found" }
 Write-Host "== dumpbin: $Dumpbin"
 
+# v1.3.0 (SR-17): the release configure step compresses the Tree-sitter parse
+# tables and therefore needs Python 3 (standard library only).
+$Python = $env:NPIDE_PYTHON
+if (-not $Python) {
+    foreach ($candidate in @("python3.exe", "python.exe", "py.exe")) {
+        $found = (Get-Command $candidate -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($found) { $Python = $found.Source; break }
+    }
+}
+if (-not $Python -or -not (Test-Path $Python)) {
+    throw "Python 3 is required for the v1.3.0 grammar-table compression (set NPIDE_PYTHON)"
+}
+Write-Host "== python: $Python"
+
 # ------------------------------------------------------------------- build
 $StandaloneDir = Join-Path $Root "build/release-standalone"
 $PortableDir = Join-Path $Root "build/release-portable"
 if (-not $SkipBuild) {
     foreach ($preset in @("release-standalone", "release-portable")) {
         Write-Host "== configure+build $preset"
-        & $Cmake --preset $preset -G $Generator
+        & $Cmake --preset $preset -G $Generator "-DNPIDE_PYTHON=$Python" -DNPIDE_GRAMMAR_COMPRESS=ON
         if ($LASTEXITCODE -ne 0) { throw "configure failed for $preset" }
     }
     & $Cmake --build $StandaloneDir --config Release --parallel
@@ -94,7 +112,7 @@ $SystemDllWhitelist = @(
     "COMDLG32.dll", "VERSION.dll", "WINTRUST.dll", "CRYPT32.dll", "OLEAUT32.dll",
     "SHLWAPI.dll", "UXTHEME.dll", "COMCTL32.dll", "SHCORE.dll", "MSIMG32.dll",
     "D3D11.dll", "DXGI.dll", "dcomp.dll", "D3D10Warp.dll", "d3dcompiler_47.dll",
-    "PROPSYS.dll", "bcrypt.dll", "ncrypt.dll",
+    "PROPSYS.dll", "bcrypt.dll", "ncrypt.dll", "CABINET.dll",
     "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-crt-heap-l1-1-0.dll",
     "api-ms-win-crt-string-l1-1-0.dll", "api-ms-win-crt-stdio-l1-1-0.dll",
     "api-ms-win-crt-math-l1-1-0.dll", "api-ms-win-crt-locale-l1-1-0.dll",
@@ -194,6 +212,51 @@ $standaloneOk = Write-PeAudit -ExePath (Join-Path $StandalonePkg "NotePadLiteIDE
 $portableOk = Write-PeAudit -ExePath (Join-Path $PortablePkg "NotePadLiteIDE.exe") `
     -Label "portable" -ReportPath (Join-Path $Dist "PE-HARDENING-REPORT-portable.txt")
 
+# ---------------------------------------- v1.3.0 size + packaged-cleanliness gates
+# SIZE-R8-01: compressed Tree-sitter tables must keep the release image <= 6,500 KB.
+# DOC-R8-01: the extracted directories must never carry runtime state (userdata/,
+# logs, caches) - the eighth review found a stale userdata/ directory in dist/.
+$SizeLimitBytes = 6500 * 1024
+$sizeOk = $true
+$cleanOk = $true
+$gateLines = @("NotePad-LiteIDE v$Version - size & cleanliness gates", "")
+foreach ($pair in @(
+    @("standalone", (Join-Path $StandalonePkg "NotePadLiteIDE.exe")),
+    @("portable", (Join-Path $PortablePkg "NotePadLiteIDE.exe"))
+)) {
+    $label = $pair[0]
+    $exe = $pair[1]
+    $bytes = (Get-Item $exe).Length
+    $kb = [math]::Round($bytes / 1024.0, 1)
+    $ok = $bytes -le $SizeLimitBytes
+    if (-not $ok) { $sizeOk = $false }
+    $gateLines += ("{0,-10} exe: {1,9} KB ({2,10} bytes)  gate {3} KB  -> {4}" -f `
+            $label, $kb, $bytes, ($SizeLimitBytes / 1024), $(if ($ok) { "PASS" } else { "FAIL" }))
+}
+$junkNames = @("userdata", "NotePadLiteIDE.log", "config.json", "session.json",
+               "toolchain-cache.json")
+foreach ($pkg in @($StandalonePkg, $PortablePkg)) {
+    $hits = @(Get-ChildItem $pkg -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $junkNames -contains $_.Name })
+    if ($hits.Count -gt 0) {
+        $cleanOk = $false
+        $gateLines += ("{0}: stray runtime files -> FAIL ({1})" -f
+                (Split-Path -Leaf $pkg), (($hits | ForEach-Object { $_.FullName }) -join "; "))
+    } else {
+        $gateLines += ("{0}: no runtime residue -> PASS" -f (Split-Path -Leaf $pkg))
+    }
+}
+$gateLines += ""
+$gateLines += ("RESULT: {0}" -f $(if ($sizeOk -and $cleanOk) { "PASS" } else { "FAIL" }))
+$gateLines | Set-Content -Path (Join-Path $Dist "SIZE-AND-CLEANLINESS-REPORT.txt") -Encoding UTF8
+$gateLines | ForEach-Object { Write-Host $_ }
+if (-not $sizeOk) {
+    throw "executable size gate failed (SIZE-R8-01, limit 6,500 KB) - see dist/SIZE-AND-CLEANLINESS-REPORT.txt"
+}
+if (-not $cleanOk) {
+    throw "packaged directory cleanliness gate failed (DOC-R8-01) - see dist/SIZE-AND-CLEANLINESS-REPORT.txt"
+}
+
 # ------------------------------------------------------------ hashes + zips
 $standaloneHash = (Get-FileHash (Join-Path $StandalonePkg "NotePadLiteIDE.exe") -Algorithm SHA256).Hash.ToLower()
 $portableHash = (Get-FileHash (Join-Path $PortablePkg "NotePadLiteIDE.exe") -Algorithm SHA256).Hash.ToLower()
@@ -223,7 +286,9 @@ $summary = @(
     "portable   PE audit: $(if ($portableOk) { 'PASS' } else { 'FAIL' })",
     ("dual products differ: {0}" -f $dualProductsDiffer),
     ("standalone has external themes dir: {0}" -f (Test-Path (Join-Path $StandalonePkg "themes"))),
-    ("portable has themes dir: {0}" -f (Test-Path (Join-Path $PortablePkg "themes")))
+    ("portable has themes dir: {0}" -f (Test-Path (Join-Path $PortablePkg "themes"))),
+    ("executable size gate (<= 6,500 KB): {0}" -f $(if ($sizeOk) { 'PASS' } else { 'FAIL' })),
+    ("packaged cleanliness gate: {0}" -f $(if ($cleanOk) { 'PASS' } else { 'FAIL' }))
 )
 $summary | Set-Content -Path (Join-Path $Dist "PACKAGING-SUMMARY.txt") -Encoding UTF8
 

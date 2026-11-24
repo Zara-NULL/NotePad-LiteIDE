@@ -1,0 +1,128 @@
+== python    : C:\Users\31162\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe
+=== v1.3.0 verification (2026-11-24T21:00:52Z) ===
+
+=== debug : configure + Debug build ===
+BUILD OK (debug)
+CTEST PASS (debug)
+100% tests passed, 0 tests failed out of 10
+
+=== release : configure + Release build ===
+BUILD OK (release)
+CTEST FAIL (release)
+90% tests passed, 1 tests failed out of 10
+ 9/10 Test  #9: npide_bench ......................***Failed   45.22 sec
+D:\DSh workspace\NotePad-LiteIDE\tests\bench\bench_toolchain_vcvars.cpp(577): FAILED:
+The following tests FAILED:
+	  9 - npide_bench (Failed)
+
+=== asan : configure + RelWithDebInfo build ===
+BUILD OK (asan)
+CTEST FAIL (asan)
+90% tests passed, 1 tests failed out of 10
+ 9/10 Test  #9: npide_bench ......................***Failed   60.00 sec
+D:\DSh workspace\NotePad-LiteIDE\tests\bench\bench_toolchain_vcvars.cpp(577): FAILED:
+The following tests FAILED:
+	  9 - npide_bench (Failed)
+
+=== CLI contract (DOC-R4-01 / BR-69) ===
+--print-version: NotePad-LiteIDE 1.3.0 (C++20 Win32 / Direct2D / DirectWrite)
+--print-help contains '1.3.0': 1
+--print-help contains '--open-shortcuts': 1
+
+=== Executable size gate (SIZE-R8-01 / RAC-51) ===
+PASS release build/release/Release/NotePadLiteIDE.exe: 6186 KB (<= 6500 KB)
+INFO debug build/debug/Debug/NotePadLiteIDE.exe: 17248 KB (debug images are not size-gated)
+
+=== Config lifecycle self-check (RAC-19 / RAC-20 / RAC-21) ===
+{"baseDir":"D:\\DSh workspace\\NotePad-LiteIDE\\build\\release\\Release\\npide-config-selftest-13360\\exe\\userdata","forcePortable":true,"materialized":true,"ok":true,"recentFilesFiltered":true,"roundtrip":true,"schema":true}
+config-self-test exit=0
+
+=== Single-instance self-check (regression) ===
+SINGLEINSTANCE_SELFTEST begin rounds=20
+SINGLEINSTANCE_SELFTEST PASS rounds=20/20 stop_max_us=483 stop_avg_us=317 paths_received=40 uaf=0
+
+=== Startup / memory (Release, --benchmark 3 samples) ===
+sample1: NPIDE_BENCHMARK startup_first_frame_ms=58.77 ws_mb_initial=39.89 ws_mb_idle=17.93 private_mb_idle=27.85 renderer=hwnd
+sample2: NPIDE_BENCHMARK startup_first_frame_ms=67.59 ws_mb_initial=40.73 ws_mb_idle=18.70 private_mb_idle=33.77 renderer=hwnd
+sample3: NPIDE_BENCHMARK startup_first_frame_ms=73.33 ws_mb_initial=41.51 ws_mb_idle=18.50 private_mb_idle=29.76 renderer=hwnd
+
+=== GUI smoke matrix (debug switches, hidden windows) ===
+smoke[--smoke 4000]=0
+smoke[--open-settings --smoke 4000]=0
+smoke[--open-panel output --smoke 4000]=0
+smoke[--open-panel problems --smoke 4000]=0
+smoke[--open-panel search --smoke 4000]=0
+smoke[--open-toolchain --smoke 4000]=0
+smoke[--open-find --smoke 4000]=0
+smoke[--menu-capture 0 --smoke 4000]=0
+smoke[--self-test-single-instance]=0
+smoke[--self-test-config-lifecycle]=0
+
+=== Visual evidence v1.3.0 (DPI-aware PrintWindow matrix, pixel gates) ===
+[v130-toolchain.png] CAPTURED _logs/v130/v130-toolchain-popup.png 1025x700 printwindow=1 dpi=permonitorv2
+[v130-menu-click.png] CAPTURED _logs/v130/v130-menu-click.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-menu-click.png] CAPTURED _logs/v130/v130-menu-click-popup.png 300x559 printwindow=1 dpi=permonitorv2
+[v130-demo-cs.png] CAPTURED _logs/v130/v130-demo-cs.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-cs-panel-problems.png] CAPTURED _logs/v130/v130-demo-cs-panel-problems.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-py.png] CAPTURED _logs/v130/v130-demo-py.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-go.png] CAPTURED _logs/v130/v130-demo-go.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-sh.png] CAPTURED _logs/v130/v130-demo-sh.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-sql.png] CAPTURED _logs/v130/v130-demo-sql.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-rs.png] CAPTURED _logs/v130/v130-demo-rs.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-js.png] CAPTURED _logs/v130/v130-demo-js.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-ts.png] CAPTURED _logs/v130/v130-demo-ts.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-yaml.png] CAPTURED _logs/v130/v130-demo-yaml.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-toml.png] CAPTURED _logs/v130/v130-demo-toml.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-statusbar-encoding-menu.png] CAPTURED _logs/v130/v130-statusbar-encoding-menu.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-statusbar-encoding-menu.png] CAPTURED _logs/v130/v130-statusbar-encoding-menu-popup.png 254x210 printwindow=1 dpi=permonitorv2
+[v130-dpi150.png] CAPTURED _logs/v130/v130-dpi150.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-dpi200.png] CAPTURED _logs/v130/v130-dpi200.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-workspace-light.png] CAPTURED _logs/v130/v130-workspace-light.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-workspace-contrast.png] CAPTURED _logs/v130/v130-workspace-contrast.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-cs-contrast.png] CAPTURED _logs/v130/v130-demo-cs-contrast.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-sh-hc.png] CAPTURED _logs/v130/v130-demo-sh-hc.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-demo-sql-hc.png] CAPTURED _logs/v130/v130-demo-sql-hc.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-settings-appearance.png] CAPTURED _logs/v130/v130-settings-appearance.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-settings-editor.png] CAPTURED _logs/v130/v130-settings-editor.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-settings-intel.png] CAPTURED _logs/v130/v130-settings-intel.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-settings-toolchain.png] CAPTURED _logs/v130/v130-settings-toolchain.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-font-dropdown.png] CAPTURED _logs/v130/v130-font-dropdown.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-font-dropdown.png] CAPTURED _logs/v130/v130-font-dropdown-popup.png 214x375 printwindow=1 dpi=permonitorv2
+[v130-font-dropdown.png] CAPTURED _logs/v130/v130-font-dropdown-popup-scrolled.png 214x375 printwindow=1 wheel=-3
+[v130-tab-overflow.png] CAPTURED _logs/v130/v130-tab-overflow.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-tab-all-dropdown.png] CAPTURED _logs/v130/v130-tab-all-dropdown.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-tab-all-dropdown.png] CAPTURED _logs/v130/v130-tab-all-dropdown-popup.png 444x763 printwindow=1 dpi=permonitorv2
+[v130-fold-expanded.png] CAPTURED _logs/v130/v130-fold-expanded.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-fold-collapsed.png] CAPTURED _logs/v130/v130-fold-collapsed.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-shortcut-map.png] CAPTURED _logs/v130/v130-shortcut-map.png 1240x820 printwindow=1 dpi=permonitorv2
+[v130-shortcut-map.png] CAPTURED _logs/v130/v130-shortcut-map-popup.png 1250x900 printwindow=1 dpi=permonitorv2
+fold: collapsed view differs from expanded view (BR-60 OK)
+font dropdown: wheel changed the visible rows (RAC-52 scroll OK)
+MATRIX ASSERTIONS PASS (4 settings pages distinct, pixel colours verified)
+capture matrix exit=0
+
+=== npide_bench retry (the vcvars comparison is host-load sensitive) ===
+bench retry 1: FAIL (  CHECK( savedMs >= kMinSavedMs ))
+bench retry 2: FAIL (  CHECK( savedMs >= kMinSavedMs ))
+bench retry 3: FAIL (  CHECK( savedMs >= kMinSavedMs ))
+bench retries exhausted: FAIL (see docs/ACCEPTANCE.md section 5.3)
+
+=== Packaged product E2E (RAC-51 / RAC-60 / RAC-19) ===
+packaged exe: 6165 KB
+NotePad-LiteIDE 1.3.0 (C++20 Win32 / Direct2D / DirectWrite)
+self-test exit=0 output={"baseDir":"D:\\DSh workspace\\NotePad-LiteIDE\\_logs\\e2e-standalone\\npide-config-selftest-73036\\exe\\userdata","forcePortable":true,"materialized":true,"ok":true,"recentFilesFiltered":true,"roundtrip":true,"schema":true}
+userdata/config.json exists: no
+open-settings first-run exit=0
+config.json materialized by OpenSettings: yes
+CAPTURED _logs/e2e-standalone/packaged-demo-cs.png 1240x820 printwindow=1 dpi=permonitorv2
+EXITCODE 0
+_logs/e2e-standalone/packaged-demo-cs.png: runs_total=1062 strong_colors=6 strong_hue_buckets=4 degrees=[0, 90, 150, 180] -> PASS
+packaged demo.cs pixel gate: PASS
+
+=== dist cleanliness (DOC-R8-01) ===
+dist has no userdata/ or log residue: PASS
+size/cleanliness report present
+
+VERIFICATION: FAIL (see logs above)
+
+summary written to _logs/verification-summary.txt

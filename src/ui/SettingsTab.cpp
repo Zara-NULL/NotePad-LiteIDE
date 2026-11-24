@@ -166,22 +166,14 @@ bool SettingsTab::rowVisible(std::wstring_view label) const {
 }
 
 std::vector<std::string> SettingsTab::FontFamilyChoices(const std::string& current) const {
-    // v1.1.2 T2.3: stable canonical order (all known monospace families first),
-    // then the current value and the remembered custom family as extra entries.
-    // Cycling therefore walks the whole list and returns to the custom family
-    // instead of oscillating between two entries or losing it.
-    std::vector<std::string> families;
-    families.reserve(std::size(kFontFamilies) + 2);
-    for (const char* known : kFontFamilies) families.emplace_back(known);
-    const auto append = [&families](const std::string& family) {
-        if (family.empty()) return;
-        if (std::find(families.begin(), families.end(), family) == families.end()) {
-            families.push_back(family);
-        }
-    };
-    append(current);
-    append(customFontFamily_);
-    return families;
+    // v1.3.0 BR-57: the list is the DirectWrite-enumerated monospace collection
+    // (recommended developer fonts first, then the remaining installed faces).
+    // Empty entries are group separators. The configured custom family and the
+    // remembered previous custom family are pinned so cycling/menu selection can
+    // always return to them.
+    if (fonts_ != nullptr) return fonts_->fontMenuChoices(current, customFontFamily_);
+    return FontManager::BuildFontMenuChoices(FontManager::RecommendedMonospaceFamilies(),
+                                             current, customFontFamily_);
 }
 
 bool SettingsTab::hitRectForTest(int action, RectF* out) const {
@@ -193,13 +185,25 @@ bool SettingsTab::hitRectForTest(int action, RectF* out) const {
     return false;
 }
 
-void SettingsTab::cycleFontFamily() {
-    const std::vector<std::string> families = FontFamilyChoices(settings_.editor.fontFamily);
+void SettingsTab::setFontFamily(const std::string& family) {
+    if (family.empty() || family == settings_.editor.fontFamily) return;
+    if (!IsKnownFontFamily(family)) customFontFamily_ = family;
+    settings_.editor.fontFamily = family;
+    notifyChanged();
+}
+
+void SettingsTab::stepFontFamily(int delta) {
+    if (delta == 0) return;
+    std::vector<std::string> families;
+    for (const std::string& entry : FontFamilyChoices(settings_.editor.fontFamily)) {
+        if (!entry.empty()) families.push_back(entry);
+    }
     if (families.empty()) return;
     const auto it = std::find(families.begin(), families.end(), settings_.editor.fontFamily);
-    const std::size_t index =
-        it == families.end() ? 0 : (static_cast<std::size_t>(std::distance(families.begin(), it)) + 1);
-    settings_.editor.fontFamily = families[index % families.size()];
+    int index = it == families.end() ? -1 : static_cast<int>(std::distance(families.begin(), it));
+    const int count = static_cast<int>(families.size());
+    index = ((index + (delta > 0 ? 1 : -1)) % count + count) % count;
+    settings_.editor.fontFamily = families[static_cast<std::size_t>(index)];
     notifyChanged();
 }
 
@@ -258,6 +262,12 @@ void SettingsTab::adjust(int action, int delta) {
         notifyChanged();
         return;
     }
+    if (action == ActionFontDropdown) {
+        // v1.3.0 BR-57: Left/Right keep the accessible keyboard fallback that
+        // walks the enumerated font list without opening the popup.
+        stepFontFamily(delta);
+        return;
+    }
     if (action == ActionTabStepper) {
         const int next = std::clamp(settings_.editor.tabSize + delta, 1, 16);
         if (next == settings_.editor.tabSize) return;
@@ -307,7 +317,9 @@ void SettingsTab::activate(int action) {
         return;
     }
     if (action == ActionFontDropdown) {
-        cycleFontFamily();
+        // Keyboard Enter/Space fallback: step to the next enumerated family.
+        // The mouse path opens the real dropdown popup in onMouseDown().
+        stepFontFamily(1);
         return;
     }
     if (action == ActionOverlayScrollbars) {
@@ -552,11 +564,12 @@ void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
         addContentHit(rowRect, ActionFontSlider);
         cursor.advance(kRowHeight);
     }
-    // Font family dropdown row (cycles an extensible list).
+    // Font family dropdown row (real DirectWrite-populated dropdown menu).
     if (fontVisible) {
         const RectF rowRect = cursor.row(content, kRowHeight);
         const RectF dropdown =
             RectF::FromXYWH(content.left + 120.0f, cursor.y + 8.0f, 240.0f, kRowHeight - 12.0f);
+        fontDropdownRect_ = dropdown;
         context.drawText(fontLabel, fonts_->uiSmall(),
                          RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
                          theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -725,6 +738,21 @@ bool SettingsTab::onMouseDown(PointF point, MouseButton button) {
         // v1.1.2 FUNC-R6-08: a right/middle press only reports the hit; it must
         // never start the slider drag or change the tab size.
         return hit;
+    }
+    if (hit && action == ActionFontDropdown) {
+        // v1.3.0 BR-57 / UX-R8-01: a real click opens the host-owned themed
+        // dropdown (anchored to the painted widget). Opening on mouse-down is
+        // deliberate: the opening LeftClick release is then the gesture the
+        // popup must ignore (FUNC-R5-01), so selecting an entry works first try.
+        pressedAction_ = 0;
+        focusAction_ = ActionFontDropdown;
+        filterFocused_ = false;
+        if (delegate_.onRequestFontDropdown) {
+            delegate_.onRequestFontDropdown(fontDropdownRect_,
+                                            FontFamilyChoices(settings_.editor.fontFamily),
+                                            settings_.editor.fontFamily);
+        }
+        return true;
     }
     if (hit && action == ActionFontSlider) {
         // UI-R5-01: pressing the slider starts a drag immediately.

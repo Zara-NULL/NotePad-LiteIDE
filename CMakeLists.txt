@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(NotePadLiteIDE
-    VERSION 1.2.0
+    VERSION 1.3.0
     DESCRIPTION "NotePad-LiteIDE - lightweight native IDE for Windows"
     LANGUAGES C CXX RC)
 
@@ -22,6 +22,9 @@ option(NPIDE_BUILD_TESTS "Build unit / security / bench test targets" ON)
 option(NPIDE_ENABLE_ASAN "Enable AddressSanitizer (test configurations)" OFF)
 option(NPIDE_ENABLE_LTO "Enable /GL + /LTCG for Release targets" ON)
 option(NPIDE_GRAMMAR_P1 "Build the optional P1 grammar set (python/go/c-sharp/bash/rust/js/ts/yaml/toml)" ON)
+option(NPIDE_GRAMMAR_COMPRESS
+    "v1.3.0 SR-17: keep Tree-sitter parse tables compressed in the image and inflate them on first use (needs Python 3)"
+    ON)
 option(NPIDE_STANDALONE_EMBED_ONLY
     "Strict single-exe product: themes/grammars must be embedded, external themes/ ignored"
     OFF)
@@ -112,6 +115,9 @@ target_link_libraries(npide_ui
 if(NPIDE_STANDALONE_EMBED_ONLY)
     target_compile_definitions(npide_ui_obj PRIVATE NPIDE_STANDALONE_EMBED_ONLY=1)
     target_compile_definitions(npide_ui INTERFACE NPIDE_STANDALONE_EMBED_ONLY=1)
+    # v1.3.0 (HL-R8-03 / BR-62): the syntax-rule engine must also see the strict
+    # single-exe macro at compile time (external syntax directories are ignored).
+    target_compile_definitions(npide_intel_obj PRIVATE NPIDE_STANDALONE_EMBED_ONLY=1)
     message(STATUS "dual-product: STANDALONE (embedded-only themes)")
 else()
     message(STATUS "dual-product: PORTABLE (external themes/ overrides enabled)")

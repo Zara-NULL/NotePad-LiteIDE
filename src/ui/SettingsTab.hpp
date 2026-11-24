@@ -47,6 +47,12 @@ public:
         // host window's build preset. Appended field keeps the existing
         // two-lambda aggregate initialiser in MainWindow compiling.
         std::function<void(bool debug)> onBuildPresetChanged;
+        // v1.3.0 BR-57 / UX-R8-01: the host opens a real ThemedPopupMenu under
+        // the font dropdown anchor. `choices` is the DirectWrite-enumerated
+        // model (empty entry = separator, exactly like FontManager's builder).
+        std::function<void(RectF anchor, const std::vector<std::string>& choices,
+                           const std::string& current)>
+            onRequestFontDropdown;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -69,6 +75,13 @@ public:
     bool onKeyDown(WPARAM key);
     bool onChar(wchar_t character);
 
+    // v1.3.0 BR-57: applies a font family chosen from the real dropdown menu
+    // and notifies the host (apply + persist is the host's onChanged contract).
+    void setFontFamily(const std::string& family);
+    // v1.3.0 BR-66: a slider drag is in flight and the host must not swallow
+    // its release while the settings page is open.
+    bool isDragging() const { return draggingSlider_; }
+
     // ---- test-only accessors (tests/ui; no effect on production behaviour) --
     int activePage() const { return static_cast<int>(page_); }
     RectF navItemRect(int index) const;
@@ -79,6 +92,8 @@ public:
     int focusActionForTest() const { return focusAction_; }
     bool sliderDraggingForTest() const { return draggingSlider_; }
     int visibleHitCountForTest() const { return static_cast<int>(hits_.size()); }
+    // v1.3.0 BR-57: painted dropdown widget rectangle in DIP client space.
+    RectF fontDropdownRectForTest() const { return fontDropdownRect_; }
     // v1.1.2: action -> last painted hit rectangle (tests click the real rect
     // after a filtering repaint instead of assuming preserved layout slots).
     bool hitRectForTest(int action, RectF* out) const;
@@ -111,10 +126,13 @@ private:
     void setSliderFromPoint(PointF point);
     bool hitAt(PointF point, int* action) const;
     void moveFocus(int delta);
-    // v1.1.2 T2.3: extensible monospace family list that preserves a custom
-    // configured family instead of hard-overwriting it.
+    // v1.1.2 T2.3 / v1.3.0 BR-57: DirectWrite-enumerated monospace menu model
+    // that preserves a custom configured family instead of overwriting it.
     std::vector<std::string> FontFamilyChoices(const std::string& current) const;
-    void cycleFontFamily();
+    // Keyboard fallback (Left/Right/Enter): walks the font menu model by one
+    // entry without opening the popup (accessibility). Empty entries are
+    // separators and are skipped.
+    void stepFontFamily(int delta);
     void clampScroll();
     void drawScrollbar(D2DContext& context);
     float currentPageContentHeight() const;
@@ -150,6 +168,9 @@ private:
     RectF contentRect_{};
     RectF sliderRect_{};
     RectF stepperRect_{};
+    // v1.3.0 BR-57: painted font dropdown rectangle (DIP) used as the popup
+    // anchor requested from the host.
+    RectF fontDropdownRect_{};
 };
 
 }  // namespace npide::ui

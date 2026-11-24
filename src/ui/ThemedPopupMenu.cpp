@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 
@@ -82,6 +83,7 @@ void ThemedPopupMenu::moveHighlight(int delta) {
         if (!items_[static_cast<std::size_t>(index)].separator &&
             items_[static_cast<std::size_t>(index)].enabled) {
             hoverRow_ = index;
+            ensureRowVisible(index);
             ::InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -95,7 +97,8 @@ int ThemedPopupMenu::hitRow(POINT clientPoint) const {
         if (clientPoint.x >= clientRect.right || clientPoint.y >= clientRect.bottom) return -1;
     }
     const float scaleValue = static_cast<float>(dpi_) / 96.0f;
-    const float y = static_cast<float>(clientPoint.y) / scaleValue;
+    // v1.3.0 (RAC-52): translate the viewport point into list coordinates.
+    const float y = static_cast<float>(clientPoint.y) / scaleValue + scrollDip_;
     float top = kPaddingDip;
     for (std::size_t i = 0; i < items_.size(); ++i) {
         const float rowHeight = items_[i].separator ? kSeparatorHeightDip : kRowHeightDip;
@@ -118,10 +121,15 @@ void ThemedPopupMenu::layoutWindow() {
     info.cbSize = sizeof(info);
     const HMONITOR monitor = ::MonitorFromPoint(originPx_, MONITOR_DEFAULTTONEAREST);
     if (monitor != nullptr && ::GetMonitorInfoW(monitor, &info) != FALSE) {
-        x = std::clamp(x, static_cast<int>(info.rcWork.left) + 2,
-                       static_cast<int>(info.rcWork.right) - widthPx - 2);
-        y = std::clamp(y, static_cast<int>(info.rcWork.top) + 2,
-                       static_cast<int>(info.rcWork.bottom) - heightPx - 2);
+        // v1.3.0 (RAC-52): a menu can be wider/taller than the work area (e.g. the
+        // installed-font list). Guard both bounds explicitly - std::clamp with
+        // low > high is undefined behaviour and used to fail-fast the process.
+        const int lowX = static_cast<int>(info.rcWork.left) + 2;
+        const int highX = static_cast<int>(info.rcWork.right) - widthPx - 2;
+        x = highX < lowX ? lowX : std::clamp(x, lowX, highX);
+        const int lowY = static_cast<int>(info.rcWork.top) + 2;
+        const int highY = static_cast<int>(info.rcWork.bottom) - heightPx - 2;
+        y = highY < lowY ? lowY : std::clamp(y, lowY, highY);
     }
     ::SetWindowPos(hwnd_, HWND_TOPMOST, x, y, widthPx, heightPx, SWP_NOACTIVATE);
 }
@@ -144,14 +152,22 @@ void ThemedPopupMenu::paint() {
     context_.fillRoundedRect(bounds, kCornerRadiusDip, theme.surfaceElevated);
     context_.strokeRoundedRect(bounds.inset(0.5f), kCornerRadiusDip, theme.popupBorder, 1.0f);
     (void)scaleValue;
-    float top = kPaddingDip;
+    // v1.3.0 (RAC-52): draw the sliced viewport of a scrollable list.
+    float top = kPaddingDip - scrollDip_;
+    const float viewportBottom = height;
     for (std::size_t i = 0; i < items_.size(); ++i) {
         const ThemedMenuItem& item = items_[i];
         if (item.separator) {
             const float y = top + kSeparatorHeightDip * 0.5f;
-            context_.drawLine({kPaddingDip, y}, {width - kPaddingDip, y}, theme.popupBorder,
-                              1.0f);
+            if (y >= -kSeparatorHeightDip && y <= viewportBottom + kSeparatorHeightDip) {
+                context_.drawLine({kPaddingDip, y}, {width - kPaddingDip, y},
+                                  theme.popupBorder, 1.0f);
+            }
             top += kSeparatorHeightDip;
+            continue;
+        }
+        if (top + kRowHeightDip <= 0.0f || top >= viewportBottom) {
+            top += kRowHeightDip;  // row fully outside the viewport: skip drawing
             continue;
         }
         const RectF row = RectF::FromXYWH(kPaddingDip, top, width - kPaddingDip * 2.0f,
@@ -193,6 +209,21 @@ void ThemedPopupMenu::paint() {
                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
         top += kRowHeightDip;
     }
+    if (scrollable_ && contentHeightDip_ > heightDip_ + 0.5f) {
+        // Thin scroll indicator so the user sees the list continues.
+        const float trackTop = kPaddingDip;
+        const float trackBottom = heightDip_ - kPaddingDip;
+        const float trackHeight = std::max(1.0f, trackBottom - trackTop);
+        const float thumbHeight =
+            std::max(18.0f, trackHeight * (heightDip_ / contentHeightDip_));
+        const float maxScroll = contentHeightDip_ - heightDip_;
+        const float ratio = maxScroll > 0.0f ? std::min(1.0f, scrollDip_ / maxScroll) : 0.0f;
+        const float thumbTop = trackTop + (trackHeight - thumbHeight) * ratio;
+        const float indicatorX = width - kPaddingDip * 0.5f - 1.5f;
+        context_.fillRoundedRect(
+            RectF::FromXYWH(indicatorX, thumbTop, 3.0f, thumbHeight), 1.5f,
+            WithAlpha(theme.popupMutedForeground, 0.55f));
+    }
     context_.endDraw();
 }
 
@@ -203,6 +234,40 @@ void ThemedPopupMenu::finish(UINT id) {
         ::ReleaseCapture();
         ::ShowWindow(hwnd_, SW_HIDE);
     }
+}
+
+float ThemedPopupMenu::rowTopDip(int row) const {
+    float top = kPaddingDip;
+    const int clamped = std::clamp(row, 0, static_cast<int>(items_.size()) - 1);
+    for (int index = 0; index < clamped; ++index) {
+        top += items_[static_cast<std::size_t>(index)].separator ? kSeparatorHeightDip
+                                                                  : kRowHeightDip;
+    }
+    return top;
+}
+
+void ThemedPopupMenu::ensureRowVisible(int row) {
+    if (!scrollable_ || row < 0 || row >= static_cast<int>(items_.size())) return;
+    const float rowTop = rowTopDip(row);
+    const float rowHeight = items_[static_cast<std::size_t>(row)].separator
+                                ? kSeparatorHeightDip
+                                : kRowHeightDip;
+    const float maxScroll = std::max(0.0f, contentHeightDip_ - heightDip_);
+    if (rowTop < scrollDip_ + kPaddingDip) {
+        scrollDip_ = std::max(0.0f, rowTop - kPaddingDip);
+    } else if (rowTop + rowHeight > scrollDip_ + heightDip_ - kPaddingDip) {
+        scrollDip_ = std::min(maxScroll, rowTop + rowHeight + kPaddingDip - heightDip_);
+    }
+    scrollDip_ = std::clamp(scrollDip_, 0.0f, maxScroll);
+}
+
+void ThemedPopupMenu::scrollBy(float deltaDip) {
+    if (!scrollable_) return;
+    const float maxScroll = std::max(0.0f, contentHeightDip_ - heightDip_);
+    const float next = std::clamp(scrollDip_ + deltaDip, 0.0f, maxScroll);
+    if (std::fabs(next - scrollDip_) < 0.01f) return;
+    scrollDip_ = next;
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 bool ThemedPopupMenu::openPopup(HWND owner, std::vector<ThemedMenuItem> items,
@@ -242,7 +307,34 @@ bool ThemedPopupMenu::openPopup(HWND owner, std::vector<ThemedMenuItem> items,
     }
     widthDip_ = std::clamp(kCheckColumnDip + labelWidth + shortcutWidth + kPaddingDip * 3.0f,
                            kMinWidthDip, kMaxWidthDip);
-    heightDip_ = height;
+    // v1.3.0 (BR-57 / RAC-52): long lists (every installed monospace family) must
+    // scroll inside the monitor work area. Before this, the popup window was
+    // created taller than the screen and layoutWindow() hit an inverted
+    // std::clamp (undefined behaviour -> process fail-fast on the font dropdown).
+    contentHeightDip_ = height;
+    scrollDip_ = 0.0f;
+    float workHeightDip = 0.0f;
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    const HMONITOR monitor = ::MonitorFromPoint(screenAnchor, MONITOR_DEFAULTTONEAREST);
+    if (monitor != nullptr && ::GetMonitorInfoW(monitor, &monitorInfo) != FALSE) {
+        workHeightDip =
+            static_cast<float>(monitorInfo.rcWork.bottom - monitorInfo.rcWork.top) / scaleValue;
+    }
+    maxVisibleHeightDip_ = workHeightDip > 0.0f ? workHeightDip - 16.0f : height;
+    // Debug/screenshot hook (documented in README §5.1): force a short viewport so
+    // the scrolling behaviour of long menus can be captured and asserted on a
+    // large monitor, where the natural cap would never engage.
+    wchar_t heightOverride[32] = {};
+    if (::GetEnvironmentVariableW(L"NPIDE_POPUP_MAX_HEIGHT_DIP", heightOverride,
+                                  static_cast<DWORD>(std::size(heightOverride))) > 0) {
+        const int requested = ::_wtoi(heightOverride);
+        if (requested > 0) {
+            maxVisibleHeightDip_ = std::min(maxVisibleHeightDip_, static_cast<float>(requested));
+        }
+    }
+    heightDip_ = std::min(height, std::max(kRowHeightDip * 2.0f, maxVisibleHeightDip_));
+    scrollable_ = heightDip_ + 0.5f < contentHeightDip_;
     const int heightPx = static_cast<int>(std::lround(heightDip_ * scaleValue));
     originPx_ = screenAnchor;
     if (alignBottom) originPx_.y = screenAnchor.y - heightPx;
@@ -453,6 +545,7 @@ LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
                 case VK_RIGHT:
                 case VK_HOME: {
                     hoverRow_ = firstEnabledRow();
+                    ensureRowVisible(hoverRow_);
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -464,6 +557,7 @@ LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
                             break;
                         }
                     }
+                    ensureRowVisible(hoverRow_);
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -482,6 +576,14 @@ LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
                     break;
             }
             return 0;
+        case WM_MOUSEWHEEL: {
+            // v1.3.0 (RAC-52): the wheel scrolls long lists (installed monospace
+            // fonts, very long "all tabs" menus) instead of doing nothing.
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            scrollBy(-static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) *
+                     kRowHeightDip * 3.0f);
+            return 0;
+        }
         case WM_SETFOCUS:
             focusGained_ = true;
             return 0;

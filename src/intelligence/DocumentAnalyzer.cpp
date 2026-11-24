@@ -85,6 +85,18 @@ void appendStyledSpan(std::vector<StyledSpan>& out, std::string_view text, const
 
 bool isBracketChar(char c) { return c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'; }
 
+bool equalsIgnoreCaseAscii(std::string_view left, std::string_view right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        char a = left[i];
+        char b = right[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
 char matchingCloser(char open) {
     switch (open) {
         case '(':
@@ -510,7 +522,8 @@ LineStateTraits lineStateTraitsFor(LanguageId language) {
             break;
         case LanguageId::Shell:
             traits.hashLine = true;
-            traits.slashLine = true;
+            // Shell has no `//` line comments: `https://...` and `${a//b/c}` must
+            // not swallow the rest of the line's lexical state (HL-R8-04).
             traits.shellHeredoc = true;
             break;
         default:
@@ -1137,6 +1150,252 @@ int maxBracketNestingDepth(std::string_view text) {
     return maxDepth;
 }
 
+// Generic brace-block folds for rule-only languages whose lexical scanner has no
+// class/function detection (currently CSS: `.selector { ... }`).
+std::vector<FoldRegion> braceBlockFolds(std::string_view text) {
+    std::vector<FoldRegion> folds;
+    Size depth = 0;
+    bool haveStart = false;
+    Size start = 0;
+    Size lineIndex = 0;
+    Size offset = 0;
+    const Size size = text.size();
+    while (offset <= size && offset <= kMaxLazyStructureBytes) {
+        const Size eol = text.find('\n', offset);
+        const Size end = eol == std::string_view::npos ? size : eol;
+        std::string_view line = text.substr(offset, end - offset);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        for (Size i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (c == '/' && i + 1 < line.size() && (line[i + 1] == '/' || line[i + 1] == '*')) break;
+            if (c == '{') {
+                if (depth == 0) {
+                    haveStart = true;
+                    start = lineIndex;
+                }
+                ++depth;
+            } else if (c == '}') {
+                if (depth == 0) continue;
+                --depth;
+                if (depth == 0 && haveStart) {
+                    if (lineIndex > start) folds.push_back(FoldRegion{start, lineIndex});
+                    haveStart = false;
+                }
+            }
+        }
+        ++lineIndex;
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+    }
+    std::sort(folds.begin(), folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine < b.endLine;
+    });
+    return folds;
+}
+
+// HTML/XML: fold an element from its line to the line of its matching close tag.
+// Only tags that start a line are considered (the common block-level layout);
+// comments/declarations are ignored and unbalanced tags simply produce no fold.
+std::vector<FoldRegion> markupTagFolds(std::string_view text) {
+    struct OpenTag {
+        std::string name;
+        Size line = 0;
+    };
+    std::vector<FoldRegion> folds;
+    std::vector<OpenTag> stack;
+    Size lineIndex = 0;
+    Size offset = 0;
+    const Size size = text.size();
+    while (offset <= size && offset <= kMaxLazyStructureBytes) {
+        const Size eol = text.find('\n', offset);
+        const Size end = eol == std::string_view::npos ? size : eol;
+        std::string_view line = text.substr(offset, end - offset);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        Size first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        const std::string_view trimmed = line.substr(first);
+        if (trimmed.size() >= 2 && trimmed.front() == '<' && trimmed[1] != '!' && trimmed[1] != '?') {
+            std::size_t cursor = 1;
+            const bool closing = trimmed[cursor] == '/';
+            if (closing) ++cursor;
+            const std::size_t nameStart = cursor;
+            while (cursor < trimmed.size() &&
+                   ((trimmed[cursor] >= 'A' && trimmed[cursor] <= 'Z') ||
+                    (trimmed[cursor] >= 'a' && trimmed[cursor] <= 'z') ||
+                    (trimmed[cursor] >= '0' && trimmed[cursor] <= '9') || trimmed[cursor] == '_' ||
+                    trimmed[cursor] == '-' || trimmed[cursor] == ':' || trimmed[cursor] == '.')) {
+                ++cursor;
+            }
+            if (cursor > nameStart) {
+                const std::string name(trimmed.substr(nameStart, cursor - nameStart));
+                const Size closeBracket = trimmed.find('>', cursor);
+                if (closing) {
+                    for (Size i = stack.size(); i > 0; --i) {
+                        if (stack[i - 1].name != name) continue;
+                        const Size start = stack[i - 1].line;
+                        if (lineIndex > start) folds.push_back(FoldRegion{start, lineIndex});
+                        stack.resize(i - 1);
+                        break;
+                    }
+                } else {
+                    const bool selfClosing =
+                        closeBracket != std::string_view::npos && closeBracket > 0 &&
+                        trimmed[closeBracket - 1] == '/';
+                    if (!selfClosing) stack.push_back(OpenTag{name, lineIndex});
+                }
+            }
+        }
+        ++lineIndex;
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+    }
+    std::sort(folds.begin(), folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine < b.endLine;
+    });
+    return folds;
+}
+
+// Dockerfile: each `FROM ...` starts a build stage that folds to the line before
+// the next stage.
+std::vector<FoldRegion> dockerfileStageFolds(std::string_view text) {
+    std::vector<FoldRegion> folds;
+    std::vector<Size> stages;
+    Size lineIndex = 0;
+    Size offset = 0;
+    const Size size = text.size();
+    while (offset <= size && offset <= kMaxLazyStructureBytes) {
+        const Size eol = text.find('\n', offset);
+        const Size end = eol == std::string_view::npos ? size : eol;
+        std::string_view line = text.substr(offset, end - offset);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        Size first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        const std::string_view trimmed = line.substr(first);
+        const auto matchesKeyword = [&](std::string_view keyword) {
+            return trimmed.size() >= keyword.size() &&
+                   equalsIgnoreCaseAscii(trimmed.substr(0, keyword.size()), keyword) &&
+                   (trimmed.size() == keyword.size() || trimmed[keyword.size()] == ' ' ||
+                    trimmed[keyword.size()] == '\t');
+        };
+        if (matchesKeyword("FROM")) stages.push_back(lineIndex);
+        ++lineIndex;
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+    }
+    for (Size i = 0; i < stages.size(); ++i) {
+        const Size start = stages[i];
+        const Size end = i + 1 < stages.size() ? stages[i + 1] - 1 : (lineIndex > 0 ? lineIndex - 1 : 0);
+        if (end > start) folds.push_back(FoldRegion{start, end});
+    }
+    return folds;
+}
+
+// SQL: fold `BEGIN ... END` blocks (PL/SQL, T-SQL, SQLite triggers).
+std::vector<FoldRegion> sqlBlockFolds(std::string_view text) {
+    std::vector<FoldRegion> folds;
+    std::vector<Size> begins;
+    Size lineIndex = 0;
+    Size offset = 0;
+    const Size size = text.size();
+    while (offset <= size && offset <= kMaxLazyStructureBytes) {
+        const Size eol = text.find('\n', offset);
+        const Size end = eol == std::string_view::npos ? size : eol;
+        std::string_view line = text.substr(offset, end - offset);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        Size first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        const std::string_view trimmed = line.substr(first);
+        const auto startsWithWord = [&](std::string_view word) {
+            return trimmed.size() >= word.size() &&
+                   equalsIgnoreCaseAscii(trimmed.substr(0, word.size()), word) &&
+                   (trimmed.size() == word.size() || trimmed[word.size()] == ' ' ||
+                    trimmed[word.size()] == '\t' || trimmed[word.size()] == ';');
+        };
+        if (startsWithWord("BEGIN")) {
+            begins.push_back(lineIndex);
+        } else if (startsWithWord("END") && !begins.empty()) {
+            const Size start = begins.back();
+            begins.pop_back();
+            if (lineIndex > start) folds.push_back(FoldRegion{start, lineIndex});
+        }
+        ++lineIndex;
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+    }
+    std::sort(folds.begin(), folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine < b.endLine;
+    });
+    return folds;
+}
+
+// Supplemental section folds for rule-only configuration languages whose lexical
+// structure scanner has no brace/indent blocks (T2.1 / BR-60): an INI section or
+// a Makefile target folds up to the line before the next section/target.
+std::vector<FoldRegion> sectionFolds(std::string_view text, LanguageId language) {
+    switch (language) {
+        case LanguageId::Css:
+            return braceBlockFolds(text);
+        case LanguageId::Html:
+        case LanguageId::Xml:
+            return markupTagFolds(text);
+        case LanguageId::Dockerfile:
+            return dockerfileStageFolds(text);
+        case LanguageId::Sql:
+            return sqlBlockFolds(text);
+        default:
+            break;
+    }
+    std::vector<FoldRegion> folds;
+    if (language != LanguageId::Ini && language != LanguageId::Makefile) return folds;
+    std::vector<Size> headers;
+    Size lineCount = 0;
+    Size offset = 0;
+    const Size size = text.size();
+    while (offset <= size && offset <= kMaxLazyStructureBytes) {
+        const Size eol = text.find('\n', offset);
+        const Size end = eol == std::string_view::npos ? size : eol;
+        std::string_view line = text.substr(offset, end - offset);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        Size first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        const std::string_view trimmed = line.substr(first);
+        bool header = false;
+        if (language == LanguageId::Ini) {
+            header = trimmed.size() >= 3 && trimmed.front() == '[' && trimmed.back() == ']';
+        } else if (!line.empty() && line.front() != '\t' && !trimmed.empty() && trimmed.front() != '#') {
+            const Size colon = trimmed.find(':');
+            if (colon != std::string_view::npos && colon > 0) {
+                header = true;
+                for (Size i = 0; i < colon; ++i) {
+                    const char c = trimmed[i];
+                    if (c == '=' || c == '/' || c == ' ' || c == '\t' || c == '"' || c == '\'' ||
+                        c == ';') {
+                        header = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (header) headers.push_back(lineCount);
+        ++lineCount;
+        if (eol == std::string_view::npos) break;
+        offset = eol + 1;
+    }
+    for (Size i = 0; i < headers.size(); ++i) {
+        const Size start = headers[i];
+        const Size end = i + 1 < headers.size() ? headers[i + 1] - 1 : (lineCount > 0 ? lineCount - 1 : 0);
+        if (end > start) folds.push_back(FoldRegion{start, end});
+    }
+    std::sort(folds.begin(), folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine < b.endLine;
+    });
+    return folds;
+}
+
 }  // namespace
 
 struct DocumentAnalyzer::Impl {
@@ -1167,9 +1426,23 @@ struct DocumentAnalyzer::Impl {
     BreadcrumbTracker tracker;
     bool trackerValid = false;
     // Lazy query caches: the first analysis frame only builds what the viewport
-    // needs; folds/outline/breadcrumbs are materialised on first query.
+    // needs; outline/breadcrumbs may still be materialised on first query.
     bool scopesBuilt = false;
     bool foldsBuilt = false;
+
+    // T2.1 (HL-R8-01 / BR-60): folds are published through AnalysisResult::folds
+    // right after the analysis completes - the viewport reads the result
+    // directly for the gutter arrows and never issues a lazy query. The cache
+    // survives incremental edits by a cheap line shift so typing never pays a
+    // full-document tree-sitter fold rebuild.
+    std::vector<FoldRegion> foldCache;
+    bool eagerFoldsPending = false;
+    // Line delta / dirty window of the last incremental parse, used to shift the
+    // cached fold regions.
+    bool foldShiftValid = false;
+    Size foldShiftStartLine = 0;
+    Size foldShiftOldEndLine = 0;
+    std::int32_t foldShiftDelta = 0;
 
     // T1.4: 64-bit lexical line-state cache. It lets the viewport slice start at
     // the line where the currently open multi-line comment/string began, so
@@ -1227,6 +1500,9 @@ struct DocumentAnalyzer::Impl {
         lineStateRevisionValid = false;
         lexicalStructureRevision = 0;
         lexicalStructureValid = false;
+        foldCache.clear();
+        eagerFoldsPending = false;
+        foldShiftValid = false;
     }
 
     void detectLanguage() {
@@ -1236,7 +1512,21 @@ struct DocumentAnalyzer::Impl {
             language = documentLanguage;
             return;
         }
-        language = LanguageRegistry::fromPath(path::PathToUtf8(document->path()));
+        LanguageId detected = LanguageRegistry::fromPath(path::PathToUtf8(document->path()));
+        if (detected == LanguageId::PlainText) {
+            // T2.2 (HL-R8-02 / BR-61): extension-less documents are sniffed from
+            // their first 4 KB (shebang / XML / HTML / INI / Dockerfile / real
+            // Makefile rules). The snapshot is cached per revision, so this stays
+            // cheap even when analyze() runs on every paint.
+            constexpr Size kSniffBytes = 4 * 1024;
+            const std::shared_ptr<const std::string> snapshot = document->snapshot();
+            if (snapshot && !snapshot->empty()) {
+                const std::string_view prefix(snapshot->data(),
+                                              std::min<Size>(snapshot->size(), kSniffBytes));
+                detected = LanguageFromContent(prefix);
+            }
+        }
+        language = detected;
     }
 
     // Prepares the tree-sitter parser/subtree pool with the document's first
@@ -1400,8 +1690,36 @@ struct DocumentAnalyzer::Impl {
         return true;
     }
 
-    // Bracket-bomb guard: a cheap lexical probe skips the full AST depth walk
-    // for ordinary files (which would otherwise cost an O(nodes) traversal on
+    // Publishes the freshly built fold index into the result and remembers it for
+    // incremental line shifting (T2.1).
+    void publishFolds() {
+        result.folds = tracker.folds();
+        foldCache = result.folds;
+    }
+
+    // Cheap line-drift compensation for the cached fold regions after an
+    // incremental edit: regions above/below the dirty window are kept, those after
+    // it are shifted by the edit's line delta and regions overlapping the edit are
+    // dropped (the lazy query or next full rebuild restores them verbatim).
+    std::vector<FoldRegion> shiftedFolds() const {
+        std::vector<FoldRegion> shifted;
+        shifted.reserve(foldCache.size());
+        for (const FoldRegion& region : foldCache) {
+            if (region.endLine < foldShiftStartLine) {
+                shifted.push_back(region);
+            } else if (region.startLine > foldShiftOldEndLine) {
+                const std::int64_t start =
+                    static_cast<std::int64_t>(region.startLine) + foldShiftDelta;
+                const std::int64_t end = static_cast<std::int64_t>(region.endLine) + foldShiftDelta;
+                if (start >= 0 && end >= start) {
+                    shifted.push_back(FoldRegion{static_cast<Size>(start), static_cast<Size>(end)});
+                }
+            }
+        }
+        return shifted;
+    }
+
+    // Bracket-bomb guard: a cheap lexical probe skips the full AST depth walk    // for ordinary files (which would otherwise cost an O(nodes) traversal on
     // every first frame). The guard still runs for anything suspicious.
     bool exceedsNesting(const TsTree& candidate, std::string_view text) const {
         if (!candidate.valid()) return false;
@@ -1717,6 +2035,15 @@ struct DocumentAnalyzer::Impl {
                 }
             }
         }
+        // Rule-only section formats (INI sections / Makefile targets) have no
+        // brace or indent blocks in the lexical scanner; derive section folds so
+        // the gutter still offers folding (T2.1 / BR-60).
+        if (options.enableFolds && result.folds.empty()) {
+            result.folds = sectionFolds(text, language);
+        }
+        // Keep the eager fold cache in sync so the next incremental edit can line
+        // shift it (T2.1 / BR-60).
+        foldCache = result.folds;
     }
 
     void applyJsonStructure(std::string_view text, Size firstLine, Size lineCount) {
@@ -1732,6 +2059,7 @@ struct DocumentAnalyzer::Impl {
                                     ? document->buffer().lineStart(std::min(firstLine, lineCount - 1))
                                     : 0;
         result.breadcrumbs = tracker.breadcrumbsAt(lineOffset, text);
+        foldCache = result.folds;
     }
 };
 
@@ -1798,7 +2126,9 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
 
     const bool sameRevision = state.hasResult && revision == state.lastAnalyzedRevision;
     const bool sameViewport = firstLine == state.lastFirstLine && lastLine == state.lastLastLine;
-    if (!force && sameRevision && sameViewport && !state.fullParsePending) return state.result;
+    if (!force && sameRevision && sameViewport && !state.fullParsePending && !state.eagerFoldsPending) {
+        return state.result;
+    }
 
     auto snapshot = doc.snapshot();
     if (!snapshot) {
@@ -1897,6 +2227,7 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
 
     // ---- parse (full or incremental) --------------------------------------
     bool rebuild = false;
+    bool incrementalRebuild = false;
     const bool revisionChanged = !state.shadowText || revision != state.shadowRevision;
     if (revisionChanged && state.tree.valid() && state.pendingChanges.empty()) {
         // Changed without a notifyChange() hint: force a clean full parse.
@@ -2038,6 +2369,25 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
                 state.shadowRevision = revision;
                 state.pendingChanges.clear();
                 rebuild = true;
+                incrementalRebuild = true;
+                // Record the edit's line window so the cached fold regions can be
+                // shifted instead of rebuilt from scratch (typing stays cheap).
+                state.foldShiftValid = true;
+                state.foldShiftStartLine = startPosition.line;
+                const auto countNewlines = [](std::string_view value) {
+                    Size count = 0;
+                    for (const char c : value) {
+                        if (c == '\n') ++count;
+                    }
+                    return count;
+                };
+                const Size oldChangedBytes = dirtyOldEnd - dirtyStart;
+                const Size newChangedBytes = static_cast<Size>(newEndSigned) - dirtyStart;
+                const Size oldChangedLines = countNewlines(oldText.substr(dirtyStart, oldChangedBytes));
+                const Size newChangedLines = countNewlines(std::string_view(text).substr(dirtyStart, newChangedBytes));
+                state.foldShiftOldEndLine = state.foldShiftStartLine + oldChangedLines;
+                state.foldShiftDelta =
+                    static_cast<std::int32_t>(newChangedLines) - static_cast<std::int32_t>(oldChangedLines);
             } else {
                 state.tree.reset();
                 state.fullReload = true;
@@ -2058,9 +2408,8 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
     }
 
     if (rebuild) {
-        // Lazy query caches: only the syntax diagnostics are produced in the
-        // frame budget. Folds/outline/breadcrumbs are built on first query so
-        // the first frame stays inside AC-03 (<40 ms for 10k lines).
+        // Only the syntax diagnostics are produced inside the frame budget;
+        // outline/breadcrumbs stay query-driven (AC-03).
         state.invalidateTracker();
         if (state.isJsonLanguage()) {
             // JSON structure (folds/outline/diagnostics) comes from the O(n)
@@ -2069,6 +2418,32 @@ const AnalysisResult& DocumentAnalyzer::analyze(bool force) {
         }
         state.collectSyntaxDiagnostics(text);
         publishNeeded = true;
+    }
+
+    // ---- fold index publication (T2.1 / HL-R8-01 / BR-60) -----------------
+    // The viewport reads AnalysisResult::folds directly for the fold gutter
+    // arrows; it never calls foldRegions(), so the fold index can no longer stay
+    // lazy-only (that used to leave every Tree-sitter language without arrows).
+    if (state.options.enableFolds && state.tree.valid() && !state.fullParsePending) {
+        if (incrementalRebuild && state.foldShiftValid && !state.foldCache.empty()) {
+            // Typing: shift the cached regions by the edit's line delta (O(folds))
+            // instead of paying a full-document fold-query rebuild per keystroke.
+            state.result.folds = state.shiftedFolds();
+            state.foldCache = state.result.folds;
+        } else if (!state.foldsBuilt) {
+            // Full (re)parse: build once. Very large documents are spread over two
+            // frames so a single paint never blows the AC-03 budget.
+            constexpr Size kEagerFoldsBytes = 4 * 1024 * 1024;
+            if (text.size() <= kEagerFoldsBytes || state.eagerFoldsPending) {
+                state.lastText = snapshot;
+                if (state.ensureFolds()) {
+                    state.publishFolds();
+                }
+                state.eagerFoldsPending = false;
+            } else {
+                state.eagerFoldsPending = true;
+            }
+        }
     }
 
     // ---- assemble the analysis result -------------------------------------

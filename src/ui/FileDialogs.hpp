@@ -41,9 +41,9 @@ struct QuickFixDiffLine {
 
 // About card with the product name, version and MIT licence notice.
 void ShowAboutCard(HWND owner, std::string_view version);
-// Keyboard-shortcut reference card: rows of (shortcut, command name).
-void ShowShortcutsCard(HWND owner,
-                       const std::vector<std::pair<std::string, std::string>>& rows);
+// v1.3.0 (BR-59 / UX-R8-03): the static "keyboard shortcut" text card is gone;
+// the Help menu opens the interactive ShortcutMapDialog (src/ui/ShortcutMapDialog)
+// instead, so this module only keeps the about + Quick Fix preview cards.
 // Red/green Quick Fix difference preview. Returns true only when the user
 // explicitly confirms with the apply button; Enter / default focus stays on
 // cancel so a stray key press can never rewrite source code.

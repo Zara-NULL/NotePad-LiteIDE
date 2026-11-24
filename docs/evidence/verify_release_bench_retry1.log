@@ -1,0 +1,60 @@
+Randomness seeded to: 3933251600
+[toolchain-bench] round=1 direct_ms=569.2 vcvars_ms=1949.4
+[toolchain-bench] round=2 direct_ms=566.7 vcvars_ms=1945.7
+[toolchain-bench] round=3 direct_ms=585.1 vcvars_ms=1928.9
+[toolchain-bench] round=4 direct_ms=573.3 vcvars_ms=1860.5
+[toolchain-bench] round=5 direct_ms=577.5 vcvars_ms=1967.1
+[toolchain-bench] round=6 direct_ms=575.1 vcvars_ms=2040.0
+[toolchain-bench] round=7 direct_ms=564.0 vcvars_ms=1959.6
+[toolchain-bench] round=8 direct_ms=565.7 vcvars_ms=1964.5
+[toolchain-bench] round=9 direct_ms=592.1 vcvars_ms=2018.1
+[toolchain-bench] round=10 direct_ms=566.7 vcvars_ms=1952.2
+[toolchain-bench] rounds=10
+[toolchain-bench] source=D:\DSh workspace\NotePad-LiteIDE\samples/hello.cpp
+[toolchain-bench] env_cache_load_us=339
+[toolchain-bench] cmd_startup_ms=26.1
+[toolchain-bench] direct_env_bringup_banner_ms=85.7
+[toolchain-bench] vcvars_env_bringup_banner_ms=1573.4
+[toolchain-bench] env_bringup_saved_ms=1487.8
+[toolchain-bench] direct_compile_ms=571.2
+[toolchain-bench] vcvars_compile_ms=1955.9
+[toolchain-bench] total_saved_ms=1464.8
+[toolchain-bench] skip_rebuild_ms=5.9 first_build_ms=696.8 ok=1/1
+[toolchain-bench] skip_banner=使用缓存工具链: MSVC 19.51.36260 x64 (VS 2026) (缓存直注 0ms, /MP) (无改动跳过编译，缓存命中)
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+npide_bench.exe is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+Toolchain benchmark: vcvars64 baseline vs cached direct injection
+-------------------------------------------------------------------------------
+D:\DSh workspace\NotePad-LiteIDE\tests\bench\bench_toolchain_vcvars.cpp(484)
+...............................................................................
+
+D:\DSh workspace\NotePad-LiteIDE\tests\bench\bench_toolchain_vcvars.cpp(577): FAILED:
+  CHECK( savedMs >= kMinSavedMs )
+with expansion:
+  1464.83489999999983411 >= 1500.0
+with message:
+  toolchain: MSVC 19.51.36260 x64 (VS 2026), vcvars64: D:\VS2026\VS2026\VC\
+  Auxiliary\Build\vcvars64.bat
+
+[bench] 100MB mapped load + line index: 37.07 ms, lines=1082001, mem=pieces=1 lines=1082001 bytes=104954000 addBytes=0 mapped=1 undo=0 redo=0 approxMemory=13119823
+[bench] PieceTable random insert/erase: total 0.80 ms, avg 0.0004 ms/op (2000 ops)
+[bench] PieceTable undo: 1000 ops in 0.32 ms
+[bench] GB18030 decode: 5.93 ms, 888890 -> 1068890 bytes
+[bench] 1M-line literal search: best 71.15 ms, matches=1004
+[bench] 1M-line regex search: best 177.44 ms, matches=1004
+[bench] 10k-line C++ first analyze: 3.10 ms, spans=1714, folds=0
+[bench] incremental re-highlight median: 0.187 ms
+[bench] breadcrumb query p95: 0.0007 ms
+[bench] completion median: 2.015 ms
+[bench] toolchain snapshot load median: 0.026 ms
+[bench] env block build: 0.0145 ms (662 wchars)
+[bench] command line quoting 2000x: 0.529 ms
+[bench] snapshot first=0.21 ms cached=0.0003 ms size=2317857
+===============================================================================
+test cases:  9 |  8 passed | 1 failed
+assertions: 78 | 77 passed | 1 failed
+

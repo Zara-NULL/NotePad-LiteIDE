@@ -411,3 +411,36 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 3. **ASan/Fuzz 运行**：`tests/fuzz/npide_fuzz_smoke` 目标与 `windows-x64-asan` 预设已就绪（见 `docs/ARCHITECTURE.md` v1.0.1 增补），但本报告未执行百万级变异运行 → 保留为人工/CI 门禁项。
 4. `clangd --enable-config=false` 硬开关仍建议在集成阶段补（trusted 态读取工作区 `.clangd` 属允许行为）。
 5. 手动添加 L3 工具链的构建执行策略（P1-3）不在本次安全修复范围，保持“安全拒绝”现状。
+
+## 17 v1.3.0 安全复核增补（八次审查整改）
+
+### 17.1 新增系统 API：Windows Compression API（`Cabinet.dll`）
+
+v1.3.0 为压缩内嵌的 Tree-sitter 解析表，运行期首次使用某语言时调用
+`CreateDecompressor` / `Decompress` / `CloseDecompressor`（`Cabinet.dll`，Windows 8+ 文档化
+Compression API，MSZIP 算法）。安全结论：
+
+- **系统组件、零新增随包 DLL**：`Cabinet.dll` 是 Windows 系统 DLL（与 `user32`/`d2d1` 同级），
+  `package.ps1` 的“非系统依赖必须为空”审计把 `CABINET.dll` 列入系统白名单后仍 PASS。
+- **零第三方解压代码**：没有 vendor 任何压缩/解压实现，压缩负载只由自己的构建期 dumper 生成，
+  且 dumper 在写盘前用同一 API 解压回读 `memcmp` 校验。
+- **不引入外部输入面**：解压的 payload 是编译期内嵌常量（不是用户文件/网络数据）；目标长度由
+  生成代码的常量给出，`Decompress` 输出长度不匹配即失败（fail-closed，`NPIDE_TABLES_FAILED`）。
+- **网络红线不变**：`SV-12` 仍断言 PE 导入表 0 个网络 DLL（`WS2_32/WININET/WINHTTP/URLMON/CRYPT32` 等）。
+
+### 17.2 进程启动红线复核（RED-05）
+
+- `RED-05`（禁 `cmd.exe`/`powershell`/`ShellExecute`）保持不变，且 v1.3.0 的 **npm `.cmd` LSP shim**
+  都没有破坏它：`LspManager::ResolveBatchShim()` 只做**静态文本解析**，从 shim 中提取 node.js 入口，
+  然后由 `ProcessRunner` 直接 `CreateProcessW(node.exe, ...)`；解析失败即 fail-closed，**绝不回退到
+  `cmd.exe`**。`tests/unit/intel_lsp_shim.cpp` 含“任何 launch plan 的 program 都不是 `.cmd/.bat`”的
+  全局断言矩阵，并用本机真实 `node.exe` 完成一次 initialize/hover 往返。
+- 生产代码仍无 `system()`/`popen`/`ShellExecute*`/`TrackPopupMenu` 调用（`grep` 证据见 §16 与
+  `tests/security/sv_11_sv12_audit.cpp`）。
+
+### 17.3 主题/外部规则与单 EXE 隔离复核
+
+- `ThemeManager::clampThemeVisibility()` 现覆盖 `editorBackground`/`gutterBackground`/
+  `gutterForeground`/`caret`（此前只兜底前景与 23 项 syntax），外部 JSON 置 `alpha=0` 不再让界面“隐身”。
+- `SyntaxRuleEngine` 在 `NPIDE_STANDALONE_EMBED_ONLY=1` 下拒绝加载外部 `syntaxes/` 目录，
+  且该宏同时下发给 `npide_intel_obj`（编译期闭环），单 EXE 产品不会读取产品目录外规则。

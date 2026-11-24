@@ -1,0 +1,21 @@
+Test project D:/DSh workspace/NotePad-LiteIDE/build/asan
+    Start 1: npide_test_core
+1/8 Test #1: npide_test_core ..................   Passed   14.80 sec
+    Start 2: npide_test_security
+2/8 Test #2: npide_test_security ..............   Passed    1.92 sec
+    Start 3: npide_test_editor
+3/8 Test #3: npide_test_editor ................   Passed    1.87 sec
+    Start 4: npide_test_intel
+4/8 Test #4: npide_test_intel .................   Passed   14.13 sec
+    Start 5: npide_test_toolchain
+5/8 Test #5: npide_test_toolchain .............   Passed    7.45 sec
+    Start 6: npide_fuzz_smoke
+6/8 Test #6: npide_fuzz_smoke .................   Passed    4.99 sec
+    Start 7: npide_bench
+7/8 Test #7: npide_bench ......................   Passed   75.50 sec
+    Start 8: npide_mock_lsp_server
+8/8 Test #8: npide_mock_lsp_server ............   Passed    0.04 sec
+
+100% tests passed, 0 tests failed out of 8
+
+Total Test time (real) = 121.25 sec

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -33,6 +34,8 @@ constexpr float kScrollbarSize = 12.0f;
 constexpr float kTextPaddingTop = 6.0f;
 constexpr float kTextPaddingLeft = 8.0f;
 constexpr float kGutterPadding = 10.0f;
+// v1.3.0 T2.1: clickable fold-arrow hot zone at the left edge of the gutter.
+constexpr float kFoldArrowZone = 18.0f;
 constexpr float kSquiggleHeight = 3.0f;
 constexpr Size kMaxLongLineRender = 20000;
 
@@ -186,7 +189,165 @@ ParsedSnippet ParseSnippetTemplate(std::string_view templateText) {
     return parsed;
 }
 
+// ---- v1.3.0 T2.5 signature-scan byte helpers -----------------------------
+bool IsIdentByte(char ch) {
+    const unsigned char byte = static_cast<unsigned char>(ch);
+    return ch == '_' || std::isalnum(byte) != 0 || byte >= 0x80;
+}
+
+bool IsIdentStartByte(char ch) {
+    const unsigned char byte = static_cast<unsigned char>(ch);
+    return ch == '_' || std::isalpha(byte) != 0 || byte >= 0x80;
+}
+
 }  // namespace
+
+// v1.3.0 T2.5 (XREF-R8-01 / BR-64): signature-help context scanner. The old
+// implementation required the byte right before the caret to be '(' and bailed
+// out on every other keystroke, so typing ',' (the second, third, ... argument)
+// never refreshed activeParameter. Scanning forward from the statement start and
+// keeping a small stack of open '(' frames both skips nested calls / strings and
+// yields the comma count of the innermost still-unclosed call.
+SignatureScan ScanSignatureContext(std::string_view text, Size caretOffset) {
+    SignatureScan result;
+    if (text.empty()) return result;
+    const Size caret = std::min<Size>(caretOffset, text.size());
+    if (caret == 0) return result;
+    // Bounded look-back keeps the scan O(8 KB) per keystroke. Snapping to the
+    // line start means the string/comment state at the origin is clean.
+    constexpr Size kMaxLookBack = 8192;
+    Size scanStart = caret > kMaxLookBack ? caret - kMaxLookBack : 0;
+    while (scanStart > 0 && text[scanStart - 1] != '\n') --scanStart;
+    struct OpenFrame {
+        Size offset = 0;
+        Size commas = 0;
+    };
+    std::vector<OpenFrame> stack;
+    bool inString = false;
+    char quote = 0;
+    bool inLineComment = false;
+    bool inBlockComment = false;
+    for (Size i = scanStart; i < caret; ++i) {
+        const char ch = text[i];
+        if (inLineComment) {
+            if (ch == '\n') inLineComment = false;
+            continue;
+        }
+        if (inBlockComment) {
+            if (ch == '*' && i + 1 < caret && text[i + 1] == '/') {
+                inBlockComment = false;
+                ++i;
+            }
+            continue;
+        }
+        if (inString) {
+            if (ch == '\\') {
+                if (i + 1 < caret) ++i;
+                continue;
+            }
+            if (ch == quote) inString = false;
+            continue;
+        }
+        if (ch == '/' && i + 1 < caret) {
+            if (text[i + 1] == '/') {
+                inLineComment = true;
+                ++i;
+                continue;
+            }
+            if (text[i + 1] == '*') {
+                inBlockComment = true;
+                ++i;
+                continue;
+            }
+        }
+        if (ch == '"' || ch == '\'' || ch == '`') {
+            inString = true;
+            quote = ch;
+            continue;
+        }
+        if (ch == '(') {
+            stack.push_back(OpenFrame{i, 0});
+            continue;
+        }
+        if (ch == ')') {
+            if (!stack.empty()) stack.pop_back();
+            continue;
+        }
+        if (ch == ',' && !stack.empty()) ++stack.back().commas;
+    }
+    if (stack.empty()) return result;
+    const OpenFrame frame = stack.back();
+    // Callee identifier immediately before the unmatched '('.
+    Size nameEnd = frame.offset;
+    while (nameEnd > scanStart && (text[nameEnd - 1] == ' ' || text[nameEnd - 1] == '\t')) {
+        --nameEnd;
+    }
+    Size nameStart = nameEnd;
+    while (nameStart > scanStart && IsIdentByte(text[nameStart - 1])) --nameStart;
+    if (nameEnd == nameStart) return result;
+    if (!IsIdentStartByte(text[nameStart])) return result;
+    result.found = true;
+    result.openParen = frame.offset;
+    result.calleeStart = nameStart;
+    result.calleeEnd = nameEnd;
+    result.activeParameter = frame.commas;
+    return result;
+}
+
+// v1.3.0 T2.5 (XREF-R8-01 / BR-64): navigation-history stack. The host pushes the
+// source position before a jump and the destination position after it landed;
+// back/forward then only move the cursor inside the recorded list. This makes the
+// first Alt+Left fire immediately (index 1 -> 0) and A -> B -> C round-trip
+// exactly (B is never skipped and C is never lost).
+bool NavigationHistoryPush(std::vector<std::pair<std::string, Position>>& history,
+                           std::size_t& index, const std::string& file, Position position,
+                           std::size_t maxEntries) {
+    if (file.empty()) return false;
+    if (!history.empty() && index < history.size()) {
+        const auto& current = history[index];
+        if (current.first == file && current.second == position) return false;
+    }
+    if (history.empty()) {
+        history.emplace_back(file, position);
+        index = 0;
+        return true;
+    }
+    const std::size_t nextIndex = std::min(index + 1, history.size());
+    history.resize(nextIndex);  // identical to the old forward-branch truncation
+    history.emplace_back(file, position);
+    if (maxEntries != 0 && history.size() > maxEntries) {
+        const std::size_t drop = history.size() - maxEntries;
+        history.erase(history.begin(),
+                      history.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    index = history.size() - 1;
+    return true;
+}
+
+std::optional<std::pair<std::string, Position>> NavigationHistoryBack(
+    const std::vector<std::pair<std::string, Position>>& history, std::size_t& index) {
+    if (history.empty() || index == 0 || index > history.size()) return std::nullopt;
+    --index;
+    if (index >= history.size()) return std::nullopt;
+    return history[index];
+}
+
+std::optional<std::pair<std::string, Position>> NavigationHistoryForward(
+    const std::vector<std::pair<std::string, Position>>& history, std::size_t& index) {
+    if (history.empty() || index + 1 >= history.size()) return std::nullopt;
+    ++index;
+    if (index >= history.size()) return std::nullopt;
+    return history[index];
+}
+
+bool IsMemberAccessContext(std::string_view text, Size offset) {
+    if (offset == 0 || offset > text.size()) return false;
+    const char last = text[offset - 1];
+    if (last == '.' || last == ':') return true;  // . or :: (second ':' typed)
+    // C / C++ / Rust pointer member access: `ptr->`.
+    if (offset >= 2 && text[offset - 2] == '-' && text[offset - 1] == '>') return true;
+    return false;
+}
 
 EditorViewport::EditorViewport() = default;
 
@@ -249,6 +410,14 @@ void EditorViewport::setDocument(std::shared_ptr<TextDocument> document,
     codeLensHover_ = -1;
     hoverWord_.clear();
     endSnippetSession();
+    // v1.3.0 T2.1: fold regions belong to the previous document; reset the whole
+    // fold state (document line space changed).
+    foldRegions_.clear();
+    foldedRegions_.clear();
+    foldChipRects_.clear();
+    foldLayout_ = FoldLayout{};
+    foldLayoutDirty_ = true;
+    lastKnownLineCount_ = document_ != nullptr ? document_->lineCount() : 0;
     ensureMetrics();
     invalidateLayout();
 }
@@ -264,6 +433,7 @@ void EditorViewport::setSettings(const EditorSettings& settings) {
         lineLayouts_.clear();
         metricsDirty_ = true;
         wrapMapDirty_ = true;
+        foldLayoutDirty_ = true;
     }
 }
 
@@ -308,6 +478,7 @@ void EditorViewport::ensureMetrics() {
         if (count != lineCountCache_) {
             lineCountCache_ = count;
             wrapMapDirty_ = true;
+            foldLayoutDirty_ = true;
         }
         float gutter = 0.0f;
         if (settings_.showLineNumbers) {
@@ -335,6 +506,7 @@ void EditorViewport::ensureMetrics() {
 void EditorViewport::rebuildWrapMap() {
     wrapCounts_.clear();
     wrapStarts_.clear();
+    foldLayoutDirty_ = true;
     if (!settings_.wordWrap || !document_) return;
     const Size count = document_->lineCount();
     if (count == 0 || count > 500000) return;
@@ -367,11 +539,22 @@ void EditorViewport::rebuildWrapMap() {
 }
 
 Size EditorViewport::visualLineCount() const {
+    ensureFoldLayout();
+    if (foldLayout_.active && foldLayout_.totalDisplay > 0) return foldLayout_.totalDisplay;
     if (settings_.wordWrap && !wrapStarts_.empty()) return wrapStarts_.back();
-    return lineCountCache_ == 0 ? 1 : lineCountCache_;
+    // Head-less (no font metrics yet) callers still get the document line count.
+    const Size count = lineCountCache_ != 0
+                           ? lineCountCache_
+                           : (document_ != nullptr ? document_->lineCount() : 0);
+    return count == 0 ? 1 : count;
 }
 
 float EditorViewport::lineTop(Size logicalLine) const {
+    ensureFoldLayout();
+    if (foldLayout_.active && logicalLine < foldLayout_.docToDisplayStart.size()) {
+        return kTextPaddingTop + static_cast<float>(foldLayout_.docToDisplayStart[logicalLine]) *
+                                      lineHeight_;
+    }
     if (settings_.wordWrap && logicalLine < wrapStarts_.size()) {
         return kTextPaddingTop + static_cast<float>(wrapStarts_[logicalLine]) * lineHeight_;
     }
@@ -383,6 +566,17 @@ float EditorViewport::visualLineTop(Size visualIndex) const {
 }
 
 Size EditorViewport::visualIndexOf(Size logicalLine, Size byteColumn) {
+    ensureFoldLayout();
+    if (foldLayout_.active && logicalLine < foldLayout_.docToDisplayStart.size()) {
+        Size segment = 0;
+        if (settings_.wordWrap && logicalLine < wrapCounts_.size()) {
+            const float x = columnX(logicalLine, byteColumn);
+            const float area = std::max(40.0f, textAreaWidthCache_);
+            segment = static_cast<Size>(std::max(0.0f, std::floor(x / area)));
+            segment = std::min(segment, std::max<Size>(1, wrapCounts_[logicalLine]) - 1);
+        }
+        return foldLayout_.docToDisplayStart[logicalLine] + segment;
+    }
     if (!settings_.wordWrap || wrapStarts_.empty()) return logicalLine;
     const Size start = wrapStarts_[std::min(logicalLine, wrapCounts_.size())];
     const float x = columnX(logicalLine, byteColumn);
@@ -392,9 +586,25 @@ Size EditorViewport::visualIndexOf(Size logicalLine, Size byteColumn) {
 }
 
 Size EditorViewport::logicalLineForVisual(Size visualIndex, Size* segment) const {
+    ensureFoldLayout();
+    if (foldLayout_.active && !foldLayout_.displayToDoc.empty()) {
+        const Size visual = std::min(visualIndex, foldLayout_.displayToDoc.size() - 1);
+        const Size line = foldLayout_.displayToDoc[visual];
+        if (segment != nullptr) {
+            if (line < foldLayout_.docToDisplayStart.size()) {
+                *segment = visual - foldLayout_.docToDisplayStart[line];
+            } else {
+                *segment = 0;
+            }
+        }
+        return line;
+    }
     if (!settings_.wordWrap || wrapStarts_.empty()) {
         if (segment != nullptr) *segment = 0;
-        return std::min(visualIndex, lineCountCache_ == 0 ? 0 : lineCountCache_ - 1);
+        const Size count = lineCountCache_ != 0
+                               ? lineCountCache_
+                               : (document_ != nullptr ? document_->lineCount() : 0);
+        return std::min(visualIndex, count == 0 ? 0 : count - 1);
     }
     Size low = 0;
     Size high = wrapCounts_.size();
@@ -424,7 +634,7 @@ float EditorViewport::maxContentWidth() {
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
     for (int i = 0; i < count; ++i) {
-        const Size line = static_cast<Size>(first + i);
+        const Size line = docLineForDisplayLine(static_cast<Size>(std::max(0, first + i)));
         if (line >= lineCountCache_) break;
         const std::string text = document_ ? document_->lineText(line) : std::string();
         if (text.empty()) continue;
@@ -583,9 +793,14 @@ void EditorViewport::paint(D2DContext& ctx) {
 
     if (analyzer_ != nullptr) {
         const int first = visibleFirstLine();
-        analyzer_->setViewport(static_cast<Size>(std::max(0, first)),
-                               static_cast<Size>(std::max(0, first + visibleLineCount() + 2)));
+        // v1.3.0 T2.1: the analyzer viewport is expressed in document lines while
+        // screen rows skip folded bodies.
+        const Size firstDoc = docLineForDisplayLine(static_cast<Size>(std::max(0, first)));
+        const Size lastDoc = docLineForDisplayLine(
+            static_cast<Size>(std::max(0, first + visibleLineCount() + 2)));
+        analyzer_->setViewport(firstDoc, lastDoc + 1);
         analyzer_->analyze();
+        syncFoldRegionsFromAnalysis();
     }
     diagnostics_.clear();
     if (context_.diagnosticsProvider) diagnostics_ = context_.diagnosticsProvider();
@@ -603,6 +818,7 @@ void EditorViewport::paint(D2DContext& ctx) {
     drawSymbolOccurrences(ctx);
     drawIndentGuides(ctx);
     drawTextLines(ctx);
+    drawFoldChips(ctx);
     drawCtrlHoverUnderline(ctx);
     drawBracketMatch(ctx);
     drawSquiggles(ctx);
@@ -623,6 +839,7 @@ void EditorViewport::drawCurrentLine(D2DContext& ctx) {
     if (!settings_.highlightCurrentLine || !focused_) return;
     const Theme& theme = context_.theme->theme();
     const Size line = caret_.position.line;
+    if (lineHiddenByFold(line)) return;
     const float top = bounds_.top + lineTop(line) - scrollY_;
     if (top > bounds_.bottom || top + lineHeight_ < bounds_.top) return;
     ctx.fillRect(RectF::FromXYWH(bounds_.left + gutterWidth_, top, bounds_.width() - gutterWidth_,
@@ -636,12 +853,16 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
     const RectF gutter{bounds_.left, bounds_.top, bounds_.left + gutterWidth_, bounds_.bottom};
     ctx.fillRect(gutter, theme.code.gutterBackground);
     ctx.pushClip(gutter);
+    ensureFoldLayout();
     const Size currentLine = caret_.position.line;
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
     for (int i = 0; i < count; ++i) {
-        const Size line = static_cast<Size>(first + i);
+        const Size visual = static_cast<Size>(first + i);
+        Size segment = 0;
+        const Size line = logicalLineForVisual(visual, &segment);
         if (line >= lineCountCache_) break;
+        if (segment != 0) continue;  // wrap continuation rows share one number/arrow
         const float top = bounds_.top + lineTop(line) - scrollY_;
         if (top > bounds_.bottom) break;
         if (top + lineHeight_ < bounds_.top) continue;
@@ -654,8 +875,13 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
             ctx.fillRect(RectF::FromXYWH(bounds_.left, top, gutterWidth_, lineHeight_),
                          WithAlpha(theme.code.currentLineBackground, 0.8f));
         }
-        const bool foldHovered = hoverFoldLine_ == static_cast<int>(line) && hasFoldAt(line);
-        if (foldHovered) drawFoldArrow(ctx, line, top);
+        // v1.3.0 T2.1 fold affordance: a collapsed region always shows its arrow
+        // (so the hidden body is discoverable), an expanded one only while the
+        // gutter row is hovered — identical to the previous hover-only arrow.
+        const bool foldable = hasFoldableRegion(line);
+        const bool folded = foldable && isFoldStartFolded(line);
+        const bool foldHovered = foldable && hoverFoldLine_ == static_cast<int>(line);
+        if (folded || foldHovered) drawFoldArrow(ctx, line, top);
         // R1.1 / UI-DEF-01: RectF is {left, top, right, bottom}; the old code
         // passed a *height* as `bottom`, producing a negative-height rectangle for
         // every line below y=20 (line numbers were fully clipped).
@@ -672,7 +898,7 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
                                                ? theme.badgeError
                                                : theme.badgeWarning;
                 ctx.fillCircle(
-                    {bounds_.left + (foldHovered ? 15.0f : 4.0f), top + lineHeight_ * 0.5f},
+                    {bounds_.left + (foldable ? 15.0f : 4.0f), top + lineHeight_ * 0.5f},
                     2.5f, color);
                 break;
             }
@@ -687,14 +913,21 @@ void EditorViewport::drawSelection(D2DContext& ctx) {
     if (!caret_.hasSelection()) return;
     const Theme& theme = context_.theme->theme();
     const Range selection = caret_.range();
+    ensureFoldLayout();
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
     const D2D1_COLOR_F color = focused_ ? theme.code.selectionBackground
                                         : theme.code.selectionInactiveBackground;
     for (int i = 0; i < count; ++i) {
-        const Size line = static_cast<Size>(first + i);
+        const Size visual = static_cast<Size>(first + i);
+        Size segment = 0;
+        const Size line = logicalLineForVisual(visual, &segment);
         if (line >= lineCountCache_) break;
+        // A wrapped logical line is painted once (segments are handled by the
+        // text layout itself); folded body lines never get a selection row.
+        if (segment != 0) continue;
         if (line < selection.start.line || line > selection.end.line) continue;
+        if (lineHiddenByFold(line)) continue;
         const std::string text = lineText(line);
         Size startColumn = 0;
         Size endColumn = text.size();
@@ -735,12 +968,15 @@ void EditorViewport::drawSelection(D2DContext& ctx) {
 void EditorViewport::drawSearchHighlights(D2DContext& ctx) {
     if (searchMatches_.empty()) return;
     const Theme& theme = context_.theme->theme();
+    ensureFoldLayout();
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
     const Size firstLine = static_cast<Size>(std::max(0, first));
     const Size lastLine = firstLine + static_cast<Size>(count);
     for (const auto& match : searchMatches_) {
-        if (match.position.line < firstLine || match.position.line >= lastLine) continue;
+        if (lineHiddenByFold(match.position.line)) continue;
+        const Size display = displayLineForDocLine(match.position.line);
+        if (display == static_cast<Size>(-1) || display < firstLine || display >= lastLine) continue;
         const bool current = match.offset == currentSearchOffset_;
         const float x = bounds_.left + gutterWidth_ - scrollX_ + columnX(match.position.line,
                                                                         match.position.column);
@@ -759,12 +995,16 @@ void EditorViewport::drawSearchHighlights(D2DContext& ctx) {
 void EditorViewport::drawIndentGuides(D2DContext& ctx) {
     if (!settings_.showIndentGuides) return;
     const Theme& theme = context_.theme->theme();
+    ensureFoldLayout();
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
     const float baseX = bounds_.left + gutterWidth_ - scrollX_;
     for (int i = 0; i < count; ++i) {
-        const Size line = static_cast<Size>(first + i);
+        const Size visual = static_cast<Size>(first + i);
+        Size segment = 0;
+        const Size line = logicalLineForVisual(visual, &segment);
         if (line >= lineCountCache_) break;
+        if (segment != 0) continue;
         const std::string text = lineText(line);
         if (text.empty()) continue;
         Size columns = 0;
@@ -802,11 +1042,9 @@ void EditorViewport::drawTextLines(D2DContext& ctx) {
         if (line != 0 && line == lastLogical) continue;
         lastLogical = line;
         // In wrap mode, draw the logical line only once, when its first visual
-        // segment enters the viewport.
-        if (settings_.wordWrap && !wrapStarts_.empty() && wrapStarts_[line] != visual &&
-            visual != static_cast<Size>(first)) {
-            continue;
-        }
+        // segment enters the viewport. Folds map rows to document lines, so the
+        // check uses the segment returned by the (fold-aware) mapping.
+        if (settings_.wordWrap && segment != 0 && visual != static_cast<Size>(first)) continue;
         const float top = bounds_.top + lineTop(line) - scrollY_;
         if (top > bounds_.bottom) break;
         if (top + lineHeight_ * 4.0f < bounds_.top) continue;
@@ -906,8 +1144,10 @@ void EditorViewport::drawBracketMatch(D2DContext& ctx) {
     const auto drawAt = [&](Size offset) {
         if (offset >= document_->length()) return;
         const Position position = document_->buffer().positionAt(offset);
-        if (position.line < static_cast<Size>(std::max(0, visibleFirstLine())) ||
-            position.line > static_cast<Size>(visibleFirstLine() + visibleLineCount() + 1)) {
+        const Size display = displayLineForDocLine(position.line);
+        if (display == static_cast<Size>(-1)) return;
+        if (display < static_cast<Size>(std::max(0, visibleFirstLine())) ||
+            display > static_cast<Size>(visibleFirstLine() + visibleLineCount() + 1)) {
             return;
         }
         const float x = bounds_.left + gutterWidth_ - scrollX_ +
@@ -920,22 +1160,28 @@ void EditorViewport::drawBracketMatch(D2DContext& ctx) {
     drawAt(target);
     if (caretOffsetNow < document_->length()) {
         const Position current = document_->buffer().positionAt(caretOffsetNow);
-        const float x = bounds_.left + gutterWidth_ - scrollX_ +
-                        columnX(current.line, current.column);
-        const float top = bounds_.top + lineTop(current.line) - scrollY_;
-        ctx.strokeRect(RectF::FromXYWH(x - 1.0f, top + 1.0f, charWidth_ + 2.0f,
-                                       lineHeight_ - 2.0f),
-                       theme.code.bracketMatchBackground, 1.5f);
+        if (!lineHiddenByFold(current.line)) {
+            const float x = bounds_.left + gutterWidth_ - scrollX_ +
+                            columnX(current.line, current.column);
+            const float top = bounds_.top + lineTop(current.line) - scrollY_;
+            ctx.strokeRect(RectF::FromXYWH(x - 1.0f, top + 1.0f, charWidth_ + 2.0f,
+                                           lineHeight_ - 2.0f),
+                           theme.code.bracketMatchBackground, 1.5f);
+        }
     }
 }
 
 void EditorViewport::drawSquiggles(D2DContext& ctx) {
     const Theme& theme = context_.theme->theme();
+    ensureFoldLayout();
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
+    const Size firstDisplay = static_cast<Size>(std::max(0, first));
+    const Size lastDisplay = firstDisplay + static_cast<Size>(count);
     for (const auto& diagnostic : diagnostics_) {
-        if (diagnostic.range.start.line < static_cast<Size>(first) ||
-            diagnostic.range.start.line >= static_cast<Size>(first + count)) {
+        if (lineHiddenByFold(diagnostic.range.start.line)) continue;
+        const Size display = displayLineForDocLine(diagnostic.range.start.line);
+        if (display == static_cast<Size>(-1) || display < firstDisplay || display >= lastDisplay) {
             continue;
         }
         const Size line = diagnostic.range.start.line;
@@ -1100,25 +1346,65 @@ void EditorViewport::drawScrollbars(D2DContext& ctx) {
     }
 }
 
-bool EditorViewport::hasFoldAt(Size line) const {
-    if (analyzer_ == nullptr) return false;
-    const AnalysisResult& result = analyzer_->lastResult();
-    for (const auto& fold : result.folds) {
-        if (fold.startLine == line && fold.endLine > fold.startLine) return true;
-    }
-    return false;
-}
+bool EditorViewport::hasFoldAt(Size line) const { return hasFoldableRegion(line); }
 
 void EditorViewport::drawFoldArrow(D2DContext& ctx, Size line, float top) {
     const Theme& theme = context_.theme->theme();
     const float centerY = top + lineHeight_ * 0.5f;
     const float x = bounds_.left + 4.0f;
-    const float half = 4.0f;
-    ctx.drawLine({x, centerY - 2.0f}, {x + half, centerY + 1.5f}, theme.panelMutedForeground,
-                 1.4f);
-    ctx.drawLine({x + half, centerY + 1.5f}, {x + half * 2.0f, centerY - 2.0f},
-                 theme.panelMutedForeground, 1.4f);
-    (void)line;
+    const bool folded = isFoldStartFolded(line);
+    const D2D1_COLOR_F color = folded ? theme.accent : theme.panelMutedForeground;
+    if (folded) {
+        // Collapsed: right-pointing chevron (click to expand).
+        ctx.drawLine({x + 1.0f, centerY - 4.0f}, {x + 5.5f, centerY}, color, 1.6f);
+        ctx.drawLine({x + 5.5f, centerY}, {x + 1.0f, centerY + 4.0f}, color, 1.6f);
+    } else {
+        // Expanded: down-pointing chevron (click to collapse).
+        ctx.drawLine({x + 1.0f, centerY - 4.0f}, {x + 4.5f, centerY + 0.5f}, color, 1.5f);
+        ctx.drawLine({x + 8.5f, centerY - 4.0f}, {x + 4.5f, centerY + 0.5f}, color, 1.5f);
+    }
+}
+
+// v1.3.0 T2.1: the "⋯ N 行" summary chip drawn at the end of a collapsed line.
+// Clicking the chip expands the region (hit boxes are cached by this paint pass).
+void EditorViewport::drawFoldChips(D2DContext& ctx) {
+    foldChipRects_.clear();
+    if (foldedRegions_.empty() || context_.theme == nullptr || context_.fonts == nullptr ||
+        document_ == nullptr) {
+        return;
+    }
+    ensureFoldLayout();
+    if (!foldLayout_.active) return;
+    const Theme& theme = context_.theme->theme();
+    const int first = visibleFirstLine();
+    const int count = visibleLineCount() + 2;
+    const float baseX = bounds_.left + gutterWidth_ - scrollX_;
+    for (int i = 0; i < count; ++i) {
+        const Size visual = static_cast<Size>(first + i);
+        Size segment = 0;
+        const Size line = logicalLineForVisual(visual, &segment);
+        if (segment != 0) continue;
+        if (!isFoldStartFolded(line)) continue;
+        const Size hidden = foldHiddenLineCount(line);
+        if (hidden == 0) continue;
+        const std::string text = lineText(line);
+        const std::string label = "⋯ " + std::to_string(hidden) + " 行";
+        const float top = bounds_.top + lineTop(line) - scrollY_;
+        if (top > bounds_.bottom || top + lineHeight_ < bounds_.top) continue;
+        const float width = context_.fonts->measureWidth(label, context_.fonts->uiSmall()) + 12.0f;
+        float left = baseX + columnX(line, text.size()) + 10.0f;
+        const float rightLimit = bounds_.right - scrollbarInset() - width - 4.0f;
+        if (left > rightLimit) left = std::max(baseX + 4.0f, rightLimit);
+        const RectF chip = RectF::FromXYWH(left, top + 1.5f, width, lineHeight_ - 3.0f);
+        foldChipRects_.push_back({line, chip});
+        const bool hovered = hoverFoldLine_ == static_cast<int>(line);
+        ctx.fillRoundedRect(chip, 4.0f, WithAlpha(theme.accent, hovered ? 0.26f : 0.14f));
+        ctx.strokeRoundedRect(chip, 4.0f, WithAlpha(theme.accent, hovered ? 0.85f : 0.45f),
+                              1.0f);
+        ctx.drawText(label, context_.fonts->uiSmall(), chip, theme.accent,
+                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                     true);
+    }
 }
 
 int EditorViewport::diagnosticAt(PointF point) const {
@@ -1381,6 +1667,346 @@ bool EditorViewport::dismissTransientOverlays() {
 
 void EditorViewport::endSnippetSession() { snippet_ = SnippetSession{}; }
 
+// ------------------------------------------------- v1.3.0 T2.1 code folding
+
+Size EditorViewport::snippetSlotStart(Size index) const {
+    if (index >= snippet_.slots.size()) return 0;
+    return snippet_.slots[index].start;
+}
+
+Size EditorViewport::snippetSlotEnd(Size index) const {
+    if (index >= snippet_.slots.size()) return 0;
+    return snippet_.slots[index].end;
+}
+
+Size EditorViewport::foldEndFor(Size startLine) const {
+    for (const auto& region : foldRegions_) {
+        if (region.startLine == startLine && region.endLine > region.startLine) {
+            return region.endLine;
+        }
+    }
+    const auto folded = foldedRegions_.find(startLine);
+    if (folded != foldedRegions_.end()) return folded->second;
+    return startLine;
+}
+
+bool EditorViewport::hasFoldableRegion(Size docLine) const {
+    for (const auto& region : foldRegions_) {
+        if (region.startLine == docLine && region.endLine > region.startLine) return true;
+    }
+    return foldedRegions_.find(docLine) != foldedRegions_.end();
+}
+
+bool EditorViewport::isFoldStartFolded(Size docLine) const {
+    return foldedRegions_.find(docLine) != foldedRegions_.end();
+}
+
+void EditorViewport::pruneFoldedRegions() {
+    const Size count = document_ != nullptr ? document_->lineCount() : 0;
+    const bool haveAnalysisRegions = !foldRegions_.empty();
+    for (auto it = foldedRegions_.begin(); it != foldedRegions_.end();) {
+        const Size start = it->first;
+        if (document_ == nullptr || count == 0 || start >= count) {
+            it = foldedRegions_.erase(it);
+            continue;
+        }
+        bool analysisHasStart = false;
+        for (const auto& region : foldRegions_) {
+            if (region.startLine == start && region.endLine > region.startLine) {
+                analysisHasStart = true;
+                break;
+            }
+        }
+        // A fresh (non-empty) analysis that no longer reports a block at this
+        // start line means the construct was edited away: drop the collapsed
+        // state instead of hiding unrelated code.
+        if (haveAnalysisRegions && !analysisHasStart) {
+            it = foldedRegions_.erase(it);
+            continue;
+        }
+        Size end = std::min(foldEndFor(start), count - 1);
+        if (end <= start) {
+            it = foldedRegions_.erase(it);
+            continue;
+        }
+        it->second = end;
+        ++it;
+    }
+}
+
+void EditorViewport::setFoldRegions(std::vector<FoldRegion> regions) {
+    std::vector<FoldRegion> clean;
+    clean.reserve(regions.size());
+    for (const FoldRegion& region : regions) {
+        if (region.endLine <= region.startLine) continue;  // 1-line "fold" is useless
+        clean.push_back(region);
+    }
+    // Outer regions first for equal starts; dedupe afterwards.
+    std::sort(clean.begin(), clean.end(), [](const FoldRegion& a, const FoldRegion& b) {
+        if (a.startLine != b.startLine) return a.startLine < b.startLine;
+        return a.endLine > b.endLine;
+    });
+    clean.erase(std::unique(clean.begin(), clean.end(),
+                            [](const FoldRegion& a, const FoldRegion& b) {
+                                return a.startLine == b.startLine && a.endLine == b.endLine;
+                            }),
+                clean.end());
+    if (clean.size() == foldRegions_.size() &&
+        std::equal(clean.begin(), clean.end(), foldRegions_.begin(),
+                   [](const FoldRegion& a, const FoldRegion& b) {
+                       return a.startLine == b.startLine && a.endLine == b.endLine;
+                   })) {
+        return;
+    }
+    foldRegions_ = std::move(clean);
+    pruneFoldedRegions();
+    foldLayoutDirty_ = true;
+}
+
+bool EditorViewport::toggleFold(Size docLine) {
+    if (!hasFoldableRegion(docLine)) return false;
+    const auto folded = foldedRegions_.find(docLine);
+    if (folded != foldedRegions_.end()) {
+        foldedRegions_.erase(folded);
+    } else {
+        const Size end = foldEndFor(docLine);
+        if (end <= docLine) return false;
+        foldedRegions_[docLine] = end;
+    }
+    foldLayoutDirty_ = true;
+    foldChipRects_.clear();
+    ensureFoldLayout();
+    sanitizeCaretOutOfFolds();
+    clampScroll();
+    onCaretMoved(true);
+    if (context_.onScrollChanged) context_.onScrollChanged();
+    return true;
+}
+
+void EditorViewport::unfoldAll() {
+    if (foldedRegions_.empty()) return;
+    foldedRegions_.clear();
+    foldLayoutDirty_ = true;
+    foldChipRects_.clear();
+    ensureFoldLayout();
+    clampScroll();
+    if (context_.onScrollChanged) context_.onScrollChanged();
+}
+
+void EditorViewport::ensureFoldLayout() const {
+    if (foldLayoutDirty_ || !foldLayout_.valid) rebuildFoldLayout();
+}
+
+void EditorViewport::rebuildFoldLayout() const {
+    FoldLayout layout;
+    layout.valid = true;
+    const Size count = document_ != nullptr ? document_->lineCount() : 0;
+    // Collapsed ranges are already drift-compensated and re-anchored by
+    // setFoldRegions(); the layout must use the stored document lines verbatim so
+    // a stale analysis snapshot can never roll a user edit back.
+    std::vector<FoldRegion> collapsed;
+    collapsed.reserve(foldedRegions_.size());
+    for (const auto& entry : foldedRegions_) {
+        if (count == 0 || entry.first >= count) continue;
+        const Size end = std::min(entry.second, count - 1);
+        if (end <= entry.first) continue;
+        collapsed.push_back(FoldRegion{entry.first, end});
+    }
+    std::sort(collapsed.begin(), collapsed.end(),
+              [](const FoldRegion& a, const FoldRegion& b) { return a.startLine < b.startLine; });
+    layout.active = !collapsed.empty() && count > 0;
+    layout.docToDisplayStart.assign(count, 0);
+    layout.hidden.assign(count, 0);
+    foldLayout_ = std::move(layout);
+    foldLayoutDirty_ = false;
+    if (!foldLayout_.active) return;
+    const bool wrap = settings_.wordWrap && !wrapCounts_.empty();
+    FoldLayout& built = foldLayout_;
+    built.displayToDoc.clear();
+    built.displayToDoc.reserve(count);
+    Size display = 0;
+    Size rangeIndex = 0;
+    Size hideUntil = 0;
+    bool hiding = false;
+    for (Size line = 0; line < count; ++line) {
+        while (rangeIndex < collapsed.size() && collapsed[rangeIndex].startLine < line) {
+            hideUntil = std::max(hideUntil, collapsed[rangeIndex].endLine);
+            hiding = true;
+            ++rangeIndex;
+        }
+        built.docToDisplayStart[line] = static_cast<std::uint32_t>(display);
+        if (hiding && line <= hideUntil) {
+            built.hidden[line] = 1;
+            continue;
+        }
+        Size segments = 1;
+        if (wrap && line < wrapCounts_.size()) segments = std::max<Size>(1, wrapCounts_[line]);
+        for (Size segmentIndex = 0; segmentIndex < segments; ++segmentIndex) {
+            built.displayToDoc.push_back(line);
+        }
+        display += segments;
+    }
+    built.totalDisplay = display;
+}
+
+bool EditorViewport::lineHiddenByFold(Size docLine) const {
+    ensureFoldLayout();
+    if (!foldLayout_.active || docLine >= foldLayout_.hidden.size()) return false;
+    return foldLayout_.hidden[docLine] != 0;
+}
+
+Size EditorViewport::foldedHiddenLineCount() const {
+    ensureFoldLayout();
+    if (!foldLayout_.active) return 0;
+    Size hidden = 0;
+    for (const std::uint8_t flag : foldLayout_.hidden) {
+        if (flag != 0) ++hidden;
+    }
+    return hidden;
+}
+
+Size EditorViewport::foldHiddenLineCount(Size docLine) const {
+    const auto folded = foldedRegions_.find(docLine);
+    if (folded == foldedRegions_.end() || document_ == nullptr) return 0;
+    const Size count = document_->lineCount();
+    if (count == 0) return 0;
+    // The stored end is authoritative: it is drift-compensated on every edit,
+    // while foldRegions_ may still hold the previous analysis snapshot.
+    const Size end = std::min(folded->second, count - 1);
+    return end > docLine ? end - docLine : 0;
+}
+
+Size EditorViewport::totalDisplayLineCount() const {
+    ensureFoldLayout();
+    if (foldLayout_.active && foldLayout_.totalDisplay > 0) return foldLayout_.totalDisplay;
+    return visualLineCount();
+}
+
+Size EditorViewport::displayLineForDocLine(Size docLine) const {
+    ensureFoldLayout();
+    const Size count = document_ != nullptr ? document_->lineCount() : 0;
+    if (count == 0) return 0;
+    if (docLine >= count) return static_cast<Size>(-1);
+    if (foldLayout_.active) {
+        if (docLine < foldLayout_.hidden.size() && foldLayout_.hidden[docLine] != 0) {
+            return static_cast<Size>(-1);
+        }
+        return foldLayout_.docToDisplayStart[docLine];
+    }
+    if (settings_.wordWrap && docLine < wrapStarts_.size()) return wrapStarts_[docLine];
+    return docLine;
+}
+
+Size EditorViewport::docLineForDisplayLine(Size displayLine) const {
+    ensureFoldLayout();
+    const Size count = document_ != nullptr ? document_->lineCount() : 0;
+    if (count == 0) return 0;
+    if (foldLayout_.active && !foldLayout_.displayToDoc.empty()) {
+        const Size visual = std::min(displayLine, foldLayout_.displayToDoc.size() - 1);
+        return foldLayout_.displayToDoc[visual];
+    }
+    Size segment = 0;
+    return const_cast<EditorViewport*>(this)->logicalLineForVisual(displayLine, &segment);
+}
+
+void EditorViewport::syncFoldRegionsFromAnalysis() {
+    if (analyzer_ == nullptr || document_ == nullptr) return;
+    const std::vector<FoldRegion>& folds = analyzer_->lastResult().folds;
+    if (folds.empty()) return;  // lazy/partial analysis output: keep what we have
+    setFoldRegions(folds);
+}
+
+void EditorViewport::compensateFoldsForChange(const DocumentChange& change) {
+    if (document_ == nullptr) {
+        foldedRegions_.clear();
+        return;
+    }
+    const Size newCount = document_->lineCount();
+    const long long delta = static_cast<long long>(newCount) -
+                            static_cast<long long>(lastKnownLineCount_);
+    if (delta != 0 && !foldedRegions_.empty()) {
+        const std::string snapshot = document_->buffer().text();
+        const Size offset = std::min<Size>(change.offset, snapshot.size());
+        const Size insertedEnd = std::min<Size>(offset + change.insertedLength, snapshot.size());
+        Size insertedLines = 0;
+        for (Size i = offset; i < insertedEnd; ++i) {
+            if (snapshot[i] == '\n') ++insertedLines;
+        }
+        const long long removedLines = static_cast<long long>(insertedLines) - delta;
+        const Position editPos = document_->buffer().positionAt(offset);
+        const long long editLine = static_cast<long long>(editPos.line);
+        const bool editAtLineStart = editPos.column == 0;
+        std::map<Size, Size> moved;
+        for (const auto& entry : foldedRegions_) {
+            long long start = static_cast<long long>(entry.first);
+            long long end = static_cast<long long>(entry.second);
+            if (removedLines > 0) {
+                const long long removeFirst = editLine;
+                const long long removeLast = removeFirst + removedLines - 1;
+                if (start > removeLast) {
+                    start -= removedLines;
+                    end -= removedLines;
+                } else if (end >= removeFirst) {
+                    if (start >= removeFirst) start = removeFirst;
+                    const long long overlap = std::min<long long>(
+                        removedLines, std::max<long long>(0, end - removeFirst + 1));
+                    end -= overlap;
+                }
+            } else if (delta > 0) {
+                const long long insertAt = editLine;
+                // Lines inserted before the start line (or exactly at column 0 of
+                // it) push the whole region down; an insertion inside keeps the
+                // start and only grows the body.
+                if (start > insertAt || (start == insertAt && editAtLineStart)) {
+                    start += delta;
+                    end += delta;
+                } else if (end >= insertAt) {
+                    end += delta;
+                }
+            }
+            if (start < 0) start = 0;
+            if (end <= start) continue;
+            if (newCount == 0 || start >= static_cast<long long>(newCount)) continue;
+            end = std::min<long long>(end, static_cast<long long>(newCount) - 1);
+            if (end <= start) continue;
+            moved[static_cast<Size>(start)] = static_cast<Size>(end);
+        }
+        foldedRegions_ = std::move(moved);
+    }
+    lastKnownLineCount_ = newCount;
+    foldLayoutDirty_ = true;
+}
+
+void EditorViewport::sanitizeCaretOutOfFolds() {
+    if (document_ == nullptr || foldedRegions_.empty()) return;
+    ensureFoldLayout();
+    if (!foldLayout_.active) return;
+    const Size count = document_->lineCount();
+    const auto visibleTarget = [&](Size line) -> Position {
+        Size start = std::min(line, count > 0 ? count - 1 : 0);
+        for (const auto& entry : foldedRegions_) {
+            if (line > entry.first && line <= entry.second) {
+                start = entry.first;
+                break;
+            }
+        }
+        return Position{start, lineText(start).size()};
+    };
+    bool changed = false;
+    Caret next = caret_;
+    if (caret_.position.line < count && lineHiddenByFold(caret_.position.line)) {
+        next.position = visibleTarget(caret_.position.line);
+        changed = true;
+    }
+    if (caret_.anchor.line < count && lineHiddenByFold(caret_.anchor.line)) {
+        next.anchor = visibleTarget(caret_.anchor.line);
+        changed = true;
+    }
+    if (!changed) return;
+    caret_ = next;
+    goalColumn_ = -1.0f;
+}
+
 void EditorViewport::activateCodeLens(std::size_t index) {
     if (index >= codeLens_.size()) return;
     const CodeLensEntry& entry = codeLens_[index];
@@ -1423,12 +2049,18 @@ void EditorViewport::updateHoverWord(PointF point) {
 void EditorViewport::drawSymbolOccurrences(D2DContext& ctx) {
     if (symbolOccurrences_.empty() || context_.theme == nullptr) return;
     const Theme& theme = context_.theme->theme();
+    ensureFoldLayout();
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
+    const Size firstDisplay = static_cast<Size>(std::max(0, first));
+    const Size lastDisplay = firstDisplay + static_cast<Size>(count);
     const float baseX = bounds_.left + gutterWidth_ - scrollX_;
     for (const auto& occurrence : symbolOccurrences_) {
-        if (occurrence.line < static_cast<Size>(std::max(0, first))) continue;
-        if (occurrence.line >= static_cast<Size>(first + count)) continue;
+        if (lineHiddenByFold(occurrence.line)) continue;
+        const Size display = displayLineForDocLine(occurrence.line);
+        if (display == static_cast<Size>(-1) || display < firstDisplay || display >= lastDisplay) {
+            continue;
+        }
         const std::string text = lineText(occurrence.line);
         const Size start = std::min(occurrence.startColumn, text.size());
         const Size end = std::min(occurrence.endColumn, text.size());
@@ -1453,15 +2085,19 @@ void EditorViewport::drawSymbolOccurrences(D2DContext& ctx) {
 void EditorViewport::drawSymbolRulerTicks(D2DContext& ctx) {
     if (symbolOccurrences_.empty() || lineCountCache_ == 0) return;
     const Theme& theme = context_.theme->theme();
+    ensureFoldLayout();
+    const Size totalRows = std::max<Size>(1, totalDisplayLineCount());
     const float trackTop = bounds_.top + 2.0f;
     const float trackHeight = std::max(1.0f, bounds_.height() - 4.0f);
     Size lastLine = static_cast<Size>(-1);
     for (const auto& occurrence : symbolOccurrences_) {
         if (occurrence.line == lastLine) continue;
         lastLine = occurrence.line;
+        const Size display = displayLineForDocLine(occurrence.line);
+        if (display == static_cast<Size>(-1)) continue;
         const float ratio =
-            std::clamp(static_cast<float>(occurrence.line + 1) / static_cast<float>(lineCountCache_),
-                       0.0f, 1.0f);
+            std::clamp(static_cast<float>(display + 1) / static_cast<float>(totalRows), 0.0f,
+                       1.0f);
         const float y = trackTop + ratio * trackHeight;
         const D2D1_COLOR_F color = occurrence.write ? theme.badgeWarning : theme.accent;
         const float width = occurrence.write ? 9.0f : 5.0f;
@@ -1473,6 +2109,7 @@ void EditorViewport::drawSymbolRulerTicks(D2DContext& ctx) {
 void EditorViewport::drawCtrlHoverUnderline(D2DContext& ctx) {
     if (hoverWord_.empty() || context_.theme == nullptr) return;
     if ((::GetKeyState(VK_CONTROL) & 0x8000) == 0) return;
+    if (lineHiddenByFold(hoverWordLine_)) return;
     const Theme& theme = context_.theme->theme();
     const std::string text = lineText(hoverWordLine_);
     const Size start = std::min(hoverWordStart_, text.size());
@@ -1683,13 +2320,19 @@ void EditorViewport::drawCodeLens(D2DContext& ctx) {
     codeLensHitRects_.assign(codeLens_.size(), RectF{});
     if (codeLens_.empty() || context_.theme == nullptr || !document_) return;
     const Theme& theme = context_.theme->theme();
+    ensureFoldLayout();
     const int first = visibleFirstLine();
     const int count = visibleLineCount() + 2;
+    const Size firstDisplay = static_cast<Size>(std::max(0, first));
+    const Size lastDisplay = firstDisplay + static_cast<Size>(count);
     const float baseX = bounds_.left + gutterWidth_ - scrollX_;
     for (std::size_t i = 0; i < codeLens_.size(); ++i) {
         const CodeLensEntry& entry = codeLens_[i];
-        if (entry.line < static_cast<Size>(std::max(0, first))) continue;
-        if (entry.line >= static_cast<Size>(first + count)) continue;
+        if (lineHiddenByFold(entry.line)) continue;
+        const Size display = displayLineForDocLine(entry.line);
+        if (display == static_cast<Size>(-1) || display < firstDisplay || display >= lastDisplay) {
+            continue;
+        }
         const std::string text = lineText(entry.line);
         if (text.empty()) continue;
         const float lineEndX = baseX + columnX(entry.line, text.size());
@@ -1790,6 +2433,7 @@ void EditorViewport::setCaret(const Caret& caret) {
     const Size anchorLength = lineText(copy.anchor.line).size();
     copy.anchor.column = std::min(copy.anchor.column, anchorLength);
     caret_ = copy;
+    sanitizeCaretOutOfFolds();
     onCaretMoved(true);
 }
 
@@ -1898,6 +2542,10 @@ void EditorViewport::onDocumentChanged(const DocumentChange& change) {
     lineLayouts_.clear();
     wrapMapDirty_ = true;
     metricsDirty_ = metricsDirty_ || document_->lineCount() != lineCountCache_;
+    // v1.3.0 T2.1: keep the user's collapsed regions anchored while lines are
+    // inserted / removed, then make sure the caret never sits in a hidden body.
+    compensateFoldsForChange(change);
+    sanitizeCaretOutOfFolds();
     if (analyzer_ != nullptr) analyzer_->notifyChange(change);
     if (document_) {
         const Size count = std::max<Size>(1, document_->lineCount());
@@ -2438,8 +3086,83 @@ bool EditorViewport::handleChar(wchar_t character) {
         insertTabCharacter();
         return true;
     }
-    // Typing (outside of completion) terminates an active snippet session.
-    if (snippet_.active) endSnippetSession();
+    // v1.3.0 T2.7 (BR-65 / XREF-R8-03): typing inside the active snippet
+    // placeholder keeps the session alive and stretches the placeholder plus all
+    // later tabstop offsets by the edit delta. The v1.2.0 code called
+    // endSnippetSession() on the very first character, so ${2:...} was never
+    // reachable with Tab after rewriting ${1:...}.
+    if (snippet_.active) {
+        const Range selectionRange = caret_.range();
+        const Size editStart = document_->buffer().offsetAt(selectionRange.start);
+        const Size editEnd = document_->buffer().offsetAt(selectionRange.end);
+        Size activeSlot = static_cast<Size>(-1);
+        for (Size i = 0; i < snippet_.slots.size(); ++i) {
+            const SnippetSlot& slot = snippet_.slots[i];
+            if (editStart == slot.start && editEnd == slot.end) {
+                activeSlot = i;
+                break;
+            }
+            if (editStart == editEnd && editStart >= slot.start && editStart <= slot.end) {
+                activeSlot = i;
+                break;
+            }
+        }
+        if (activeSlot != static_cast<Size>(-1)) {
+            std::string snippetUtf8;
+            AppendUtf8(snippetUtf8, code);
+            const Size removed = editEnd - editStart;
+            const long long delta = static_cast<long long>(snippetUtf8.size()) -
+                                    static_cast<long long>(removed);
+            if (removed > 0) document_->eraseRange(editStart, removed, true);
+            document_->insertText(editStart, snippetUtf8, true);
+            const Size newEnd = std::min(editStart + snippetUtf8.size(), document_->length());
+            for (Size i = 0; i < snippet_.slots.size(); ++i) {
+                SnippetSlot& slot = snippet_.slots[i];
+                if (i == activeSlot) {
+                    if (removed > 0) {
+                        // The selection inside the placeholder was replaced.
+                        slot.start = editStart;
+                        slot.end = newEnd;
+                    } else {
+                        // Caret insertion: keep the slot anchor and grow the body.
+                        slot.end = static_cast<Size>(static_cast<long long>(slot.end) + delta);
+                    }
+                } else if (slot.start >= editEnd) {
+                    slot.start = static_cast<Size>(static_cast<long long>(slot.start) + delta);
+                    slot.end = static_cast<Size>(static_cast<long long>(slot.end) + delta);
+                } else if (slot.end > editStart) {
+                    slot.end = std::max(slot.start, static_cast<Size>(
+                                                        static_cast<long long>(slot.end) + delta));
+                }
+            }
+            if (snippet_.finalCaret >= editEnd) {
+                snippet_.finalCaret = static_cast<Size>(
+                    static_cast<long long>(snippet_.finalCaret) + delta);
+            }
+            Caret next = caret_;
+            next.position = document_->buffer().positionAt(newEnd);
+            next.anchor = next.position;
+            setCaret(next);
+            ensureCaretVisible();
+            resetCaretBlink();
+            notifyEdited();
+            if (code == U'(' || code == U',') {
+                if (context_.onSignatureHelpRequested) {
+                    context_.onSignatureHelpRequested(caretOffset());
+                }
+            } else if (code == U')' || code == U';' || code == U'}') {
+                clearSignatureCard();
+            }
+            if (code == U'.' || code == U'>' || code == U':' || IsWordCodePoint(code)) {
+                if (context_.onCompletionRequested) {
+                    context_.onCompletionRequested(newEnd, false);
+                }
+            }
+            return true;
+        }
+        // Caret left the placeholder ranges: the session is over.
+        endSnippetSession();
+    }
     if (caret_.hasSelection()) deleteSelection();
     const Size offset = caretOffset();
     if (settings_.autoCloseBrackets && context_.autoFix != nullptr) {
@@ -2602,6 +3325,28 @@ bool EditorViewport::handleMouseDown(PointF point, int clickCount, bool shift, b
         hidePeekPreview();
         return true;
     }
+    // v1.3.0 T2.7 (BR-65): a snippet session survives clicks inside its own
+    // placeholder but ends on any click outside the placeholder ranges.
+    if (snippet_.active) {
+        bool insideSlot = false;
+        if (point.x >= bounds_.left + gutterWidth_) {
+            const Size clicked = offsetAt(point);
+            for (const auto& slot : snippet_.slots) {
+                if (clicked >= slot.start && clicked <= slot.end) {
+                    insideSlot = true;
+                    break;
+                }
+            }
+        }
+        if (!insideSlot) endSnippetSession();
+    }
+    // v1.3.0 T2.1: clicking a "... N 行" chip expands its collapsed region.
+    for (const auto& chip : foldChipRects_) {
+        if (chip.second.contains(point)) {
+            toggleFold(chip.first);
+            return true;
+        }
+    }
     // v1.2.0 T2.2: CodeLens "N refs" badge -> Find All References.
     for (std::size_t i = 0; i < codeLensHitRects_.size(); ++i) {
         if (codeLensHitRects_[i].contains(point)) {
@@ -2658,8 +3403,14 @@ bool EditorViewport::handleMouseDown(PointF point, int clickCount, bool shift, b
         return true;
     }
     if (point.x < bounds_.left + gutterWidth_) {
-        // Gutter click selects the whole line.
         const Position position = positionAt(PointF{bounds_.left + gutterWidth_ + 4.0f, point.y});
+        // v1.3.0 T2.1: the fold-arrow hot zone toggles the region instead of
+        // selecting the whole gutter line.
+        if (point.x <= bounds_.left + kFoldArrowZone && hasFoldableRegion(position.line)) {
+            toggleFold(position.line);
+            return true;
+        }
+        // Gutter click selects the whole line.
         const std::string text = lineText(position.line);
         Caret next;
         next.anchor = Position{position.line, 0};

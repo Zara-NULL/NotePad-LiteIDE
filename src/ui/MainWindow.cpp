@@ -3,6 +3,7 @@
 #include "ui/MainWindow.hpp"
 
 #include "ui/SettingsTab.hpp"
+#include "ui/ShortcutMapDialog.hpp"
 #include "ui/WelcomeView.hpp"
 
 #include <dwmapi.h>
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -101,6 +103,25 @@ void DrawBannerCapsule(D2DContext& context, FontManager& fonts, const RectF& rec
 // minimum so a 200% DPI layout still has room for the Chinese label.
 float BannerCapsuleWidth(FontManager& fonts, std::wstring_view label, float minimum) {
     return std::clamp(fonts.measureWidth(label, fonts.uiSmall()) + 24.0f, minimum, 260.0f);
+}
+
+// v1.3.0 BR-57/BR-58: themed popups anchored under a control must flip upwards
+// when the estimated menu height would spill past the monitor work area.
+// Mirrors ThemedPopupMenu's row metrics (26 DIP row, 9 DIP separator, 6 DIP
+// vertical padding on each side).
+bool ShouldOpenMenuAbove(HWND owner, POINT screenAnchor, std::size_t rows,
+                         std::size_t separators) {
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    const HMONITOR monitor = ::MonitorFromPoint(screenAnchor, MONITOR_DEFAULTTONEAREST);
+    if (monitor == nullptr || ::GetMonitorInfoW(monitor, &info) == FALSE) return false;
+    UINT dpi = owner != nullptr ? ::GetDpiForWindow(owner) : 96;
+    if (dpi == 0) dpi = 96;
+    const float heightDip = 12.0f + static_cast<float>(rows) * 26.0f +
+                            static_cast<float>(separators) * 9.0f;
+    const int heightPx = static_cast<int>(
+        std::lround(heightDip * static_cast<float>(dpi) / 96.0f));
+    return screenAnchor.y + heightPx > static_cast<int>(info.rcWork.bottom) - 4;
 }
 
 // U2.2: copy a short string (file path) to the clipboard (CF_UNICODETEXT).
@@ -306,6 +327,11 @@ bool MainWindow::createWindow() {
             services_->config->getInt("layout.sidebarWidth", static_cast<int>(sidebarWidthDip_)));
         panelHeightDip_ = static_cast<float>(
             services_->config->getInt("layout.panelHeight", static_cast<int>(panelHeightDip_)));
+        // v1.3.0 BR-67: restore the persisted build preset so the Settings-tab
+        // Debug/Release choice survives a restart instead of silently reverting.
+        const BuildPresetState presetState = LoadBuildPreset(*services_->config);
+        buildDebugPreset_ = presetState.debug;
+        if (!presetState.customFlags.empty()) customBuildFlags_ = presetState.customFlags;
     }
     theme_.initialize(services_->paths.themesDir);
     theme_.setCodeTheme(services_->settings.codeTheme);
@@ -352,9 +378,13 @@ void MainWindow::initializeSubsystems() {
         [this](const AppSettings& st, const std::string& tn) { applySettingsFromTab(st, tn); },
         [this]() { openConfigJsonSource(); },
         [this](bool debug) {
-            buildDebugPreset_ = debug;
-            setTransientMessage(debug ? "已切换 Debug 构建预设" : "已切换 Release 构建预设");
-        }});
+            // v1.3.0 BR-67 / UI-R8-02: exactly the same state transition and
+            // persistence as the Command::BuildDebugPreset / BuildReleasePreset
+            // handlers (customBuildFlags_, toolchain dialog, config.json).
+            commands_.execute(debug ? Command::BuildDebugPreset : Command::BuildReleasePreset);
+        },
+        [this](RectF anchor, const std::vector<std::string>& choices,
+               const std::string& current) { showFontFamilyMenu(anchor, choices, current); }});
     settingsTab_->setBuildDebugPreset(buildDebugPreset_);
     // ---- components --------------------------------------------------------
     tabBar_.initialize(&fonts_, &theme_, &icons_);
@@ -428,7 +458,9 @@ void MainWindow::initializeSubsystems() {
                                 y < static_cast<float>(windowRect.bottom);
             if (inside) return;
             detachTabToNewWindow(index, POINT{static_cast<LONG>(x), static_cast<LONG>(y)});
-        }});
+        },
+        // v1.3.0 BR-58: the "v" overflow button opens the full open-tab list.
+        [this](RectF anchor) { showAllTabsMenu(anchor); }});
     menuBar_.initialize(&fonts_, &theme_);
     menuBar_.setIconAssets(&icons_);
     menuBar_.setTranslucent(d2d_.composited());
@@ -689,7 +721,12 @@ void MainWindow::initializeSubsystems() {
 
     // ---- commands / menus ---------------------------------------------------
     commands_.installDefaultShortcuts();
+    // v1.3.0 BR-59: persisted keybinding overrides (no-op when unset).
+    applyKeybindingOverrides();
     bindCommands();
+    // v1.3.0 BR-59: peek / navigation-history handlers for the shortcut-table
+    // commands that used to be hard-coded in onKeyDown.
+    bindNavigationCommands();
     buildMenus();
 
     // ---- workspace / session / CLI targets ----------------------------------
@@ -758,6 +795,10 @@ void MainWindow::initializeSubsystems() {
     if (options_.openSettings) {
         // Scripted/screenshot mode: open userdata/config.json once ready.
         queueUiTask([this]() { commands_.execute(Command::OpenSettings); });
+    }
+    if (options_.openShortcuts) {
+        // v1.3.0 BR-59: scripted/screenshot mode for the interactive shortcut map.
+        queueUiTask([this]() { openShortcutMapDialog(); });
     }
     if (options_.debugOpenMenu >= 0) {
         const int menuIndex = options_.debugOpenMenu;
@@ -1676,6 +1717,12 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
         invalidateAll();
         return;
     }
+    // v1.3.0 BR-66 / UI-R8-01: moving the mouse out of the Settings work area
+    // must clear the residual row hover highlight (the v1.2.0 path left the
+    // last hovered control lit while the pointer was elsewhere).
+    if (settingsVisible_ && settingsTab_ && !dragging) {
+        if (settingsTab_->onMouseMove(PointF{-1.0f, -1.0f})) invalidateAll();
+    }
     bool changed = false;
     int captionButton = 0;
     if (captionButtonsRect_.contains(point) && point.y < kTitleBarHeight) {
@@ -1737,6 +1784,126 @@ UINT MainWindow::showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenA
     // A hover tooltip must never float over the modal self-drawn menu.
     tooltip_.hide();
     return themedPopup_.show(hwnd_, std::move(items), screenAnchor, above, trigger);
+}
+
+void MainWindow::bindNavigationCommands() {
+    // v1.3.0 BR-59 / UX-R8-03: the three commands that used to be hard-coded
+    // Alt+F12 / Alt+Left / Alt+Right branches in onKeyDown now go through the
+    // CommandController so the shortcut map can rebind them. The default chords
+    // are installed by CommandController::installDefaultShortcuts().
+    commands_.bind(Command::PeekDefinition, [this]() { peekDefinition(); });
+    commands_.bind(Command::NavigateBack, [this]() { navigateBack(); });
+    commands_.bind(Command::NavigateForward, [this]() { navigateForward(); });
+}
+
+MainWindow::BuildPresetState MainWindow::ResolveBuildPreset(bool debug,
+                                                           const std::string& defaultFlags) {
+    BuildPresetState state;
+    state.debug = debug;
+    state.customFlags = defaultFlags;
+    return state;
+}
+
+void MainWindow::PersistBuildPreset(ConfigStore& config, const BuildPresetState& state) {
+    config.setBool("build.debugPreset", state.debug);
+    config.setString("build.customFlags", state.customFlags);
+}
+
+MainWindow::BuildPresetState MainWindow::LoadBuildPreset(const ConfigStore& config) {
+    BuildPresetState state;
+    state.debug = config.getBool("build.debugPreset", true);
+    state.customFlags = config.getString("build.customFlags", "");
+    return state;
+}
+
+void MainWindow::showFontFamilyMenu(RectF anchor, const std::vector<std::string>& choices,
+                                    const std::string& current) {
+    if (hwnd_ == nullptr || choices.empty()) return;
+    std::vector<ThemedMenuItem> items;
+    items.reserve(choices.size());
+    std::vector<std::string> selectable;
+    selectable.reserve(choices.size());
+    std::size_t rows = 0;
+    std::size_t separators = 0;
+    UINT nextId = 0;
+    for (const std::string& choice : choices) {
+        ThemedMenuItem item;
+        if (choice.empty()) {
+            // Group separator between recommended and the rest (BR-57 model).
+            item.separator = true;
+            ++separators;
+            items.push_back(std::move(item));
+            continue;
+        }
+        item.id = ++nextId;
+        item.label = Utf8ToWide(choice);
+        item.checked = FontManager::FamilyNameEquals(choice, current);
+        if (!fonts_.isMonospaceFamilyInstalled(choice)) {
+            // A hand-written config.json family the DirectWrite enumeration did
+            // not report: keep it selectable and mark it as custom.
+            item.shortcut = L"自定义";
+        }
+        selectable.push_back(choice);
+        ++rows;
+        items.push_back(std::move(item));
+    }
+    if (rows == 0) return;
+    POINT screenAnchor{static_cast<LONG>(std::lround(anchor.left * scale())),
+                       static_cast<LONG>(std::lround(anchor.bottom * scale()))};
+    ::ClientToScreen(hwnd_, &screenAnchor);
+    const bool above = ShouldOpenMenuAbove(hwnd_, screenAnchor, rows, separators);
+    const UINT selected = showThemedMenu(std::move(items), screenAnchor, above,
+                                         ThemedPopupMenu::OpenTrigger::LeftClick);
+    if (selected == 0 || selected > selectable.size()) return;
+    if (settingsTab_ != nullptr) {
+        // applySettingsFromTab (via notifyChanged) hot-switches fonts_ and
+        // persists editor.fontFamily atomically.
+        settingsTab_->setFontFamily(selectable[selected - 1]);
+    }
+}
+
+void MainWindow::showAllTabsMenu(RectF anchor) {
+    if (hwnd_ == nullptr || tabs_.empty()) return;
+    std::vector<ThemedMenuItem> items;
+    items.reserve(tabs_.size());
+    std::vector<int> selectable;
+    selectable.reserve(tabs_.size());
+    UINT nextId = 0;
+    for (int index = 0; index < static_cast<int>(tabs_.size()); ++index) {
+        const TabState& tab = tabs_[static_cast<std::size_t>(index)];
+        if (!tab.document) continue;
+        ThemedMenuItem item;
+        item.id = ++nextId;
+        std::wstring label = Utf8ToWide(displayTitleForTab(index));
+        if (tab.document->modified()) label = L"\u25CF " + label;  // unsaved dot
+        item.label = std::move(label);
+        item.checked = index == activeTab_;
+        if (tab.document->isUntitled()) {
+            item.shortcut = L"未命名";
+        } else {
+            std::error_code relativeError;
+            const std::filesystem::path relativePath =
+                workspaceRoot_.empty()
+                    ? tab.document->path()
+                    : std::filesystem::relative(tab.document->path(), workspaceRoot_,
+                                                relativeError);
+            item.shortcut = Utf8ToWide(PathToUtf8(
+                relativeError ? tab.document->path() : relativePath));
+        }
+        selectable.push_back(index);
+        items.push_back(std::move(item));
+    }
+    if (selectable.empty()) return;
+    POINT screenAnchor{static_cast<LONG>(std::lround(anchor.left * scale())),
+                       static_cast<LONG>(std::lround(anchor.bottom * scale()))};
+    ::ClientToScreen(hwnd_, &screenAnchor);
+    const bool above = ShouldOpenMenuAbove(hwnd_, screenAnchor, items.size(), 0);
+    const UINT selected = showThemedMenu(std::move(items), screenAnchor, above,
+                                         ThemedPopupMenu::OpenTrigger::LeftClick);
+    if (selected == 0 || selected > selectable.size()) return;
+    // activateTab() ends in updateTabStrip() -> TabBar::setTabs(), which
+    // re-clamps the scroll and reveals the newly active tab (BR-58).
+    activateTab(selectable[selected - 1]);
 }
 
 void MainWindow::updateTooltip(PointF point) {
@@ -1900,13 +2067,14 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
         return;
     }
     if (button == MouseButton::Left && tabBar_.bounds().contains(point)) {
-        const int tab = tabBar_.hitTest(point);
+        // BR-58: paging (< >) and the "v" dropdown own their own scroll/menu
+        // behaviour; force-refreshing the strip here would snap the just-applied
+        // page offset back to the active tab.
+        const bool overflowControl = tabBar_.isOverflowControl(point);
         tabBar_.onMouseDown(point, button);
-        if (tab >= 0 || tabBar_.bounds().contains(point)) {
-            updateTabStrip();
-            invalidateAll();
-            return;
-        }
+        if (!overflowControl) updateTabStrip();
+        invalidateAll();
+        return;
     }
     if (button == MouseButton::Left && menuBar_.contains(point)) {
         menuBar_.onMouseDown(point);
@@ -1974,10 +2142,9 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
 }
 
 void MainWindow::onMouseUp(PointF point, MouseButton button) {
-    // FUNC-R6-08: release even when the drag left the settings/editor rectangle.
-    if (button == MouseButton::Left && settingsVisible_ && settingsTab_) {
-        settingsTab_->onMouseUp(point); invalidateAll(); return;
-    }
+    // v1.3.0 BR-66 / UI-R8-01: releasing a splitter drag must always win, even
+    // while the Settings page is open (the v1.2.0 early return left the splitter
+    // "stuck" because resizeDragMode_ was never cleared).
     if (button == MouseButton::Left && resizeDragMode_ != 0) {
         resizeDragMode_ = 0;
         updateSplitterHover(point);
@@ -1985,13 +2152,27 @@ void MainWindow::onMouseUp(PointF point, MouseButton button) {
         relayoutAndPaint();
         return;
     }
+    // Release an in-flight tab drag before any Settings-tab early return so a
+    // tab dragged and released over the settings area never stays captured.
+    const bool tabDragActive = button == MouseButton::Left && tabBar_.hasActiveDrag();
+    if (button == MouseButton::Left) tabBar_.onMouseUp(point, button);
+    // FUNC-R6-08 + BR-66: the Settings page only owns the release when it is
+    // actually dragging (slider) or the release lands inside its content area.
+    if (button == MouseButton::Left && settingsVisible_ && settingsTab_ &&
+        (settingsTab_->isDragging() || editorRect_.contains(point))) {
+        settingsTab_->onMouseUp(point);
+        invalidateAll();
+        return;
+    }
     if (button == MouseButton::Left) {
-        tabBar_.onMouseUp(point, button);
         bool changed = fileTree_.onMouseMove(PointF{-1.0f, -1.0f});
         (void)changed;
         changed = buildPanel_.onMouseMove(PointF{-1.0f, -1.0f});
         (void)changed;
-        updateTabStrip();
+        // BR-58: only a finished tab drag needs a strip refresh; refreshing on
+        // every unrelated release would yank the paged strip back to the active
+        // tab (TabBar::setTabs now reveals the active page by design).
+        if (tabDragActive) updateTabStrip();
     }
     editor_.handleMouseUp(point);
     invalidateAll();
@@ -2053,21 +2234,10 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
     const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
-    // v1.2.0 T2.2: Alt+F12 peeks the definition of the symbol under the caret.
-    if (virtualKey == VK_F12 && alt && !ctrl && !shift) {
-        peekDefinition();
-        return;
-    }
-    // v1.2.0 T2.3 (3): Alt+Left / Alt+Right walk the navigation history stack
-    // populated by F12 / Ctrl+Click / Shift+F12 result jumps.
-    if (alt && !ctrl && !shift && (virtualKey == VK_LEFT || virtualKey == VK_RIGHT)) {
-        if (virtualKey == VK_LEFT) {
-            navigateBack();
-        } else {
-            navigateForward();
-        }
-        return;
-    }
+    // v1.3.0 BR-59: Alt+F12 (Peek definition) and Alt+Left/Alt+Right
+    // (navigation history) are no longer hard-coded here; they are ordinary
+    // CommandController shortcuts (default chords, user-rebindable) resolved by
+    // lookupShortcut() below, with handlers bound in bindNavigationCommands().
     // Ctrl/Shift alone toggle the Ctrl+Hover underline affordance: repaint so
     // the underline and hand cursor appear before the next mouse move (T2.2).
     if (virtualKey == VK_CONTROL || virtualKey == VK_SHIFT) {
@@ -2347,6 +2517,9 @@ void MainWindow::saveSettings() {
     // old settings and do not clobber the user's in-editor attempt.
     if (configReloadFailed_) return;
     services_->settings.SaveTo(*services_->config);
+    // v1.3.0 BR-67: persist the build preset alongside the AppSettings schema
+    // (Settings.* is a frozen shared module; the two keys ride in config.json).
+    PersistBuildPreset(*services_->config, BuildPresetState{buildDebugPreset_, customBuildFlags_});
     std::string error;
     services_->config->saveIfDirty(&error);
 }

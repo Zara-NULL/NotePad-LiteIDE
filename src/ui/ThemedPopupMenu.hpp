@@ -71,6 +71,13 @@ private:
     void paint();
     void moveHighlight(int delta);
     void finish(UINT id);
+    // v1.3.0 (BR-57 / RAC-52): long item lists (e.g. every installed monospace
+    // family) scroll inside a viewport bounded by the monitor work area instead
+    // of creating an off-screen-sized window.
+    void scrollBy(float deltaDip);
+    void ensureRowVisible(int row);
+    float rowTopDip(int row) const;
+    float contentHeightDip() const { return contentHeightDip_; }
     int hitRow(POINT clientPoint) const;
     int highlightableCount() const;
     int firstEnabledRow() const;
@@ -92,7 +99,11 @@ private:
     bool focusGained_ = false;
     int pressedRow_ = -1;
     float widthDip_ = 180.0f;
-    float heightDip_ = 0.0f;
+    float heightDip_ = 0.0f;       // visible viewport height (<= content height)
+    float contentHeightDip_ = 0.0f;  // full list height before scrolling
+    float scrollDip_ = 0.0f;         // vertical scroll offset inside the list
+    float maxVisibleHeightDip_ = 0.0f;
+    bool scrollable_ = false;
     POINT originPx_{};
     UINT dpi_ = 96;
     D2DContext context_;

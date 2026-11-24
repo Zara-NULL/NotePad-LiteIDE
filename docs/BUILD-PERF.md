@@ -207,3 +207,26 @@ Run B 逐轮明细（对应 `[toolchain-bench] round=N` 输出）：
   不修改任何系统/用户永久环境变量或注册表（`CON-06` / `SB-O03`）。
 - 受限沙箱下（`cmd.exe` 不可用、vcvars 无法执行）基准通过 Catch2 `SKIP` 优雅跳过，
   不阻断 CI；直注组仍可单独完成测量。
+
+## 7 v1.3.0 构建期变化：解析表压缩管线（SR-17）
+
+v1.3.0 为把 21,030 KB 的 EXE 压回 ≤6,500 KB，新增了一条**构建期无损压缩**流水线：
+
+1. 每门语法额外编译一个**构建期 dumper**（`#include` 原始 `parser.c`），运行后按声明顺序序列化解析表；
+2. `tools/gen_grammar_tables.py` 生成“删除表定义 + 指向压缩负载的指针补丁”版本 parser 源码；
+3. 压缩负载以 C 字节数组内嵌（`tables_blob.c`），与运行期堆解压器一起编译进产品。
+
+实测（本机 24 核，clean 构建，`-DNPIDE_BUILD_TESTS=OFF -DNPIDE_GRAMMAR_P1=ON`）：
+
+| 阶段 | 耗时 |
+|---|---|
+| configure（含 Python 扫描 17 门 parser.c 生成 wrapper、读取缓存） | ~28 s |
+| build `--parallel 16`（含 17 门 dumper 的原始 parser.c 编译 + 生成源码编译 + LTCG 链接） | ~52 s |
+| 合计 | **1 min 20 s** |
+
+- 增量构建：改动首方源码只重编对应模块（与 v1.2.0 相同）；仅修改 `tools/gen_grammar_*.py` 时，
+  CMake 会自动 reconfigure 并重跑 dump/生成（约 20–40 s）。
+- 构建期依赖 Python 3（仅标准库）：`tools/build.sh` / `tools/verify_all.sh` / `tools/package.ps1`
+  会自动发现并传 `-DNPIDE_PYTHON=`；`-DNPIDE_GRAMMAR_COMPRESS=OFF` 可退回直出模式（发布门禁会因此失败，
+  仅用于排查）。
+- 副产品：EXE 由 21,030 KB 降至约 6,185 KB，链接、打包、签名与分发时间显著下降。

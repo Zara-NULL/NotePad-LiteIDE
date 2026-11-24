@@ -11,9 +11,11 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "core/Settings.hpp"
 
@@ -68,6 +70,29 @@ public:
     float measureHeight(std::wstring_view text, IDWriteTextFormat* format, float maxWidth,
                         bool wrap);
 
+    // ---- v1.3.0 BR-57 / UX-R8-01: installed monospace font enumeration ----
+    // Lazy, cached enumeration of the installed monospace families through the
+    // DirectWrite system font collection (IDWriteFont1::IsMonospacedFont with
+    // an IDWriteFontFace advance-width fallback). Names are UTF-8 and sorted
+    // case-insensitively. Must be called from the UI thread because it uses the
+    // shared IDWriteFactory; the result is cached (and mutex guarded) so the
+    // dropdown never re-enumerates or races.
+    const std::vector<std::string>& monospaceFamilies() const;
+    bool isMonospaceFamilyInstalled(std::string_view family) const;
+    // Dropdown model for the Settings tab popup. Empty strings are separators:
+    //   [pinned custom family] [separator] [recommended installed...]
+    //   [separator] [other installed monospace...]
+    // `current` is pinned at the top when it is not an enumerated family so a
+    // hand-written config.json family is never lost or silently replaced.
+    std::vector<std::string> fontMenuChoices(
+        const std::string& current, std::string_view rememberedCustom = {}) const;
+    // Pure model builder (unit-testable without DirectWrite).
+    static std::vector<std::string> BuildFontMenuChoices(
+        const std::vector<std::string>& installed, const std::string& current,
+        std::string_view rememberedCustom = {});
+    static const std::vector<std::string>& RecommendedMonospaceFamilies();
+    static bool FamilyNameEquals(std::string_view first, std::string_view second);
+
 private:
     IDWriteTextFormat* createFormat(bool monospace, float dipSize, DWRITE_FONT_WEIGHT weight);
     IDWriteTextFormat* formatFor(bool monospace, float dipSize, DWRITE_FONT_WEIGHT weight);
@@ -75,6 +100,8 @@ private:
     void ensureFamilies();
     void ensureEditorMetrics();
     void refreshMetrics();
+    // BR-57: fills monospaceFamilies_ once (already mutex guarded by caller).
+    void enumerateMonospaceFamilies() const;
 
     ::Microsoft::WRL::ComPtr<IDWriteFactory> factory_;
     std::unordered_map<std::uint64_t, ::Microsoft::WRL::ComPtr<IDWriteTextFormat>> cache_;
@@ -94,6 +121,10 @@ private:
     ::Microsoft::WRL::ComPtr<IDWriteTextFormat> uiSmallFormat_;
     ::Microsoft::WRL::ComPtr<IDWriteTextFormat> uiBoldFormat_;
     ::Microsoft::WRL::ComPtr<IDWriteTextFormat> iconFormat_;
+    // BR-57 cache: enumerated installed monospace families (UTF-8).
+    mutable std::mutex enumerationMutex_;
+    mutable bool monospacesEnumerated_ = false;
+    mutable std::vector<std::string> monospaceFamilies_;
 };
 
 }  // namespace npide::ui

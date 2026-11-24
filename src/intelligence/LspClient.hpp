@@ -25,6 +25,11 @@ struct LspServerConfig {
     std::string rootUri;                      // file:///...
     std::string initializationOptionsJson;    // JSON object as text (FR-19)
     std::string workspaceConfigurationJson;   // settings object
+    // T2.6 follow-up / RAC-58: working directory for the child process. Empty
+    // means "the executable's own directory"; an npm `.cmd` shim resolved to
+    // `node.exe` passes the shim directory here to keep the shim's cwd
+    // semantics.
+    std::filesystem::path workingDirectory;
     std::size_t memoryLimitMb = 1536;
     bool trustedWorkspace = false;
 };
@@ -49,6 +54,12 @@ public:
 
     bool start(const LspServerConfig& config, std::string* error);
     void stop();
+
+    // T2.6 / SR-18: the exact JSON body of the `initialize` request, including
+    // the client capabilities. Exposed for the RAC-58 tests: the
+    // semanticTokens capability must advertise the full standard tokenTypes /
+    // tokenModifiers legend (an empty array made servers skip semantic tokens).
+    static std::string makeInitializeParamsJson(const LspServerConfig& config);
 
     LspServerState state() const;
     std::string statusText() const;

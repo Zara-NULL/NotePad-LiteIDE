@@ -235,3 +235,82 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 | `UI-R7-02`/`BR-53` (P1) | WM_SYSKEYDOWN 全透传击毁 Alt+Up/Down/Z 与 F10，防 Alt+F4 | 仅 Alt+F4/Alt+Space/Alt+Tab 透传，其余给命令层 | WM_SYSKEYDOWN 白名单透传，Alt+Up/Down/Z/F10 恢复、Alt+F4 保留；ui_hotkeys 5 cases | ✅ |
 | `UI-R7-03`/`BR-54` (P2) | 设置左键/越界拖拽、字体/筛选/色卡/预设细节、透明通道绕过 | SettingsTab + ThemeManager 修复（详见 B 报告） | 设置页左键/越界/字体/筛选/色卡/预设修复；ThemeManager 透明通道 alpha 钳位（恶意皮肤复亮验证） | ✅ |
 | `DOC-R7-01/02`/`BR-55/56` (P0/P2) | ACCEPTANCE 假 PASS、截图脚本零色彩断言、dist 污垢、SBOM 临时文件 | 像素色彩断言接入截图矩阵 + ACCEPTANCE 全量清洗 + dist 净化/SBOM 审计 | 像素色彩断言接入截图矩阵（全灰负样本 FAIL 验证）；ACCEPTANCE 全篇清洗；portable 附带 syntaxes/lsp、dist 零污垢、SBOM 审计 | ✅ |
+
+## 12 八次审查整改（`VULN-NPIDE-007` → `v1.3.0`，15 项问题 / 17 项任务）
+
+依据 `31-八次审查-漏洞报告单`（`VULN-NPIDE-007`，15 项：P0×5 / P1×6 / P2×4）、`32-修改意见`（`ADV-NPIDE-007`）、
+`33-修改任务表`（`RTASK-NPIDE-007`，17 项 / 39.0h）与 `34-修改需求单`（`CR-NPIDE-007`，`SR-17/18`、`BR-57~69`、
+`RAC-51~60`）完成整改。本轮的用户四项专项反馈是：① 程序体积由 ~8.5 MB 暴涨至 21,030 KB；② 设置页字体框
+打不开下拉；③ 多标签溢出难切换/难滚动；④ 帮助页快捷键不可视/不可改。
+
+### 12.0 四项专项反馈的因果链（先取证再修）
+
+| 专项 | 真实根因（源码 / 实测证据） | 整改落点 |
+|---|---|---|
+| 体积暴涨 `+12.5 MB` | 默认 `NPIDE_GRAMMAR_P1=ON` 静态链入 9 门 P1 语法；`.rdata` = 17,102.5 KB（81.3%），仅 `tree-sitter-c-sharp` 的稠密 `ts_parse_table` 即 5,953.3 KB；第三方目标未做尺寸优化，且残留未引用的 `tree-sitter-markdown-inline`（`parser.c` 2.2 MB） | §12.2 构建期表压缩 + 懒解压；`/O1 /Os /Gw /Gy` 施加到语法目标；删除 `markdown-inline` |
+| 字体框是假下拉 | `SettingsTab` 只画下拉外壳，点击走 `cycleFontFamily()` 在 8 个硬编码字体里轮换；`FontManager::createFormat()` 甚至未使用 `settings_.fontFamily`；无 DirectWrite 系统等宽枚举、`Delegate` 无下拉回调 | T1.1（`FontManager` 枚举 + `onRequestFontDropdown` + `ThemedPopupMenu` 即时应用/落盘） |
+| 多标签溢出破损 | `isInteractive()` 漏 `<`/`>` 致点翻页被 `WM_NCHITTEST` 判成拖窗；`paint()` 未裁切且控制键无实底造成压字；`hitTest()` 未限区致穿透关闭标签；`maxScroll` 漏减 38 DIP；滚轮每格仅 18 DIP；`setTabs()` 不自动滚入；无“全部标签”下拉 | T1.2（裁切/实底控制区/命中限区/58 DIP 扣减/72 DIP 步进/`ensureIndexVisible`/`v` 全标签下拉） |
+| 快捷键不可视/不可改 | 帮助入口是静态 `ModalCard`，只印前 36 行且截断；`CommandController` 无稳定命令 ID / 改键 / 冲突校验；`Alt+F12`、`Alt+←`、`Alt+→` 硬编码在 `MainWindow::onKeyDown`；`Settings` 无 `keybindings` 字段 | T1.3（`keybindings` 持久化 + 命令 ID/Chord 编解码/冲突 + 自绘 ANSI-104 交互键盘图 + 热键迁入统一表） |
+
+另核实并修复了报告中确认的其余 11 项问题（折叠失效、内容嗅探误判、规则引擎词法缺陷、`,` 断签名、
+`->` 断补全、导航栈错位、Windows LSP 探测、Snippet 首键杀会话、`Ctrl+.` 吞首击、预设不落盘、
+主题透明通道、`SBOM`/`dist`/文档/测试门禁等）。
+
+### 12.1 逐项整改记录（15 项 → 17 任务）
+
+| 编号 | 优先级 | 问题摘要 | 整改措施 | 回归证据 |
+|---|---|---|---|---|
+| `SIZE-R8-01` / `SR-17` | P0 | 9 门 P1 语法 + 未优化编译参数致 EXE 21,030 KB | 构建期 dumper 以 `sizeof` 序列化解析表 → MSZIP 压缩 → 写盘前回读 `memcmp` 校验；运行期首次按语种懒解压进单个堆块（仅使用时提交）；`/O1 /Os /Gw /Gy`；删除 `markdown-inline`；`Cabinet.dll` 文档化 Compression API（零 vendor、零新增 DLL） | EXE **约 6,190 KB**（−70.6%）；payload 16.6 MB → 1.34 MB（≈12.4×）；最慢首解压 C# **8.6 ms**（预算 30 ms）；空载私有内存 **30.3 MB**（v1.2.0 31.5–34.5，堆方案无额外常驻提交）；`npide_test_tables` 17 语种解析零 ERROR/MISSING + 幂等；PE 加固全 PASS |
+| `UX-R8-01` / `BR-57` | P0 | 设置页字体假下拉、无系统等宽枚举 | DirectWrite `IDWriteFont1::IsMonospacedFont()` 枚举（推荐 8 款置顶 + 分隔 + 去重系统等宽 + 自定义保留）；`Delegate::onRequestFontDropdown` + `ThemedPopupMenu` 锚定弹出、即选即应用落盘；`createFormat` 真正使用配置字族；按 RAC-52 增加**可滚动列表**（弹出层高度按显示器工作区钳位 + 滚轮/键盘滚动 + 滚动条指示） | 实机截图 `v130-font-dropdown-popup.png` / `-popup-scrolled.png`（滚轮前后像素不同，证明可滚动）；`[font]` 158 断言；崩溃修复见 §12.3 |
+| `UX-R8-02` / `BR-58` | P0 | 多标签溢出：拖窗/压字/穿透/滚动不全/无下拉 | 见 §12.0；另在宿主侧避免“翻页后强制还原页”回弹 | 25 标签实机截图 `v130-tab-overflow.png` + 全部标签下拉 `v130-tab-all-dropdown-popup.png`；`[tabbar]` 100 断言 |
+| `UX-R8-03` / `BR-59` | P1 | 快捷键静态截断卡、不可改、不落盘 | `AppSettings::keybindings`（稳定命令 ID，空串=解绑，原子写 + 脏配置护栏）；`CommandController` 命令 ID/Chord/冲突/覆盖/恢复默认；自绘 `ShortcutMapDialog`（ANSI-104、修饰过滤、点键帽筛选、双击/Enter 录制、Backspace 解绑、OS 保留键拒改、冲突替换/保留、恢复默认）；`Alt+F12/Alt+←/Alt+→` 迁入命令表 | `v130-shortcut-map-popup.png`（真实弹层）；`[shortcuts]` 17 cases/1689 断言 + `[keybindings]` 4 cases/52 断言；重启保持（config 往返） |
+| `HL-R8-01` / `BR-60` | P0 | 视口零折叠、17 门语法无折叠箭头 | `DocumentAnalyzer` 稳定发布 `result.folds`（增量按编辑行平移，增量 analyze 0.321 ms）；`EditorViewport` 行号槽箭头/点击折叠/可见行映射/光标绕行/`⋯ N 行` 芯片 | 实机 `v130-fold-collapsed.png`（第 7 行折叠为 `⋯ 18 行`，行号 7→26 跳变）+ `v130-fold-expanded.png` 差异断言；`[fold]` 5 cases/84 断言 |
+| `HL-R8-02` / `BR-61` | P1 | `LanguageFromContent()` 死代码 + `#!`/Ini/Makefile 误判 | 四条加载路径接入前 4KB 嗅探；`#!` 解释器基名精确匹配；排除 `[1,2,3]` 假 Ini；Makefile 需真实规则行 + Tab recipe | `core_language_content` / `intel_language_content` 等 21 用例 |
+| `HL-R8-03` / `BR-62` | P1 | 转义串截断、Shell 单引号插值、standalone 外载、重复 span、heredoc/nested/lineState | 逐字符转义扫描；`StringRule.interpolate`；`NPIDE_STANDALONE_EMBED_ONLY` 编译期 + UI 下传双保险；规则优先 + 词法补洞去重；heredoc 样式/`<<-`/`<<<`；真嵌套与真实行首状态 | `intel_syntax_boundaries` 等 RAC-56 全边界用例 |
+| `HL-R8-04` / `BR-63` | P2 | Shell `//` 误注、Lua 长注释等级、C# EOF、Markdown 围栏 | 移除 Shell `slashLine`；Lua `--[=*[` 等号配对；C# `"""` `i+2` 与 4+ 引号；Markdown 文档级围栏；Shell 降级转交规则引擎 | 同上（含 `https://`、`${a//b/c}`、`--[=[ ]=]`、末行 `"""`、长文档滚屏） |
+| `XREF-R8-01` / `BR-64` | P0 | `,` 断签名、`)` 粘卡、`->` 断补全、导航栈错位 | 纯函数 `ScanSignatureContext`（逆扫最内层未闭合 `(` + 逗号计数，跳过字符串/注释）；跳过 `)` 时清签名卡；`IsMemberAccessContext` 支持 `. :: ->`；`NavigationHistoryPush/Back/Forward` 共享栈（A→B→C 精确往返） | `[signature]/[navigation]/[member]` 5 cases/81 断言 |
+| `XREF-R8-02` / `SR-18` | P1 | Windows 探测全灭、参数错喂、时序竞态、tokenTypes 空 | 统一 `probeExecutableIn`（`name → .exe → .cmd`，裸名仅接受真 PE）；`hasExplicitArgs` 保真；仅 C/C++ 下发编译参数；`initialized → didChangeConfiguration → flushPendingOpens → Ready`；完整 23 tokenTypes + 10 tokenModifiers；`servers.json` 显式化 | 13 cases/175 断言（临时目录伪造 `gopls.exe`/`.cmd`、mock 握手时序） |
+| `XREF-R8-03` / `BR-65` | P2 | Snippet 首键杀会话、`$"""` 死分支、注释串误扫 | 占位内击键保活 + slots 偏移增量伸缩；`$"""` 优先序；Lua/新语种注释遮罩单一来源；视口同名高亮跳过注释/字符串 | `[snippet]` 3 cases/47 断言 + 索引/补全遮罩用例 |
+| `UI-R8-01` / `BR-66` | P1 | `Ctrl+.` 吞首击、设置页开启时拖拽卡死 | Quick Fix 按触发源映射 `Keyboard`/`LeftClick`；`onMouseUp` 先释放分割线/标签拖拽；移出设置区清悬停 | `[shortcuts]`/`[hotkeys]` 覆盖触发源与释放路径 |
+| `UI-R8-02` / `BR-67` | P1 | 预设不落盘、主题背景/行槽/光标无 alpha 兜底 | 预设回调走命令路径并 `saveSettings()`（`build.debugPreset`/`customFlags` 重启保留）；`clampThemeVisibility` 追加 `editorBackground/gutterBackground/gutterForeground/caret` | `[preset]` 3 cases/12 断言 + alpha 1 case/9 断言 |
+| `DOC-R8-01` / `BR-68` | P2 | `SBOM` 表格撕裂、`dist` `userdata/` 残留、采图脚本瑕疵 | `gen_sbom.sh` 版本自派生 + 21 组件表重建；`package.ps1` 增加体积/洁净门禁与 `SIZE-AND-CLEANLINESS-REPORT.txt`；采图脚本升级 `capture_v130_matrix.sh`（去个人路径/去重复拍摄/暗色 sh+sql 像素断言/新增 5 类交互断言） | 本文 §12.3；`v130-*` 截图矩阵断言 PASS |
+| `DOC-R8-02` / `BR-69` | P2 | `ACCEPTANCE`/`README` 过期、缺 UI 测试、无体积门禁 | 两文档按 v1.3.0 真相重写；新增 `npide_test_tables`、`ui_binary_size_test`（Release 断言 ≤6,500 KB）与四类 UI 回归（TabBar/字体/preset/快捷键）；`tests/` 计数更新 | §12.3 + `docs/ACCEPTANCE.md` §5 |
+
+### 12.2 体积治理细节（零功能损失的可验证论证）
+
+1. **字节级等价**：dumper 在构建期 `#include` 原始 `parser.c`，用 `sizeof` 取每张表的真实发射字节并序列化；
+   压缩后立即用 `Decompress` 回读 `memcmp`（不一致则构建失败）。运行期把这些字节直接解压进一个 `malloc` 堆块
+   并把 `TSLanguage` 副本的顶层指针字段指向它，`tree_sitter_<lang>()` 仍返回同一个 `TSLanguage*`，因此解析表与未压缩构建**逐字节相同**。
+2. **编译期防呆**：生成的 `parser_tables.c` 内含
+   `typedef char <lang>_table_size_guard[(sizeof(a)+sizeof(b)+...) == <payload_bytes> ? 1 : -1];`
+   —— 声明尺寸与压缩负载不符会在编译期直接报错。
+3. **运行期防呆**：`npide_grammar_load_tables()` 校验解压长度与目标总和一致、`InterlockedCompareExchange`
+   状态机防并发重入、失败置 `FAILED` 并返回 0（不会出现半初始化表）。
+4. **功能等价证据**：`npide_test_tables` 对 17 门语法逐门断言“解压成功 + 解析真实代码无
+   `ERROR`/`MISSING` + 根节点类型正确 + 第二次使用不再解压”；既有 100+ intelligence 用例与
+   99 个 UI 用例（词法/折叠/引用/索引/补全）全部在压缩构建上通过。
+5. **体积实测**：`21,030.0 KB → 6,110.5 KB`；`.rdata 17,102.5 → 2,047.5 KB`；`.text` 不变量级；
+   双包（standalone/portable）分别实测均 ≤ 6,500 KB，并由 `ui_binary_size_test` 与 `package.ps1` 双门禁守住。
+
+### 12.3 本轮新增的防回归门禁
+
+| 门禁 | 位置 | 作用 |
+|---|---|---|
+| `npide_test_tables`（新测试目标） | `tests/tables/grammar_tables_test.cpp` | 17 语种压缩表解压/解析正确性 + 首次使用延迟（RAC-51）+ 幂等 |
+| 产品体积红线（Release-only 断言） | `tests/ui/ui_binary_size_test.cpp` | 编译产物 `NotePadLiteIDE.exe ≤ 6,500 KB`，Debug/ASan 自动 SKIP |
+| 打包体积 + 洁净门禁 | `tools/package.ps1` | 双包 CLI 实测体积 + 解压目录零 `userdata/`/日志，写 `SIZE-AND-CLEANLINESS-REPORT.txt` |
+| 采图矩阵 v130 | `tools/capture_v130_matrix.sh` + `tools/capture_window.py` | 30+ 张截图；代码像素色彩断言（含暗色 sh/sql）；设置 4 子页互异；菜单/状态栏/字体下拉/全标签下拉/快捷键映射弹层存在性；折叠前后差异；字体列表滚轮滚动差异 |
+| 崩溃回归 | 本节 §12.3 注 | 字体下拉列表在超长时曾触发 `ThemedPopupMenu` 的 `std::clamp(low>high)` UB（Debug fail-fast `0xC0000409`）；现按工作区钳位高度 + 滚动 + 边界守卫，并保留 `NPIDE_POPUP_MAX_HEIGHT_DIP` 调试钩子用于在小视口复现验证 |
+
+### 12.4 诚实偏差与未覆盖项
+
+1. **真实 LSP 会话未验证**：本机未安装 pyright/pylsp/gopls/csharp-ls 等真实服务端；探测顺序、`args` 保真、
+   握手时序、语义令牌能力由 mock + 单测覆盖。npm 安装的 `*.cmd` shim 通过解析其 node 入口以 `node.exe`
+   直接拉起（遵守 RED-05 不调用 cmd.exe），解析失败时给出可诊断提示；该路径由纯函数测试覆盖，
+   **真实三方服务器长会话仍未验证**。
+2. **解析表懒解压的内存行为**：每种语言首次使用时解压并常驻一个堆块（最大 C# 约 7 MB），未使用的语言不占内存（空载私有内存实测 30.3 MB，低于 v1.2.0 的 31.5–34.5 MB）；同时打开多种重型语言时进程内存随语言数增加。
+3. **快捷键热重载**：`keybindings` 在启动与快捷键对话框保存后生效；运行中手工编辑 `config.json` 需重启。
+4. **多键命令改绑**：`Redo`（Ctrl+Y / Ctrl+Shift+Z）、`ZoomIn/Out` 等多键命令改绑后收敛为单一键
+   （导出覆盖记首条 live 键），属已在测试中固化的设计取舍。
+5. **非 TS 折叠精度**：HTML/XML/SQL/Dockerfile 的折叠为其保守补充；degraded 大文件模式不产出 folds。
+6. **真实多显示器/物理 DPI 与部分图形交互**：仍为合成消息 + 150%/200% 截图验证；建议人工走查一次。

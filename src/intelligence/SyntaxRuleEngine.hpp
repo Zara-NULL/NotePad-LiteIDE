@@ -12,8 +12,14 @@
 //   "lineComment": ["#"],
 //   "blockComment": [{"start": "/*", "end": "*/", "nested": false}],
 //   "strings": [{"start": "\"", "end": "\"", "escape": "\\", "multiline": false,
-//                "prefixes": ["r", "f"], "style": "string"}],
+//                "prefixes": ["r", "f"], "style": "string",
+//                "interpolate": true}],   // schema v1 backward-compatible extension:
+//                                         // when false `$VAR` inside the literal stays
+//                                         // plain string text (Shell '...', BR-62)
 //   "interpolations": [{"start": "${", "end": "}"}, {"start": "$", "end": ""}],
+//   "interpolationsInStringsOnly": false,  // schema v1 extension: true keeps
+//                                          // C#/Python/JS interpolations inside
+//                                          // string literals only (BR-62)
 //   "heredoc": {"startRegex": "<<-?\\s*['\"]?(\\w+)['\"]?", "endRegex": "^\\s*\\1\\s*$"},
 //   "keywords": ["if", "then"],
 //   "keywordGroups": [{"style": "type", "words": ["int"]}],
@@ -64,6 +70,15 @@ public:
     // NPIDE_SYNTAX_DIR environment variable on first use.
     void setResourceDirectory(std::filesystem::path directory);
     std::filesystem::path resourceDirectory() const;
+
+    // Strict single-exe product (`NPIDE_STANDALONE_EMBED_ONLY`): only the
+    // build-time embedded rules may ever be used; external rule directories from
+    // NPIDE_SYNTAX_DIR / `<exeDir>/syntaxes/` / setResourceDirectory() are
+    // ignored (HL-R8-03 / BR-62). Defaults to disabled when the standalone macro
+    // is visible to this translation unit and to enabled otherwise. The UI layer
+    // (which is compiled with the macro) propagates the product form explicitly.
+    void setExternalRulesEnabled(bool enabled);
+    bool externalRulesEnabled() const;
 
     // Test/embedding hook: register an in-memory rule document. Useful for unit
     // tests and for hosts that ship rules from another resource container.

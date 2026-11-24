@@ -69,6 +69,10 @@ EOF
 echo "-- grammar markdown (block only; markdown-inline removed as dead code)"
 fetch tree-sitter-markdown "https://codeload.github.com/tree-sitter-grammars/tree-sitter-markdown/tar.gz/refs/tags/v0.5.4"
 extract tree-sitter-markdown "*/tree-sitter-markdown/*" "$TP/grammars/tree-sitter-markdown"
+# v1.3.0 (SIZE-R8-01): the repo ships both the block and the inline grammar; the
+# inline tables (~2.2 MB of parser.c) are unused by the product, so keep the
+# vendored dependency space clean after extraction.
+rm -rf "$TP/grammars/tree-sitter-markdown-inline" "$TP/grammars/tree-sitter-markdown/tree-sitter-markdown-inline"
 
 echo "-- grammar typescript (typescript/ subdir)"
 fetch tree-sitter-typescript "https://codeload.github.com/tree-sitter/tree-sitter-typescript/tar.gz/refs/tags/v0.23.2"

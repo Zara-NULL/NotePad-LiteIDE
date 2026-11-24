@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -47,6 +48,25 @@ using json = nlohmann::json;
 
 constexpr int kLspContentModified = -32801;
 constexpr int kLspMethodNotFound = -32601;
+
+// LSP 3.17 standard semantic token types / modifiers. Advertising the complete
+// standard legend is mandatory for servers that only return tokens for legend
+// entries the client declared; the previous empty array silently disabled
+// semantic colouring (XREF-R8-02 / T2.6).
+constexpr const char* kSemanticTokenTypes[] = {
+    "namespace", "type",      "class",       "enum",      "interface", "struct",
+    "typeParameter", "parameter", "variable", "property",  "enumMember", "event",
+    "function",  "method",    "macro",       "keyword",   "modifier",   "comment",
+    "string",    "number",    "regexp",      "operator",  "decorator"};
+constexpr const char* kSemanticTokenModifiers[] = {
+    "declaration", "definition", "readonly",   "static",     "deprecated",
+    "abstract",    "async",      "modification", "documentation", "defaultLibrary"};
+
+json stringArray(const char* const* values, std::size_t count) {
+    json array = json::array();
+    for (std::size_t i = 0; i < count; ++i) array.push_back(values[i]);
+    return array;
+}
 
 std::string pathToUtf8(const fs::path& value) {
     return path::PathToUtf8(value);
@@ -286,7 +306,11 @@ struct LspClient::Impl {
                 std::lock_guard<std::mutex> lock(legendMutex);
                 semanticTokenLegend = legend;
             }
-            setState(LspServerState::Ready, std::string("就绪（") + config.languageToken + "）");
+            // T2.6 / SR-18: complete the whole handshake on the wire BEFORE the
+            // client is published as Ready. The old order (Ready -> initialized
+            // -> flushPendingOpens) let requests / didOpen race in between and
+            // violated the LSP "no document notification before initialized"
+            // rule.
             send(lsp::makeNotification("initialized", "{}"));
             json settings = json::object();
             if (!config.workspaceConfigurationJson.empty()) {
@@ -296,7 +320,17 @@ struct LspClient::Impl {
             json didChangeConfiguration = json::object();
             didChangeConfiguration["settings"] = settings;
             send(lsp::makeNotification("workspace/didChangeConfiguration", didChangeConfiguration.dump()));
-            flushPendingOpens();
+            // Replay every didOpen queued while Starting. The final empty check
+            // and the Ready store share docsMutex, so a concurrent didOpen is
+            // either flushed first or observes Ready and sends directly.
+            for (;;) {
+                flushPendingOpens();
+                std::lock_guard<std::mutex> lock(docsMutex);
+                if (!pendingOpens.empty()) continue;
+                state.store(LspServerState::Ready);
+                break;
+            }
+            setState(LspServerState::Ready, std::string("就绪（") + config.languageToken + "）");
             return;
         }
         if (callback) callback(ok ? message.result : std::string(), ok);
@@ -441,7 +475,10 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
     ProcessOptions options;
     options.executable = pathToUtf8(config.executable);
     options.arguments = config.arguments;
-    const fs::path workingDirectory = config.executable.parent_path();
+    // T2.6 follow-up / RAC-58: a resolved npm shim passes the shim directory so
+    // the child keeps the original working-directory semantics.
+    const fs::path workingDirectory =
+        config.workingDirectory.empty() ? config.executable.parent_path() : config.workingDirectory;
     options.workingDirectory = workingDirectory.empty() ? std::string() : pathToUtf8(workingDirectory);
     options.environmentBlock = minimalEnvironment();
     options.inheritParentEnvironment = false;
@@ -466,6 +503,17 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
         return false;
     }
 
+    impl_->initializeId = impl_->nextId.fetch_add(1);
+    if (!impl_->send(lsp::makeRequest(impl_->initializeId, "initialize",
+                                      makeInitializeParamsJson(config)))) {
+        stop();
+        if (error != nullptr) *error = "无法写入 LSP 进程 stdin";
+        return false;
+    }
+    return true;
+}
+
+std::string LspClient::makeInitializeParamsJson(const LspServerConfig& config) {
     json initializationOptions = json::object();
     if (!config.initializationOptionsJson.empty()) {
         json parsed = json::parse(config.initializationOptionsJson, nullptr, false);
@@ -513,8 +561,12 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
     textDocument["codeAction"] = std::move(codeAction);
     json semanticTokens = json::object();
     semanticTokens["requests"] = json::object({{"full", true}});
-    semanticTokens["tokenTypes"] = json::array();
-    semanticTokens["tokenModifiers"] = json::array();
+    // T2.6 / SR-18: advertise the complete standard legend instead of empty
+    // arrays, otherwise compatible servers return no tokens at all.
+    semanticTokens["tokenTypes"] =
+        stringArray(kSemanticTokenTypes, std::size(kSemanticTokenTypes));
+    semanticTokens["tokenModifiers"] =
+        stringArray(kSemanticTokenModifiers, std::size(kSemanticTokenModifiers));
     semanticTokens["formats"] = json::array({"relative"});
     textDocument["semanticTokens"] = std::move(semanticTokens);
     json publishDiagnostics = json::object();
@@ -526,14 +578,7 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
     workspace["workspaceFolders"] = true;
     capabilities["workspace"] = std::move(workspace);
     params["capabilities"] = std::move(capabilities);
-
-    impl_->initializeId = impl_->nextId.fetch_add(1);
-    if (!impl_->send(lsp::makeRequest(impl_->initializeId, "initialize", params.dump()))) {
-        stop();
-        if (error != nullptr) *error = "无法写入 LSP 进程 stdin";
-        return false;
-    }
-    return true;
+    return params.dump();
 }
 
 void LspClient::stop() {
@@ -577,9 +622,18 @@ void LspClient::setStateCallback(StateCallback callback) {
 void LspClient::didOpen(const std::string& uri, const std::string& languageId, std::string_view text,
                         int version) {
     impl_->storeDocument(uri, text);
-    if (impl_->state.load() != LspServerState::Ready) {
-        impl_->queueOpen(uri, languageId, text, version);
-        return;
+    {
+        // The state check and the queue insert are atomic w.r.t. the Ready
+        // publication (handleResponse holds docsMutex when it flips Ready), so
+        // a didOpen can never be queued after the final flush.
+        std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        if (impl_->state.load() != LspServerState::Ready) {
+            Impl::PendingOpen& open = impl_->pendingOpens[uri];
+            open.languageId = languageId;
+            open.text = std::string(text);
+            open.version = version;
+            return;
+        }
     }
     Impl::PendingOpen open;
     open.languageId = languageId;
@@ -590,16 +644,19 @@ void LspClient::didOpen(const std::string& uri, const std::string& languageId, s
 
 void LspClient::didChange(const std::string& uri, std::string_view text, int version) {
     impl_->storeDocument(uri, text);
-    if (impl_->state.load() != LspServerState::Ready) {
-        // Keep the queued full text in sync; no wire traffic before Ready.
+    {
         std::lock_guard<std::mutex> lock(impl_->docsMutex);
-        const auto found = impl_->pendingOpens.find(uri);
-        if (found != impl_->pendingOpens.end()) {
-            found->second.text = std::string(text);
-            found->second.version = version;
+        if (impl_->state.load() != LspServerState::Ready) {
+            // Keep the queued full text in sync; no wire traffic before Ready.
+            const auto found = impl_->pendingOpens.find(uri);
+            if (found != impl_->pendingOpens.end()) {
+                found->second.text = std::string(text);
+                found->second.version = version;
+            }
+            return;
         }
-        return;
     }
+    if (impl_->state.load() != LspServerState::Ready) return;
     json params = json::object();
     json identifier = json::object();
     identifier["uri"] = uri;

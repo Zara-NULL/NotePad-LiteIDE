@@ -134,6 +134,9 @@ struct LexTraits {
     bool cppRaw = false;
     bool tomlTriple = false;
     bool powershellBlock = false;
+    bool sqlComments = false;    // -- line, /* block */
+    bool htmlComments = false;   // <!-- ... -->
+    bool semicolonLine = false;  // INI ';' line comment
     bool jsonOnly = false;
 };
 
@@ -199,6 +202,35 @@ LexTraits traitsFor(LanguageId language) {
             traits.hashLine = true;
             traits.powershellBlock = true;
             break;
+        // ---- T2.7 / BR-65: comment syntax of the remaining code languages ----
+        case LanguageId::Shell:
+            // POSIX: `#` starts a comment only at the beginning of a word, so it
+            // is masked after whitespace but `${path#prefix}` stays code.
+            traits.hashLine = true;
+            traits.hashNeedsSpace = true;
+            break;
+        case LanguageId::Sql:
+            traits.sqlComments = true;
+            break;
+        case LanguageId::Html:
+        case LanguageId::Xml:
+            traits.htmlComments = true;
+            break;
+        case LanguageId::Ini:
+            traits.hashLine = true;
+            traits.hashNeedsSpace = true;
+            traits.semicolonLine = true;
+            break;
+        case LanguageId::Makefile:
+            traits.hashLine = true;
+            break;
+        case LanguageId::Dockerfile:
+            traits.hashLine = true;
+            traits.hashNeedsSpace = true;
+            break;
+        case LanguageId::Css:
+            traits.cBlock = true;
+            break;
         default:
             traits.slashLine = true;
             traits.cBlock = true;
@@ -228,7 +260,12 @@ class Lexer {
 public:
     Lexer(std::string_view text, LanguageId language) : text_(text), language_(language), traits_(traitsFor(language)) {}
 
-    void run(std::vector<Token>& out, std::vector<std::pair<Size, Size>>* masked) const {
+    // `collectTokens == false` runs the same scan for its masked comment/string
+    // ranges only (completion needs no symbol tokens; skipping token creation and
+    // the per-identifier keyword lookup keeps the 200 KB completion scan inside
+    // its wall-clock budget).
+    void run(std::vector<Token>& out, std::vector<std::pair<Size, Size>>* masked,
+             bool collectTokens = true) const {
         const Size size = text_.size();
         std::uint32_t line = 0;
         std::uint32_t column = 0;
@@ -252,8 +289,9 @@ public:
         const auto mask = [masked](Size start, Size end) {
             if (masked != nullptr && end > start) masked->emplace_back(start, end);
         };
-        const auto emit = [&out](std::string_view token, std::uint32_t row, std::uint32_t col, TokenKind kind,
-                                 bool isDirective) {
+        const auto emit = [&out, collectTokens](std::string_view token, std::uint32_t row,
+                                                std::uint32_t col, TokenKind kind, bool isDirective) {
+            if (!collectTokens) return true;
             if (out.size() >= kMaxTokensPerFile) return false;
             Token tokenRecord;
             tokenRecord.text = token;
@@ -403,16 +441,39 @@ public:
 
             // ---- comments -------------------------------------------------
             if (traits_.luaComments && c == '-' && i + 1 < size && text_[i + 1] == '-') {
+                Size end = text_.find('\n', i);
+                if (end == std::string_view::npos) end = size;
+                // `--[[ ... ]]` / `--[=[ ... ]=]` are long comments, but
+                // `--[foo` is just a line comment: the long-bracket scan only
+                // wins when it actually consumed a `[[` / `[=[` opener
+                // (XREF-R8-03: the old code masked only `--[` and leaked `foo`).
                 if (traits_.luaLongBrackets && i + 2 < size && text_[i + 2] == '[') {
-                    const Size end = scanLuaLong(i + 2);
-                    mask(i, end);
-                    advance(end);
-                } else {
-                    Size end = text_.find('\n', i);
-                    if (end == std::string_view::npos) end = size;
-                    mask(i, end);
-                    advance(end);
+                    const Size longEnd = scanLuaLong(i + 2);
+                    if (longEnd > i + 3) end = longEnd;
                 }
+                mask(i, end);
+                advance(end);
+                continue;
+            }
+            if (traits_.sqlComments && c == '-' && i + 1 < size && text_[i + 1] == '-') {
+                Size end = text_.find('\n', i);
+                if (end == std::string_view::npos) end = size;
+                mask(i, end);
+                advance(end);
+                continue;
+            }
+            if (traits_.sqlComments && c == '/' && i + 1 < size && text_[i + 1] == '*') {
+                const Size found = text_.find("*/", i + 2);
+                const Size end = found == std::string_view::npos ? size : found + 2;
+                mask(i, end);
+                advance(end);
+                continue;
+            }
+            if (traits_.htmlComments && c == '<' && i + 3 < size && text_.compare(i, 4, "<!--") == 0) {
+                const Size found = text_.find("-->", i + 4);
+                const Size end = found == std::string_view::npos ? size : found + 3;
+                mask(i, end);
+                advance(end);
                 continue;
             }
             if (traits_.slashLine && c == '/' && i + 1 < size && text_[i + 1] == '/') {
@@ -449,6 +510,13 @@ public:
                     advance(end);
                     continue;
                 }
+            }
+            if (traits_.semicolonLine && c == ';' && lineStart) {
+                Size end = text_.find('\n', i);
+                if (end == std::string_view::npos) end = size;
+                mask(i, end);
+                advance(end);
+                continue;
             }
             if (!traits_.hashLine && c == '#' && lineStart) {
                 directive = true;
@@ -514,8 +582,16 @@ public:
                 }
             }
             if (c == '$' && traits_.csharpStrings && i + 1 < size) {
-                if (text_[i + 1] == '"') {
-                    const Size end = scanSingleLineString(i + 1, '"');
+                // T2.7 / BR-65: C# 11 raw/interpolated raw strings can carry
+                // multiple '$' (`$$"""..."""`). The raw-string branch must be
+                // tested BEFORE `$"`, otherwise `$"""` is eaten as a one-line
+                // `$"` string (the old order made the raw branch dead code and
+                // leaked the raw-string body into the symbol index).
+                Size quotePos = i + 1;
+                while (quotePos < size && text_[quotePos] == '$') ++quotePos;
+                if (quotePos + 2 < size && text_[quotePos] == '"' && text_[quotePos + 1] == '"' &&
+                    text_[quotePos + 2] == '"') {
+                    const Size end = scanCSharpRaw(quotePos);
                     emit(text_.substr(i, end - i), tokenLine, tokenColumn, TokenKind::String, directive);
                     mask(i, end);
                     advance(end);
@@ -523,6 +599,7 @@ public:
                     continue;
                 }
                 if (text_[i + 1] == '@' && i + 2 < size && text_[i + 2] == '"') {
+                    // $@"..." verbatim interpolated string: `""` escapes a quote.
                     const Size end = scanVerbatimCSharp(i + 2);
                     emit(text_.substr(i, end - i), tokenLine, tokenColumn, TokenKind::String, directive);
                     mask(i, end);
@@ -530,8 +607,11 @@ public:
                     lineStart = false;
                     continue;
                 }
-                if (i + 3 < size && text_[i + 1] == '"' && text_[i + 2] == '"' && text_[i + 3] == '"') {
-                    const Size end = scanCSharpRaw(i + 1);
+                if (text_[i + 1] == '"') {
+                    // $"..." interpolated string: ends at the first unescaped '"'
+                    // or at the end of the line (a newline always terminates the
+                    // literal, so a missing quote never eats the next line).
+                    const Size end = scanSingleLineString(i + 1, '"');
                     emit(text_.substr(i, end - i), tokenLine, tokenColumn, TokenKind::String, directive);
                     mask(i, end);
                     advance(end);
@@ -588,14 +668,16 @@ public:
                     lineStart = false;
                     continue;
                 }
-                Token token;
-                token.text = word;
-                token.line = tokenLine;
-                token.column = tokenColumn;
-                token.kind = TokenKind::Ident;
-                token.directive = directive;
-                token.keyword = langdata::isKeyword(language_, word);
-                if (out.size() < kMaxTokensPerFile) out.push_back(token);
+                if (collectTokens) {
+                    Token token;
+                    token.text = word;
+                    token.line = tokenLine;
+                    token.column = tokenColumn;
+                    token.kind = TokenKind::Ident;
+                    token.directive = directive;
+                    token.keyword = langdata::isKeyword(language_, word);
+                    if (out.size() < kMaxTokensPerFile) out.push_back(token);
+                }
                 advance(j);
                 lineStart = false;
                 continue;
@@ -1970,6 +2052,27 @@ void extractSymbols(const std::string& file, const std::string& text, LanguageId
 }
 
 }  // namespace
+
+std::string BlankCommentsAndStrings(std::string_view text, LanguageId language) {
+    // T2.7 / BR-65: one lexical source of truth for the reference scan and the
+    // completion engine. Comments and string literals are replaced by spaces
+    // (newlines preserved) so the identifier scan can never collect a word from
+    // a comment or a literal. The traits cover Shell/SQL/HTML/XML/INI/Makefile/
+    // Dockerfile and the C# raw/interpolated string boundaries.
+    std::vector<Token> tokens;
+    std::vector<std::pair<Size, Size>> masked;
+    Lexer(text, language).run(tokens, &masked, /*collectTokens=*/false);
+    if (masked.empty()) return std::string(text);
+    std::string sanitized(text);
+    for (const auto& range : masked) {
+        const Size start = std::min<Size>(range.first, sanitized.size());
+        const Size end = std::min<Size>(range.second, sanitized.size());
+        for (Size i = start; i < end; ++i) {
+            if (sanitized[i] != '\n' && sanitized[i] != '\r') sanitized[i] = ' ';
+        }
+    }
+    return sanitized;
+}
 
 struct WorkspaceSymbolIndex::Impl {
     struct Core {

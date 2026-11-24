@@ -1,0 +1,90 @@
+Test project D:/DSh workspace/NotePad-LiteIDE/build/release
+      Start  1: npide_test_core
+ 1/10 Test  #1: npide_test_core ..................   Passed    8.69 sec
+      Start  2: npide_test_security
+ 2/10 Test  #2: npide_test_security ..............   Passed    0.99 sec
+      Start  3: npide_test_editor
+ 3/10 Test  #3: npide_test_editor ................   Passed    0.79 sec
+      Start  4: npide_test_intel
+ 4/10 Test  #4: npide_test_intel .................   Passed    6.02 sec
+      Start  5: npide_test_tables
+ 5/10 Test  #5: npide_test_tables ................   Passed    0.12 sec
+      Start  6: npide_test_toolchain
+ 6/10 Test  #6: npide_test_toolchain .............   Passed    5.93 sec
+      Start  7: npide_test_ui
+ 7/10 Test  #7: npide_test_ui ....................   Passed    5.65 sec
+      Start  8: npide_fuzz_smoke
+ 8/10 Test  #8: npide_fuzz_smoke .................   Passed    0.59 sec
+      Start  9: npide_bench
+ 9/10 Test  #9: npide_bench ......................***Failed   45.22 sec
+Randomness seeded to: 433276164
+[toolchain-bench] round=1 direct_ms=564.9 vcvars_ms=1900.3
+[toolchain-bench] round=2 direct_ms=571.5 vcvars_ms=1909.9
+[toolchain-bench] round=3 direct_ms=567.9 vcvars_ms=1937.8
+[toolchain-bench] round=4 direct_ms=571.5 vcvars_ms=1921.2
+[toolchain-bench] round=5 direct_ms=571.5 vcvars_ms=1943.3
+[toolchain-bench] round=6 direct_ms=635.1 vcvars_ms=1965.6
+[toolchain-bench] round=7 direct_ms=570.2 vcvars_ms=1960.0
+[toolchain-bench] round=8 direct_ms=577.2 vcvars_ms=1988.3
+[toolchain-bench] round=9 direct_ms=572.5 vcvars_ms=1951.2
+[toolchain-bench] round=10 direct_ms=582.2 vcvars_ms=1974.5
+[toolchain-bench] rounds=10
+[toolchain-bench] source=D:\DSh workspace\NotePad-LiteIDE\samples/hello.cpp
+[toolchain-bench] env_cache_load_us=457
+[toolchain-bench] cmd_startup_ms=26.7
+[toolchain-bench] direct_env_bringup_banner_ms=82.5
+[toolchain-bench] vcvars_env_bringup_banner_ms=1579.0
+[toolchain-bench] env_bringup_saved_ms=1496.6
+[toolchain-bench] direct_compile_ms=571.5
+[toolchain-bench] vcvars_compile_ms=1947.3
+[toolchain-bench] total_saved_ms=1411.0
+[toolchain-bench] skip_rebuild_ms=6.8 first_build_ms=710.4 ok=1/1
+[toolchain-bench] skip_banner=使用缓存工具链: MSVC 19.51.36260 x64 (VS 2026) (缓存直注 0ms, /MP) (无改动跳过编译，缓存命中)
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+npide_bench.exe is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+Toolchain benchmark: vcvars64 baseline vs cached direct injection
+-------------------------------------------------------------------------------
+D:\DSh workspace\NotePad-LiteIDE\tests\bench\bench_toolchain_vcvars.cpp(484)
+...............................................................................
+
+D:\DSh workspace\NotePad-LiteIDE\tests\bench\bench_toolchain_vcvars.cpp(577): FAILED:
+  CHECK( savedMs >= kMinSavedMs )
+with expansion:
+  1411.04710000000022774 >= 1500.0
+with message:
+  toolchain: MSVC 19.51.36260 x64 (VS 2026), vcvars64: D:\VS2026\VS2026\VC\
+  Auxiliary\Build\vcvars64.bat
+
+[bench] 100MB mapped load + line index: 38.32 ms, lines=1082001, mem=pieces=1 lines=1082001 bytes=104954000 addBytes=0 mapped=1 undo=0 redo=0 approxMemory=13119823
+[bench] PieceTable random insert/erase: total 0.83 ms, avg 0.0004 ms/op (2000 ops)
+[bench] PieceTable undo: 1000 ops in 0.30 ms
+[bench] GB18030 decode: 6.03 ms, 888890 -> 1068890 bytes
+[bench] 1M-line literal search: best 71.20 ms, matches=1004
+[bench] 1M-line regex search: best 180.90 ms, matches=1004
+[bench] 10k-line C++ first analyze: 3.22 ms, spans=1714, folds=0
+[bench] incremental re-highlight median: 0.197 ms
+[bench] breadcrumb query p95: 0.0002 ms
+[bench] completion median: 2.030 ms
+[bench] toolchain snapshot load median: 0.029 ms
+[bench] env block build: 0.0153 ms (662 wchars)
+[bench] command line quoting 2000x: 0.539 ms
+[bench] snapshot first=0.19 ms cached=0.0001 ms size=2317857
+===============================================================================
+test cases:  9 |  8 passed | 1 failed
+assertions: 78 | 77 passed | 1 failed
+
+
+      Start 10: npide_mock_lsp_server
+10/10 Test #10: npide_mock_lsp_server ............   Passed    0.01 sec
+
+90% tests passed, 1 tests failed out of 10
+
+Total Test time (real) =  74.94 sec
+
+The following tests FAILED:
+	  9 - npide_bench (Failed)
+Errors while running CTest

@@ -153,7 +153,15 @@ TEST_CASE("new languages map extensions, file names and content", "[intel][langu
         {"<html><body></body></html>\n", LanguageId::Html},
         {"[core]\nname=demo\n", LanguageId::Ini},
         {"FROM alpine:3.20\nRUN echo hi\n", LanguageId::Dockerfile},
-        {"all: build\n", LanguageId::Makefile},
+        // v1.3.0 (HL-R8-02 / BR-61): a Makefile needs a real rule + recipe; a
+        // bare `all: build` first line is no longer enough (plain `key: value`
+        // text must not be misclassified).
+        {"all: build\nclean:\n\trm -f out\n", LanguageId::Makefile},
+        {"key: value\n", LanguageId::PlainText},
+        {"[1,2,3]\n", LanguageId::PlainText},
+        {"\tindented first line\n", LanguageId::PlainText},
+        {"#!/usr/bin/env pwsh\n", LanguageId::PowerShell},
+        {"#!/usr/local/share/tools/python3\n", LanguageId::Python},
     };
     for (const ContentCase& item : contents) {
         INFO("prefix: " << item.prefix);

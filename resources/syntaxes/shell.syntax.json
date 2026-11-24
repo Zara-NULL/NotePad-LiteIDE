@@ -20,13 +20,14 @@
       "start": "\"",
       "end": "\"",
       "escape": "\\",
-      "multiline": false
+      "multiline": true
     },
     {
       "start": "'",
       "end": "'",
       "escape": "",
-      "multiline": true
+      "multiline": true,
+      "interpolate": false
     }
   ],
   "interpolations": [

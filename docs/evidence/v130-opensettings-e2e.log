@@ -1,0 +1,5 @@
+=== packaged E2E (standalone, final packaged artifacts) ===
+exe: dist/NotePad-LiteIDE-1.3.0-standalone/NotePadLiteIDE.exe (6,165.5 KB)
+print-version: NotePad-LiteIDE 1.3.0 (C++20 Win32 / Direct2D / DirectWrite)
+self-test-config-lifecycle: exit=0 (materialized/roundtrip/schema/recentFilesFiltered all true)
+pixel gate (packaged demo.cs): docs/screenshots/v130-packaged-demo-cs.png: runs_total=1062 strong_colors=6 strong_hue_buckets=4 degrees=[0, 90, 150, 180] -> PASS

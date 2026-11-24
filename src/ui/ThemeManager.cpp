@@ -320,6 +320,14 @@ void ThemeManager::clampThemeVisibility(Theme* theme) {
     // the surface clamps above). Re-brighten the code canvas alpha channels:
     // normal tokens >= 0.92, warning/error tokens >= 0.85.
     ClampMinAlpha(&t.code.editorForeground, 0.92f);
+    // v1.3.0 BR-67 / UI-R8-02: an external JSON that zeroes the code canvas
+    // (editor/gutter backgrounds, gutter text or caret alpha) must not make the
+    // editor appear "invisible" - clamp those channels too. Backgrounds keep a
+    // near-opaque floor so the work surface never disappears.
+    ClampMinAlpha(&t.code.editorBackground, 0.92f);
+    ClampMinAlpha(&t.code.gutterBackground, 0.80f);
+    ClampMinAlpha(&t.code.gutterForeground, 0.85f);
+    ClampMinAlpha(&t.code.caret, 0.85f);
     for (std::size_t index = 0; index < kStyleCount; ++index) {
         const bool warningToken = index == static_cast<std::size_t>(StyleId::Error) ||
                                   index == static_cast<std::size_t>(StyleId::Invalid) ||

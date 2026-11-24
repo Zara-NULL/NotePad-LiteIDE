@@ -12,15 +12,19 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/Settings.hpp"
 #include "core/Types.hpp"
 #include "editor/SearchEngine.hpp"
+#include "intelligence/Types.hpp"
 #include "ui/UiTypes.hpp"
 
 namespace npide {
@@ -116,6 +120,45 @@ struct EditorViewportContext {
     // v1.2.0 T2.2: "N refs" CodeLens badge clicked / Alt+F12 peek requested.
     std::function<void(Size declaratorOffset)> onCodeLensActivated;
 };
+
+// v1.3.0 T2.5 (XREF-R8-01 / BR-64): head-less signature-help context scanner.
+// Scans forward from the beginning of the statement that contains `caretOffset`
+// (with a bounded look-back) while skipping string literals and comments, then
+// locates the innermost unmatched '(' and counts the top-level commas after it.
+// The scan still works after the user typed ',' or inside nested calls, which is
+// exactly what the old "caret must be right after '('" check rejected. It is a
+// pure function so the host command stays a thin wrapper and the comma /
+// nesting cases are unit-testable without a window.
+struct SignatureScan {
+    bool found = false;
+    Size openParen = 0;    // byte offset of the innermost unmatched '('
+    Size calleeStart = 0;  // byte offset of the callee identifier
+    Size calleeEnd = 0;
+    Size activeParameter = 0;  // top-level ',' seen between '(' and the caret
+};
+
+SignatureScan ScanSignatureContext(std::string_view text, Size caretOffset);
+
+// v1.3.0 T2.5 (XREF-R8-01 / BR-64): pure navigation-history stack helpers shared
+// with MainWindow's Alt+Left / Alt+Right history. MainWindow owns the storage
+// (the members predate this change); these helpers own the exact push / back /
+// forward semantics so the A -> B -> C round trip can be replayed head-less:
+//   push(source) before a jump, push(destination) once the jump has landed.
+// Back / forward only move the cursor inside the already-recorded history, so a
+// first Alt+Left fires immediately and Alt+Right returns to the exact origin.
+bool NavigationHistoryPush(std::vector<std::pair<std::string, Position>>& history,
+                           std::size_t& index, const std::string& file, Position position,
+                           std::size_t maxEntries = 100);
+std::optional<std::pair<std::string, Position>> NavigationHistoryBack(
+    const std::vector<std::pair<std::string, Position>>& history, std::size_t& index);
+std::optional<std::pair<std::string, Position>> NavigationHistoryForward(
+    const std::vector<std::pair<std::string, Position>>& history, std::size_t& index);
+
+// v1.3.0 T2.5 (XREF-R8-01 / BR-64): member-access context used by completion
+// filtering. Recognises '.', '::' and C/C++/Rust `->` immediately before the
+// caret (the v1.2.0 helper only knew '.' and ':'), so `ptr->` keeps the
+// IntelliSense popup open and filters it to members.
+bool IsMemberAccessContext(std::string_view text, Size offset);
 
 class EditorViewport {
 public:
@@ -267,6 +310,37 @@ public:
     // (so the host does not also run the default Escape handling).
     bool dismissTransientOverlays();
     bool snippetSessionActive() const { return snippet_.active; }
+    // v1.3.0 T2.7 (BR-65): snippet session introspection. Slots are byte offsets
+    // into the live document and stay in sync while the active placeholder is
+    // edited (typing no longer destroys the session).
+    Size snippetSlotCount() const { return snippet_.slots.size(); }
+    Size snippetNextSlot() const { return snippet_.next; }
+    Size snippetSlotStart(Size index) const;
+    Size snippetSlotEnd(Size index) const;
+    Size snippetFinalCaret() const { return snippet_.finalCaret; }
+
+    // ---- v1.3.0 T2.1 code folding ------------------------------------------
+    // Foldable regions come from DocumentAnalyzer::AnalysisResult::folds; the
+    // host may push them again after every analysis. Folding is a pure view
+    // transform: document text, undo history and analyzer state are untouched.
+    // The user's collapsed set survives edits via line-drift compensation.
+    void setFoldRegions(std::vector<FoldRegion> regions);
+    const std::vector<FoldRegion>& foldRegions() const { return foldRegions_; }
+    bool hasFoldableRegion(Size docLine) const;
+    bool isFoldStartFolded(Size docLine) const;
+    Size foldedStartCount() const { return foldedRegions_.size(); }
+    // Toggles the collapsed state of the region starting at `docLine`.
+    bool toggleFold(Size docLine);
+    void unfoldAll();
+    // Body lines currently hidden across all collapsed regions.
+    Size foldedHiddenLineCount() const;
+    // Lines hidden by the collapsed region that starts at `docLine` (0 when the
+    // line has no region or the region is expanded); feeds the "... N 行" chip.
+    Size foldHiddenLineCount(Size docLine) const;
+    bool lineHiddenByFold(Size docLine) const;
+    Size totalDisplayLineCount() const;              // fold + word-wrap aware
+    Size displayLineForDocLine(Size docLine) const;  // Size(-1) when hidden
+    Size docLineForDisplayLine(Size displayLine) const;
 
     float lineHeight() const;
     float charWidth() const;
@@ -329,7 +403,16 @@ private:
     void endSnippetSession();
     void activateCodeLens(std::size_t index);
     void drawFoldArrow(D2DContext& ctx, Size line, float top);
+    void drawFoldChips(D2DContext& ctx);
     bool hasFoldAt(Size line) const;
+    // v1.3.0 T2.1 fold layout helpers (lazy; identity fast path when unfolded).
+    Size foldEndFor(Size startLine) const;
+    void pruneFoldedRegions();
+    void ensureFoldLayout() const;
+    void rebuildFoldLayout() const;
+    void syncFoldRegionsFromAnalysis();
+    void compensateFoldsForChange(const DocumentChange& change);
+    void sanitizeCaretOutOfFolds();
     int diagnosticAt(PointF point) const;
     float scrollbarInset() const;
     RectF verticalScrollbarRect() const;
@@ -446,6 +529,29 @@ private:
         Size finalCaret = 0;
     };
     SnippetSession snippet_;
+
+    // ---- v1.3.0 T2.1 fold state -------------------------------------------
+    // Foldable regions reported by the analyzer (sorted by start line).
+    std::vector<FoldRegion> foldRegions_;
+    // Collapsed regions the user toggled: start line -> inclusive end line, in
+    // *document* line space. Re-anchored on every buffer change (line drift).
+    std::map<Size, Size> foldedRegions_;
+    // Lazy display<->document map. `active == false` means "no collapsed region
+    // in a valid state", and every existing (wrap-only) mapping path is used
+    // unchanged so the v1.2.0 behaviour/performance is preserved.
+    struct FoldLayout {
+        bool valid = false;
+        bool active = false;
+        std::vector<Size> displayToDoc;                  // display row -> doc line
+        std::vector<std::uint32_t> docToDisplayStart;    // doc line -> first row
+        std::vector<std::uint8_t> hidden;                // doc line -> 1 when hidden
+        Size totalDisplay = 0;
+    };
+    mutable FoldLayout foldLayout_;
+    mutable bool foldLayoutDirty_ = true;
+    Size lastKnownLineCount_ = 0;
+    // Chip hit boxes recorded by the last paint ("... N 行" click target).
+    std::vector<std::pair<Size, RectF>> foldChipRects_;
 };
 
 }  // namespace npide::ui

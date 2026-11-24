@@ -51,12 +51,62 @@ if(NPIDE_GRAMMAR_P1)
     target_compile_definitions(npide_grammars INTERFACE NPIDE_HAS_P1_GRAMMARS=1)
 endif()
 
+# ---------------------------------------------------------------------------
+# v1.3.0 (SR-17 / SIZE-R8-01): zero-loss table compression.
+#
+# A build-time dumper serialises each grammar's big constant tables (.rdata was
+# 81% of the executable before this change), compresses the payload with the
+# documented Windows Compression API (MSZIP) and embeds the result. The shipped
+# parser.c keeps the same table arrays as .bss storage and inflates them once, on
+# first use of that grammar, in src/grammar_rt/GrammarTableRuntime.cpp. The
+# bytes are identical to the build-time dump, so parsing is unchanged.
+# ---------------------------------------------------------------------------
+set(NPIDE_GRAMMAR_COMPRESS_MIN_LINES 8)
+
+if(NPIDE_GRAMMAR_COMPRESS)
+    set(NPIDE_PYTHON "" CACHE FILEPATH "Python 3 interpreter used by the grammar-table build pipeline")
+    if(NOT NPIDE_PYTHON)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            set(NPIDE_PYTHON "${Python3_EXECUTABLE}" CACHE FILEPATH "" FORCE)
+        endif()
+    endif()
+    if(NPIDE_PYTHON AND NOT EXISTS "${NPIDE_PYTHON}" AND EXISTS "${NPIDE_PYTHON}.exe")
+        # `command -v python` can return a suffix-less path; Windows resolves it to
+        # python.exe, CMake's EXISTS does not.
+        set(NPIDE_PYTHON "${NPIDE_PYTHON}.exe" CACHE FILEPATH "Python 3 interpreter used by the grammar-table build pipeline" FORCE)
+    endif()
+    if(NOT NPIDE_PYTHON OR NOT EXISTS "${NPIDE_PYTHON}")
+        message(FATAL_ERROR
+            "NPIDE_GRAMMAR_COMPRESS=ON requires Python 3 for the build-time table pipeline.\n"
+            "Install Python 3, or configure with -DNPIDE_PYTHON=<python.exe>, "
+            "or disable the pipeline with -DNPIDE_GRAMMAR_COMPRESS=OFF.")
+    endif()
+    set(NPIDE_TOOLS_DIR "${PROJECT_SOURCE_DIR}/tools")
+    # Re-run CMake when the pipeline scripts change (they generate the wrappers at
+    # configure time; the rest of the generated sources are build-time outputs).
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${NPIDE_TOOLS_DIR}/gen_grammar_dump.py"
+        "${NPIDE_TOOLS_DIR}/gen_grammar_tables.py"
+        "${NPIDE_TOOLS_DIR}/build_tools/npide_table_dump_main.c")
+    set(NPIDE_GRAMMAR_RT_LIB npide_grammar_rt)
+    add_library(${NPIDE_GRAMMAR_RT_LIB} STATIC
+        "${PROJECT_SOURCE_DIR}/src/grammar_rt/GrammarTableRuntime.cpp")
+    npide_mark_third_party(${NPIDE_GRAMMAR_RT_LIB})
+    target_include_directories(${NPIDE_GRAMMAR_RT_LIB} PUBLIC "${NPIDE_SRC}")
+    # Documented Compression API (CreateDecompressor/Decompress) from Cabinet.dll,
+    # a Windows system component (no shipped DLL, no vendored decoder).
+    target_link_libraries(${NPIDE_GRAMMAR_RT_LIB} PUBLIC Cabinet)
+    message(STATUS "grammar tables : compressed + lazily inflated (Python: ${NPIDE_PYTHON})")
+else()
+    message(STATUS "grammar tables : embedded directly (NPIDE_GRAMMAR_COMPRESS=OFF)")
+endif()
+
 foreach(grammar IN LISTS NPIDE_GRAMMAR_LIST)
     set(dir "${NPIDE_GRAMMAR_DIR}/${grammar}")
     if(NOT EXISTS "${dir}/src/parser.c")
         message(FATAL_ERROR "Grammar source missing: ${dir}/src/parser.c")
     endif()
-    set(srcs "${dir}/src/parser.c")
     set(scanner "")
     if(EXISTS "${dir}/src/scanner.c")
         set(scanner "${dir}/src/scanner.c")
@@ -65,13 +115,84 @@ foreach(grammar IN LISTS NPIDE_GRAMMAR_LIST)
     elseif(EXISTS "${dir}/src/scanner.cc")
         set(scanner "${dir}/src/scanner.cc")
     endif()
-    if(scanner)
-        list(APPEND srcs "${scanner}")
-    endif()
 
     string(REPLACE "." "_" tgt "npide_g_${grammar}")
-    add_library(${tgt} STATIC ${srcs})
-    npide_mark_third_party(${tgt})
+    string(REPLACE "." "_" dump_tgt "npide_gtab_${grammar}")
+
+    if(NPIDE_GRAMMAR_COMPRESS)
+        set(gen "${CMAKE_BINARY_DIR}/gen/grammars/${grammar}")
+        file(MAKE_DIRECTORY "${gen}")
+        set(dump_src "${gen}/npide_dump_wrapper.c")
+        execute_process(
+            COMMAND "${NPIDE_PYTHON}" "${NPIDE_TOOLS_DIR}/gen_grammar_dump.py"
+                    --parser "${dir}/src/parser.c"
+                    --grammar "${grammar}"
+                    --dumper "${NPIDE_TOOLS_DIR}/build_tools/npide_table_dump_main.c"
+                    --out "${dump_src}"
+            RESULT_VARIABLE dump_gen_rc
+            OUTPUT_VARIABLE dump_gen_out
+            ERROR_VARIABLE dump_gen_err)
+        if(NOT dump_gen_rc EQUAL 0)
+            message(FATAL_ERROR "gen_grammar_dump.py failed for ${grammar}: ${dump_gen_out} ${dump_gen_err}")
+        endif()
+
+        # Build-time dumper (not shipped): compiles the original parser.c so the
+        # dumped bytes are exactly what the compiler would have emitted.
+        set(dump_srcs "${dump_src}")
+        if(scanner)
+            list(APPEND dump_srcs "${scanner}")
+        endif()
+        add_executable(${dump_tgt} ${dump_srcs})
+        npide_mark_third_party(${dump_tgt})
+        target_include_directories(${dump_tgt} PRIVATE
+            "${dir}/src" "${NPIDE_TP}/tree-sitter/lib/include")
+        target_link_libraries(${dump_tgt} PRIVATE Cabinet)
+
+        set(tables_bin "${gen}/tables.bin")
+        set(tables_manifest "${gen}/tables.json")
+        add_custom_command(
+            OUTPUT "${tables_bin}" "${tables_manifest}"
+            COMMAND $<TARGET_FILE:${dump_tgt}> "${tables_bin}" "${tables_manifest}"
+            DEPENDS ${dump_tgt} "${dump_src}"
+            COMMENT "Dumping compressed Tree-sitter tables (${grammar})"
+            VERBATIM)
+
+        set(stripped_parser "${gen}/parser_tables.c")
+        set(tables_blob_c "${gen}/tables_blob.c")
+        add_custom_command(
+            OUTPUT "${stripped_parser}" "${tables_blob_c}"
+            COMMAND "${NPIDE_PYTHON}" "${NPIDE_TOOLS_DIR}/gen_grammar_tables.py"
+                    --parser "${dir}/src/parser.c"
+                    --manifest "${tables_manifest}"
+                    --blob "${tables_bin}"
+                    --grammar "${grammar}"
+                    --out-parser "${stripped_parser}"
+                    --out-blob "${tables_blob_c}"
+            DEPENDS "${tables_bin}" "${tables_manifest}"
+                    "${NPIDE_TOOLS_DIR}/gen_grammar_tables.py"
+            COMMENT "Generating lazily inflated grammar sources (${grammar})"
+            VERBATIM)
+
+        set(grammar_srcs "${stripped_parser}" "${tables_blob_c}")
+        if(scanner)
+            list(APPEND grammar_srcs "${scanner}")
+        endif()
+        add_library(${tgt} STATIC ${grammar_srcs})
+        npide_mark_third_party_size(${tgt})
+        # The generated parser lives in the build tree, so the grammar's own
+        # tree_sitter/parser.h copy must be reachable by name.
+        target_include_directories(${tgt} PRIVATE
+            "${NPIDE_SRC}" "${dir}/src" "${NPIDE_TP}/tree-sitter/lib/include")
+        target_link_libraries(${tgt} PUBLIC ${NPIDE_GRAMMAR_RT_LIB})
+    else()
+        set(grammar_srcs "${dir}/src/parser.c")
+        if(scanner)
+            list(APPEND grammar_srcs "${scanner}")
+        endif()
+        add_library(${tgt} STATIC ${grammar_srcs})
+        npide_mark_third_party_size(${tgt})
+    endif()
+
     target_include_directories(${tgt} PUBLIC "${NPIDE_TP}/tree-sitter/lib/include")
     target_link_libraries(npide_grammars INTERFACE ${tgt})
 endforeach()

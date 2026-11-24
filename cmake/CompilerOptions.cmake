@@ -60,3 +60,19 @@ function(npide_mark_third_party target)
     target_compile_options(${target} PRIVATE /w /utf-8)
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
 endfunction()
+
+# v1.3.0 (SR-17 / SIZE-R8-01): size-first codegen for the huge generated
+# Tree-sitter translation units. The parse tables themselves are additionally
+# moved out of the image and lazily inflated (cmake/Dependencies.cmake); /O1 /Os
+# /Gw /Gy keep the remaining lexer code and COMDAT data as small as possible.
+# This is only applied to grammar translation units: the tree-sitter runtime and
+# PCRE2 stay on their throughput-optimised defaults so parsing/search performance
+# cannot regress (documented in docs/REMEDIATION-REPORT.md).
+function(npide_mark_third_party_size target)
+    npide_mark_third_party(${target})
+    target_compile_options(${target} PRIVATE
+        $<$<NOT:$<CONFIG:Debug>>:/O1>
+        $<$<NOT:$<CONFIG:Debug>>:/Os>
+        $<$<NOT:$<CONFIG:Debug>>:/Gw>
+        $<$<NOT:$<CONFIG:Debug>>:/Gy>)
+endfunction()

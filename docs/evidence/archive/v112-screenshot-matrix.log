@@ -1,0 +1,45 @@
+[v112-workspace-dark.png] CAPTURED _logs/v112/v112-workspace-dark.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-workspace-dark.png] EXITCODE 0
+[v112-welcome-dark.png] CAPTURED _logs/v112/v112-welcome-dark.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-welcome-dark.png] EXITCODE 0
+[v112-panel-output.png] CAPTURED _logs/v112/v112-panel-output.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-panel-output.png] EXITCODE 0
+[v112-panel-problems.png] CAPTURED _logs/v112/v112-panel-problems.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-panel-problems.png] EXITCODE 0
+[v112-panel-search.png] CAPTURED _logs/v112/v112-panel-search.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-panel-search.png] EXITCODE 0
+[v112-findbar.png] CAPTURED _logs/v112/v112-findbar.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-findbar.png] EXITCODE 0
+[v112-toolchain.png] CAPTURED _logs/v112/v112-toolchain.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-toolchain.png] CAPTURED _logs/v112/v112-toolchain-popup.png 1025x700 printwindow=1 dpi=permonitorv2
+[v112-toolchain.png] EXITCODE 0
+[v112-menu-click.png] CAPTURED _logs/v112/v112-menu-click.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-menu-click.png] CAPTURED _logs/v112/v112-menu-click-popup.png 300x559 printwindow=1 dpi=permonitorv2
+[v112-menu-click.png] EXITCODE 0
+[v112-demo-cs.png] CAPTURED _logs/v112/v112-demo-cs.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-demo-cs.png] EXITCODE 0
+[v112-demo-cs-panel-problems.png] CAPTURED _logs/v112/v112-demo-cs-panel-problems.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-demo-cs-panel-problems.png] EXITCODE 0
+[v112-statusbar-encoding-menu.png] CAPTURED _logs/v112/v112-statusbar-encoding-menu.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-statusbar-encoding-menu.png] CAPTURED _logs/v112/v112-statusbar-encoding-menu-popup.png 254x210 printwindow=1 dpi=permonitorv2
+[v112-statusbar-encoding-menu.png] EXITCODE 0
+[v112-dpi150.png] CAPTURED _logs/v112/v112-dpi150.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-dpi150.png] EXITCODE 0
+[v112-dpi200.png] CAPTURED _logs/v112/v112-dpi200.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-dpi200.png] EXITCODE 0
+[v112-workspace-light.png] CAPTURED _logs/v112/v112-workspace-light.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-workspace-light.png] EXITCODE 0
+[v112-workspace-contrast.png] CAPTURED _logs/v112/v112-workspace-contrast.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-workspace-contrast.png] EXITCODE 0
+[v112-demo-cs-contrast.png] CAPTURED _logs/v112/v112-demo-cs-contrast.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-demo-cs-contrast.png] EXITCODE 0
+[v112-settings-appearance.png] CAPTURED _logs/v112/v112-settings-appearance.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-settings-appearance.png] EXITCODE 0
+[v112-settings-editor.png] CAPTURED _logs/v112/v112-settings-editor.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-settings-editor.png] EXITCODE 0
+[v112-settings-intel.png] CAPTURED _logs/v112/v112-settings-intel.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-settings-intel.png] EXITCODE 0
+[v112-settings-toolchain.png] CAPTURED _logs/v112/v112-settings-toolchain.png 1240x820 printwindow=1 dpi=permonitorv2
+[v112-settings-toolchain.png] EXITCODE 0
+MATRIX ASSERTIONS PASS (4 settings pages distinct)
+screenshot matrix written to _logs/v112 (failed=0)

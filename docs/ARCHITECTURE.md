@@ -502,3 +502,69 @@ flowchart LR
 | LSP semanticTokens delta / incremental didChange | 未变（full sync/full tokens） | `docs/LSP-VERIFICATION.md` §6 |
 | 真实 clangd/lua-language-server 实机验证 | 新增 `intel_lsp_real.cpp`（LuaLS 缺失时 SKIP）；待提供二进制后执行 | `docs/LSP-VERIFICATION.md` §9 |
 | ASan/fuzz 运行结果 | `tests/fuzz/npide_fuzz_smoke` 目标已就绪，运行证据待 CI/ASan 执行 | `tests/CMakeLists.txt:48-49`、`CMakePresets.json` windows-x64-asan |
+
+## 14 v1.3.0 结构增补（八次审查整改，2026-11-25）
+
+本节记录第八次审查（`VULN-NPIDE-007`）整改引入的结构性变化。所有变化都以“零功能损失 + 可回退”为前提。
+
+### 14.1 体积治理：解析表构建期压缩 + 运行期首次按语种懒解压（SR-17 / SIZE-R8-01）
+
+- **问题**：v1.2.0 默认静态链入 9 门 P1 Tree-sitter 语法后，EXE 由 ~8.5 MB 涨至 21,030 KB，其中 `.rdata` 17,102.5 KB（81.3%），仅 `tree-sitter-c-sharp` 的稠密 `ts_parse_table` 就占 5,953.3 KB。
+- **方案**（单 EXE、零外部 DLL、零功能损失）：
+  1. `cmake/Dependencies.cmake` 在 `NPIDE_GRAMMAR_COMPRESS=ON`（默认）时为每门语法生成**构建期 dumper**：编译原始 `parser.c`，按声明顺序把全部指针无关静态表按 `sizeof` 序列化（与编译器实际发射的字节完全一致），用文档化 Windows Compression API（`Cabinet.dll`，`COMPRESS_ALGORITHM_MSZIP`）压缩，并在写盘前解压回读做 `memcmp` 校验。
+  2. `tools/gen_grammar_tables.py` 读取 dumper 的 `tables.json` 清单与 `tables.bin`：删除被 dump 的表定义，把 `TSLanguage` 初始化器中引用它们的**顶层指针字段**置 0，并追加运行期加载器。
+  3. 运行期 `src/grammar_rt/GrammarTableRuntime.cpp`：首次请求某语言时 `CreateDecompressor/Decompress` **直接把整个 payload 解压进一个 `malloc` 堆块**；生成代码再用 `memcpy` 把 `TSLanguage` 副本的顶层指针字段指向该堆块（`.parse_table` / `.small_parse_table` / `.parse_actions` / `.lex_modes` / `.field_map_*` / `.supertype_*` / `.symbol_metadata` / `.public_symbol_map` / `.alias_*` / `.primary_state_ids`）。`InterlockedCompareExchange` 状态机保证并发安全与幂等；失败置 `FAILED` 并返回 NULL（不会出现“半初始化表”）。
+  4. 使用**堆块而不是静态 `.bss` 数组**是刻意的：PE 加载器会在进程启动时提交镜像中的未初始化数据段（实测会额外增加约 13 MB 私有提交），而堆方案只在**真正打开该语言**时才提交内存——纯文本用户零额外开销。
+  5. 数据链路不变：`TsEngine::languageFor()` 拿到的仍是 `const TSLanguage*`，表内容与未压缩构建逐字节相同，因此解析 / 高亮 / 折叠 / 符号索引行为零差异。
+- **安全边界**：仅使用系统 `Cabinet.dll` 的文档化 Compression API（Windows 8+）；不 vendor 任何解压实现、不新增随包 DLL、不使用 UPX 等外置加壳；PE 加固（CFG / ASLR / DEP / `/GS` / HighEntropyVA）保持全 PASS，网络 DLL 导入仍为 0。
+- **实测（v1.3.0 Release）**：EXE **约 6,190 KB**（较 21,030 KB 降低约 70.6%）；17 门语法的表数据 16.6 MB → 压缩负载 1.34 MB（约 12.4×）；首次使用最慢为 C# **8.6 ms**（RAC-51 预算 30 ms）；空载私有内存 **30.3 MB**（v1.2.0 为 31.5–34.5 MB，堆方案未引入常驻提交）；`npide_test_tables` 逐语种断言“解压后解析无 ERROR/MISSING 且根节点类型正确”，并断言第二次使用不再解压。
+- **代价与取舍**：每种语言首次打开时多一次一次性解压（≤9 ms）并常驻该语言的堆块（最大 C# 约 7 MB，仅在使用时提交）；`-DNPIDE_GRAMMAR_COMPRESS=OFF` 提供直出回退用于排查；构建期需要 Python 3（仅标准库，用于文本重写与指针补丁生成）；语法翻译单元保留 tree-sitter 自带的 `#pragma optimize("", off)`，避免词法/解析吞吐回退。
+
+### 14.2 运行期可配置快捷键（BR-59）
+
+- `src/core/Settings` 新增 `AppSettings::keybindings`（稳定命令 ID → 规范化组合键串，空串表示显式解绑），随 `config.json` 原子读写，`src/core` 仍保持零 Win32/D2D 依赖。
+- `CommandController` 新增命令 ID 编解码、`FormatChord/ParseChord`、`setShortcut/removeShortcut/findConflict/installOverrides/exportOverrides/restoreDefaultShortcuts`；原先硬编码在 `MainWindow::onKeyDown` 的 `Alt+F12`（Peek 定义）/`Alt+←`（后退）/`Alt+→`（前进）迁入 `Command` 枚举与统一快捷键表，由 `bindCommands()` 绑定。
+- 新增自绘 `ShortcutMapDialog`（独立 `WS_POPUP` + 自有 D2D 目标）：ANSI-104 键帽图、修饰过滤、点键帽筛选命令、搜索、双击/Enter 录制、Backspace/Delete 解绑、Esc 取消、OS 保留键（Alt+F4/Alt+Space/Alt+Tab/…）拒改、冲突替换提示、恢复默认；确认后即时生效 → `saveSettings()` → `buildMenus()` 刷新菜单文字。
+- 启动链：`MainWindow::applyKeybindingOverrides()`（`MainWindowShortcutWiring.cpp`）在 `installDefaultShortcuts()` 之后套用持久化覆盖，无覆盖时零开销。
+
+### 14.3 真实代码折叠（BR-60）
+
+- `DocumentAnalyzer::analyze()` 对全部 Tree-sitter 语种与词法降级语种稳定产出 `AnalysisResult.folds`（不再永久 `foldsBuilt=false`）。
+- `EditorViewport` 新增折叠模型 `foldedStartLines_`（编辑增删行漂移补偿）、行号槽展开/收起箭头（收起态常显、展开态悬停）、左键点击切换、可见行映射跳过折叠区间、光标步进绕行、行末 `...` 摘要芯片。
+
+### 14.4 字体真下拉（BR-57）
+
+- `FontManager` 通过 DirectWrite（`IDWriteFontCollection` + `IDWriteFont1::IsMonospacedFont`）枚举本机等宽字体：推荐 8 款置顶 + 分隔 + 去重系统等宽字体 + 保留配置中的自定义字族。
+- `SettingsTab::Delegate::onRequestFontDropdown` 把控件矩形交给宿主；`MainWindow` 用 `ThemedPopupMenu`（`OpenTrigger::LeftClick`）在控件下方弹出列表（越界向上翻转），选中即应用并落盘；删除 `cycleFontFamily()` 盲轮换，保留键盘左右/Enter 回退。
+
+### 14.5 多标签溢出控制区与全标签下拉（BR-58）
+
+- `TabBar` 右侧固定控制区（`<` `>` `v`，常驻不透明底色）纳入 `isInteractive()`/`hitTest()`，标签绘制裁切至 `tabAreaRight()`，`maxScroll` 扣除控制区宽度，滚轮步进 18 → 72 DIP，`setTabs()` 触发 `updateOverflow()` + `ensureIndexVisible(activeIndex)`，`+` 键常驻。
+- `Delegate::onShowAllTabsMenu` 由 `MainWindow` 弹出全部标签菜单（当前对勾、未保存圆点、相对路径），点击直切并滚入。
+
+### 14.6 词法/嗅探/LSP/引用修复归口（BR-61~66、SR-18）
+
+- `LanguageFromContent()` 接入无后缀文档加载路径（`#!` 基名精确匹配、排除假 Ini、收紧 Makefile 判定）。
+- `SyntaxRuleEngine`：逐字符转义扫描、`StringRule.interpolate`（Shell 单引号不插值）、`NPIDE_STANDALONE_EMBED_ONLY` 下禁止外载规则、移除 Tree-sitter 语种重复 span、heredoc 样式/`<<-`/`<<<`、块注释嵌套与 `lineStateAt()` 真状态。
+- `LineStateTracker`/`HighlightMapper`：Shell 去掉 `//` 行注释、Lua `--[=*[` 等号配对、C# `"""` EOF/4+ 引号、Markdown 文档级围栏、Shell 降级路由。
+- `LspManager`：Windows 探针按 `name → name.exe → name.cmd`；显式 `"args": []` 不被默认参数覆写；`initializationOptionsFor()` 仅对 C/C++ 下发编译参数；`LspClient` 在 `initialized` + `flushPendingOpens()` 后才置 `Ready`，并填充标准 `tokenTypes`。
+- `WorkspaceSymbolIndex`/`CompletionEngine`：`$"""` 优先序、Lua/新语种注释遮罩；`EditorViewport::refreshSymbolHighlights()` 跳过注释与字符串。
+- `Ctrl+.` Quick Fix 以 `OpenTrigger::Keyboard` 触发（不再吞首击）；设置页开启时 `onMouseUp` 先释放分割线/标签拖拽。
+
+### 14.7 测试目标矩阵（v1.3.0）
+
+| 目标 | 变更 |
+|---|---|
+| `npide_test_tables`（新） | 独立进程验证 17 门语法的压缩表解压、解析正确性与首次使用延迟（RAC-51） |
+| `npide_test_ui` | 新增 TabBar 溢出/字体下拉/快捷键映射/构建预设/折叠模型/签名/导航栈/Snippet/PE 体积红线用例 |
+| `npide_test_intel` / `npide_test_core` | 新增词法边界、嗅探、LSP 探测、注释遮罩、keybindings 持久化用例 |
+
+### 14.8 已知偏差更新（v1.3.0）
+
+| 条目 | v1.3.0 状态 |
+|---|---|
+| Markdown inline 高亮 | 仍未启用 inline grammar（v1.3.0 直接移除未引用的 `tree-sitter-markdown-inline` 目录，SIZE-R8-01） |
+| LSP semanticTokens delta / incremental didChange | 未变（full sync / full tokens） |
+| 真实 clangd/pyright/gopls/csharp-ls 实机验证 | 未变：本机未安装这些服务端；`servers.json` 探测与协议时序以单测/mock 覆盖，实机会话仍需手工验证 |
+| 运行中手改 config.json 的热重载 | `keybindings` 仅在启动与对话框保存后生效（热重载路径不重放覆盖），重启后完全生效 |
+| 真实多显示器/物理 DPI | 仍为合成消息 + 单机 150/200 DPI 截图验证 |

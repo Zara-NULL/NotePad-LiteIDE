@@ -32,6 +32,13 @@ public:
     static std::vector<StyledSpan> lexicalHighlights(std::string_view text, LanguageId language,
                                                      Size firstLine, Size lastLine);
 
+    // Same scanner as lexicalHighlights() but never hands a language over to the
+    // declarative SyntaxRuleEngine. Callers that already run the rule engine
+    // (it overlays this lexical layer for Tree-sitter languages) use this to
+    // avoid a recursive rule-engine call (HL-R8-03 / BR-62).
+    static std::vector<StyledSpan> lexicalHighlightsNoRules(std::string_view text, LanguageId language,
+                                                            Size firstLine, Size lastLine);
+
     // Single-line convenience (same scanner, one line).
     static std::vector<StyledSpan> lexicalLine(std::string_view line, LanguageId language);
 

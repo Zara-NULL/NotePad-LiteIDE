@@ -191,25 +191,6 @@ std::vector<std::string> SplitParameters(const std::string& signature) {
     return parameters;
 }
 
-// Top-level comma count between the opening parenthesis and the caret.
-std::size_t ActiveParameterIndex(const std::string& text, Size openParen, Size caret) {
-    const Size begin = std::min(openParen, text.size());
-    const Size end = std::min(caret, text.size());
-    int depth = 0;
-    std::size_t commas = 0;
-    for (Size i = begin; i < end; ++i) {
-        const char ch = text[i];
-        if (ch == '(' || ch == '[' || ch == '{') {
-            ++depth;
-        } else if (ch == ')' || ch == ']' || ch == '}') {
-            --depth;
-        } else if (ch == ',' && depth <= 1) {
-            ++commas;
-        }
-    }
-    return commas;
-}
-
 StyleId StyleForLspTokenType(const std::string& type) {
     if (type == "namespace") return StyleId::Namespace;
     if (type == "type" || type == "class" || type == "enum" || type == "interface" ||
@@ -631,7 +612,7 @@ void MainWindow::bindCommands() {
     c.bind(Command::TrustWorkspace, [this]() { trustWorkspace(); });
     c.bind(Command::OpenSettings, [this]() { openSettingsTab(); });
     c.bind(Command::About, [this]() { showAbout(); });
-    c.bind(Command::KeyboardShortcuts, [this]() { showShortcuts(); });
+    c.bind(Command::KeyboardShortcuts, [this]() { openShortcutMapDialog(); });
     for (int i = 0; i < 6; ++i) {
         c.bind(static_cast<Command>(static_cast<int>(Command::RecentFile1) + i),
                [this, i]() { openRecentFile(i); });
@@ -719,8 +700,10 @@ void MainWindow::buildMenus() {
         edit.items = {item(Command::Undo), item(Command::Redo), separator(), item(Command::Cut),
                       item(Command::Copy), item(Command::Paste), item(Command::SelectAll),
                       separator(), item(Command::DuplicateLine), item(Command::DeleteLine),
-                      custom(Command::MoveLineUp, L"上移当前行\tAlt+Up"),
-                      custom(Command::MoveLineDown, L"下移当前行\tAlt+Down"),
+                      // v1.3.0 T1.3 (BR-59): shortcut text comes from
+                      // commands_.shortcutText() so user keybinding overrides are
+                      // reflected in the menu (was a hard-coded "Alt+Up/Down").
+                      item(Command::MoveLineUp), item(Command::MoveLineDown),
                       item(Command::ToggleComment), item(Command::IndentMore),
                       item(Command::IndentLess), separator(),
                       item(Command::TrimTrailingWhitespace)};
@@ -1343,6 +1326,13 @@ void MainWindow::showWorkspaceSymbolPopup() {
 }
 
 void MainWindow::showQuickFixMenu() {
+    // v1.3.0 T3.1 (UI-R8-01 / BR-66): Ctrl+. opens the fix list from the keyboard.
+    // Passing OpenTrigger::LeftClick made ThemedPopupMenu arm ignoreLeftRelease_,
+    // which swallowed the very first WM_LBUTTONUP, so the menu needed two clicks.
+    // A Ctrl chord is the keyboard entry point; the gutter light bulb and the
+    // editor context menu are mouse entry points and keep LeftClick (a physical
+    // button down still arms the guard in that case).
+    const bool fromKeyboard = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
     TabState* tab = activeTab();
     if (tab == nullptr || !tab->document || tab->autoFix == nullptr) return;
     const std::vector<Diagnostic> diagnostics = activeDiagnostics();
@@ -1370,7 +1360,9 @@ void MainWindow::showQuickFixMenu() {
                  static_cast<LONG>(editor_.caretRect().bottom * scale())};
     ::ClientToScreen(hwnd_, &anchor);
     const int selected = static_cast<int>(showThemedMenu(
-        std::move(items), anchor, false, ThemedPopupMenu::OpenTrigger::LeftClick));
+        std::move(items), anchor, false,
+        fromKeyboard ? ThemedPopupMenu::OpenTrigger::Keyboard
+                     : ThemedPopupMenu::OpenTrigger::LeftClick));
     if (selected > 0 && selected - 1 < static_cast<int>(fixes.size())) {
         const QuickFix& fix = fixes[static_cast<std::size_t>(selected - 1)];
         // SB-D01 / RED-10: destructive multi-line rewrites require an explicit
@@ -2237,17 +2229,21 @@ void MainWindow::mergeLspReferences(const std::string& word,
 
 void MainWindow::openDocumentAt(const std::filesystem::path& file, Position position) {
     // v1.2.0 T2.3 (3): every explicit jump enters the Alt+Left/Right history.
+    // v1.3.0 T2.5 (XREF-R8-01 / BR-64): push the *source* point before the jump
+    // and the *landed destination* after it. Back/forward only move the cursor
+    // inside the recorded list, so the first Alt+Left reacts immediately and an
+    // A -> B -> C round trip never skips B nor loses C.
     if (!navigating_) pushNavigationHistory();
     const int existing = findTabForPath(file);
     if (existing >= 0) {
         activateTab(existing);
     } else {
         openFile(file, position, FileOpenSource::Internal);
-        return;
     }
     editor_.gotoPosition(position, false);
     editor_.ensureCaretVisible();
     invalidateEditor();
+    if (!navigating_) pushNavigationHistory();
 }
 
 void MainWindow::openLocation(const std::string& file, int line, int column) {
@@ -2265,20 +2261,21 @@ void MainWindow::openLocation(const std::string& file, int line, int column) {
 }
 
 void MainWindow::navigateBack() {
-    if (navigationHistory_.empty() || navigationIndex_ == 0) return;
-    --navigationIndex_;
-    const auto& entry = navigationHistory_[navigationIndex_];
+    // v1.3.0 T2.5 (XREF-R8-01 / BR-64): shared pure stack semantics. The old
+    // `navigationIndex_ == 0` guard blocked the first Alt+Left after a jump; the
+    // double-entry history now makes that press land on the recorded origin.
+    const auto entry = NavigationHistoryBack(navigationHistory_, navigationIndex_);
+    if (!entry.has_value()) return;
     navigating_ = true;
-    openDocumentAt(PathFromUtf8(entry.first), entry.second);
+    openDocumentAt(PathFromUtf8(entry->first), entry->second);
     navigating_ = false;
 }
 
 void MainWindow::navigateForward() {
-    if (navigationIndex_ + 1 >= navigationHistory_.size()) return;
-    ++navigationIndex_;
-    const auto& entry = navigationHistory_[navigationIndex_];
+    const auto entry = NavigationHistoryForward(navigationHistory_, navigationIndex_);
+    if (!entry.has_value()) return;
     navigating_ = true;
-    openDocumentAt(PathFromUtf8(entry.first), entry.second);
+    openDocumentAt(PathFromUtf8(entry->first), entry->second);
     navigating_ = false;
 }
 
@@ -2318,10 +2315,8 @@ bool MainWindow::isMemberAccessContext() const {
     if (tab == nullptr || !tab->document) return false;
     const std::string& text = tab->document->buffer().text();
     const Size offset = editor_.caretOffset();
-    if (offset < 1 || offset > text.size()) return false;
-    const char last = text[offset - 1];
-    if (last == '.' || last == ':') return true;  // . or :: (second ':' typed)
-    return false;
+    // v1.3.0 T2.5 (XREF-R8-01 / BR-64): shared helper also understands `->`.
+    return IsMemberAccessContext(text, offset);
 }
 
 void MainWindow::onEditorCaretChanged() {
@@ -2540,15 +2535,10 @@ void MainWindow::showAbout() {
 }
 
 void MainWindow::showShortcuts() {
-    // v1.1.0 U3.5: self-drawn shortcut reference card (display, command name).
-    std::vector<std::pair<std::string, std::string>> rows;
-    rows.reserve(commands_.shortcuts().size());
-    for (const auto& entry : commands_.shortcuts()) {
-        if (entry.display.empty()) continue;
-        rows.emplace_back(WideToUtf8(entry.display),
-                          WideToUtf8(CommandController::DisplayName(entry.command)));
-    }
-    ShowShortcutsCard(hwnd_, rows);
+    // v1.3.0 T1.3 (UX-R8-03 / BR-59): the old static "36-line" text card is gone;
+    // the Help menu / F1 entry now opens the interactive ShortcutMapDialog
+    // (implemented by the ui-keys work package in MainWindowShortcutWiring.cpp).
+    openShortcutMapDialog();
 }
 
 
@@ -2560,21 +2550,9 @@ void MainWindow::pushNavigationHistory() {
     if (tab == nullptr || !tab->document || tab->document->isUntitled()) return;
     const std::string file = npide::path::PathToUtf8(tab->document->path());
     if (file.empty()) return;
-    const Position position = editor_.caret().position;
-    if (navigationIndex_ < navigationHistory_.size()) {
-        const auto& current = navigationHistory_[navigationIndex_];
-        if (npide::path::EqualI(current.first, file) && current.second.line == position.line &&
-            current.second.column == position.column) {
-            return;
-        }
-    }
-    navigationHistory_.resize(std::min(navigationIndex_ + 1, navigationHistory_.size()));
-    navigationHistory_.emplace_back(file, position);
-    constexpr std::size_t kMaxHistory = 100;
-    if (navigationHistory_.size() > kMaxHistory) {
-        navigationHistory_.erase(navigationHistory_.begin());
-    }
-    navigationIndex_ = navigationHistory_.size() - 1;
+    // v1.3.0 T2.5 (XREF-R8-01 / BR-64): shared, unit-tested stack semantics
+    // (truncate forward branch, no duplicate of the current entry, 100 cap).
+    NavigationHistoryPush(navigationHistory_, navigationIndex_, file, editor_.caret().position);
 }
 
 void MainWindow::scheduleSymbolHighlight() {
@@ -2696,19 +2674,15 @@ void MainWindow::onEditorSignatureHelpRequested(Size offset) {
     if (tab == nullptr || !tab->document) return;
     const std::string text = tab->document->buffer().text();
     if (offset == 0 || offset > text.size()) return;
-    Size cursor = offset - 1;
-    while (cursor > 0 && (text[cursor] == ' ' || text[cursor] == '\t')) --cursor;
-    if (cursor >= text.size() || text[cursor] != '(') return;
-    const Size openParen = cursor;
-    Size nameEnd = openParen;
-    while (nameEnd > 0 && (text[nameEnd - 1] == ' ' || text[nameEnd - 1] == '\t')) --nameEnd;
-    Size nameStart = nameEnd;
-    while (nameStart > 0) {
-        const char ch = text[nameStart - 1];
-        if (!(ch == '_' || std::isalnum(static_cast<unsigned char>(ch)) != 0)) break;
-        --nameStart;
-    }
-    const std::string callee = text.substr(nameStart, nameEnd - nameStart);
+    // v1.3.0 T2.5 (XREF-R8-01 / BR-64): find the innermost still-unclosed '(' by
+    // scanning left across arguments and nested calls (string/comment aware) and
+    // count the top-level ',' after it. The v1.2.0 code demanded that the byte
+    // right before the caret was '(' and returned early on every other keystroke,
+    // so typing ',' never moved activeParameter to the 2nd/3rd argument.
+    const SignatureScan scan = ScanSignatureContext(text, offset);
+    if (!scan.found) return;
+    const std::string callee =
+        text.substr(scan.calleeStart, scan.calleeEnd - scan.calleeStart);
     if (callee.empty()) return;
     // v1.2.0 T2.2 (1): local prototype signature card. The LSP
     // textDocument/signatureHelp path is requested through LspManager once the
@@ -2740,7 +2714,7 @@ void MainWindow::onEditorSignatureHelpRequested(Size offset) {
             break;
         }
     }
-    card.activeParameter = ActiveParameterIndex(text, openParen, offset);
+    card.activeParameter = scan.activeParameter;
     if (!card.parameters.empty() && card.activeParameter >= card.parameters.size()) {
         card.activeParameter = card.parameters.size() - 1;
     }

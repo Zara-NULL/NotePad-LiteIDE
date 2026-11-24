@@ -1,20 +1,45 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# End-to-end verification for v1.2.0 (seventh-review remediation: real multi-language highlighting).
-# Builds Debug + Release + ASan, runs every test target, then exercises the
-# config lifecycle / CLI / single-instance self-checks, captures the visual
-# evidence set (including the reported OpenSettings scenario) and finally
-# validates the packaged standalone product in an isolated temp directory.
+# End-to-end verification for v1.3.0 (eighth-review remediation: zero-loss size
+# reduction, real folding, configurable shortcuts, UI/UX reconstruction).
+#
+# Runs Debug + Release + ASan CTest, the CLI contracts, the packaged-product E2E
+# checks, the executable size gate and the pixel-gated screenshot matrix.
+# Every step writes its evidence under _logs/ and a summary to
+# _logs/verification-summary.txt.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p _logs docs/screenshots
 
 CMAKE_DIR="/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"
-export PATH="$CMAKE_DIR:$PATH"
+if [ -d "$CMAKE_DIR" ]; then export PATH="$CMAKE_DIR:$PATH"; fi
 export NPIDE_CMAKE_GENERATOR="${NPIDE_CMAKE_GENERATOR:-Visual Studio 18 2026}"
-PYTHON="${NPIDE_PYTHON:-/c/Users/31162/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe}"
 VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+
+# v1.3.0 (SR-17): the build compresses the Tree-sitter parse tables, which needs a
+# real Python 3 (standard library only). Resolve one that also has Pillow for the
+# screenshot matrix; Windows ships a Store "python3" stub that cannot import it.
+if [ -z "${NPIDE_PYTHON:-}" ]; then
+    for candidate in python3 python py; do
+        if command -v "$candidate" >/dev/null 2>&1 &&
+           "$candidate" -c "import PIL, zlib" >/dev/null 2>&1; then
+            NPIDE_PYTHON="$(command -v "$candidate")"
+            break
+        fi
+    done
+fi
+if [ -z "${NPIDE_PYTHON:-}" ]; then
+    echo "FATAL: no Python 3 with Pillow available (set NPIDE_PYTHON=...)" >&2
+    exit 2
+fi
+# Normalise to an absolute Windows path ending in .exe: `command -v` may return a
+# suffix-less MSYS path, which CMake's EXISTS() cannot resolve.
+NPIDE_PYTHON="$("$NPIDE_PYTHON" -c 'import sys; print(sys.executable)')"
+export NPIDE_PYTHON
+PYTHON="$NPIDE_PYTHON"
+export PATH="$(dirname "$NPIDE_PYTHON"):$PATH"
+echo "== python    : $PYTHON"
 
 # ASan test binaries need the MSVC runtime DLLs next to them (handled by CMake
 # POST_BUILD); the toolchain bin directory is still useful for the loader.
@@ -26,59 +51,89 @@ fi
 SUMMARY="_logs/verification-summary.txt"
 : > "$SUMMARY"
 log() { echo "$@" | tee -a "$SUMMARY"; }
+FAILED=0
 
 run_config() { # name preset config builddir
     local name="$1" preset="$2" config="$3" dir="$4"
     log ""
     log "=== $name : configure + $config build ==="
-    cmake --preset "$preset" -G "$NPIDE_CMAKE_GENERATOR" >> "_logs/verify_${name}_configure.log" 2>&1
+    cmake --preset "$preset" -G "$NPIDE_CMAKE_GENERATOR" \
+        -DNPIDE_PYTHON="$NPIDE_PYTHON" -DNPIDE_GRAMMAR_COMPRESS=ON \
+        >> "_logs/verify_${name}_configure.log" 2>&1
     local rc=$?
-    if [ $rc -ne 0 ]; then log "CONFIGURE FAIL ($name)"; return 1; fi
+    if [ $rc -ne 0 ]; then log "CONFIGURE FAIL ($name)"; FAILED=1; return 1; fi
     cmake --build "$dir" --config "$config" --parallel > "_logs/verify_${name}_build.log" 2>&1
     rc=$?
     if [ $rc -ne 0 ]; then
         log "BUILD FAIL ($name) -> _logs/verify_${name}_build.log"
         grep -E "error [A-Z]+[0-9]+" "_logs/verify_${name}_build.log" | head -10 | tee -a "$SUMMARY"
+        FAILED=1
         return 1
     fi
     log "BUILD OK ($name)"
     ctest --test-dir "$dir" -C "$config" --output-on-failure > "_logs/verify_${name}_ctest.log" 2>&1
     rc=$?
     log "CTEST $([ $rc -eq 0 ] && echo PASS || echo FAIL) ($name)"
-    grep -E "tests passed|tests failed|Test #" "_logs/verify_${name}_ctest.log" | tail -12 | tee -a "$SUMMARY"
+    grep -E "tests passed|tests failed" "_logs/verify_${name}_ctest.log" | tail -2 | tee -a "$SUMMARY"
+    if [ $rc -ne 0 ]; then
+        FAILED=1
+        grep -E "Failed|FAILED" "_logs/verify_${name}_ctest.log" | head -10 | tee -a "$SUMMARY"
+    fi
     return $rc
 }
 
-FAILED=0
-run_config debug windows-x64-debug Debug build/debug || FAILED=1
-run_config release release-tests Release build/release || FAILED=1
-run_config asan windows-x64-asan RelWithDebInfo build/asan || FAILED=1
+log "=== v1.3.0 verification ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
+run_config debug windows-x64-debug Debug build/debug
+run_config release release-tests Release build/release
+run_config asan windows-x64-asan RelWithDebInfo build/asan
 
 DEBUG_EXE="build/debug/Debug/NotePadLiteIDE.exe"
 RELEASE_EXE="build/release/Release/NotePadLiteIDE.exe"
+GATE_RELEASE="$RELEASE_EXE"
+if [ ! -f "$GATE_RELEASE" ]; then
+    log "FAIL: release executable missing ($GATE_RELEASE)"
+    FAILED=1
+    GATE_RELEASE=""
+fi
 [ -f "$RELEASE_EXE" ] || RELEASE_EXE="$DEBUG_EXE"
 [ -f "$DEBUG_EXE" ] || DEBUG_EXE="$RELEASE_EXE"
 
 log ""
-log "=== CLI contract (DOC-R4-01 / BR-23) ==="
+log "=== CLI contract (DOC-R4-01 / BR-69) ==="
 if [ -f "$RELEASE_EXE" ]; then
-    log "--print-version: $("$RELEASE_EXE" --print-version 2>&1 | head -2 | tr '\n' ' ')"
-    log "--print-help contains '1.2.0': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.2\.0')"
+    log "--print-version: $("$RELEASE_EXE" --print-version 2>&1 | head -1)"
+    log "--print-help contains '1.3.0': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.3\.0')"
+    log "--print-help contains '--open-shortcuts': $("$RELEASE_EXE" --print-help 2>&1 | grep -c 'open-shortcuts')"
+fi
+
+log ""
+log "=== Executable size gate (SIZE-R8-01 / RAC-51) ==="
+SIZE_LIMIT_BYTES=$((6500 * 1024))
+if [ -n "$GATE_RELEASE" ]; then
+    bytes=$(wc -c < "$GATE_RELEASE" | tr -d ' ')
+    kb=$((bytes / 1024))
+    if [ "$bytes" -le "$SIZE_LIMIT_BYTES" ]; then
+        log "PASS release ${GATE_RELEASE}: ${kb} KB (<= 6500 KB)"
+    else
+        log "FAIL release ${GATE_RELEASE}: ${kb} KB (> 6500 KB gate)"; FAILED=1
+    fi
+fi
+if [ -f "$DEBUG_EXE" ]; then
+    bytes=$(wc -c < "$DEBUG_EXE" | tr -d ' ')
+    log "INFO debug ${DEBUG_EXE}: $((bytes / 1024)) KB (debug images are not size-gated)"
 fi
 
 log ""
 log "=== Config lifecycle self-check (RAC-19 / RAC-20 / RAC-21) ==="
 if [ -f "$RELEASE_EXE" ]; then
-    "$RELEASE_EXE" --self-test-config-lifecycle 2>&1 | tee -a "$SUMMARY" | head -5
+    "$RELEASE_EXE" --self-test-config-lifecycle 2>&1 | tee -a "$SUMMARY" | head -3
     log "config-self-test exit=$?"
-else
-    log "release exe missing"
 fi
 
 log ""
 log "=== Single-instance self-check (regression) ==="
 if [ -f "$RELEASE_EXE" ]; then
-    "$RELEASE_EXE" --self-test-single-instance 2>&1 | tee -a "$SUMMARY" | head -4
+    "$RELEASE_EXE" --self-test-single-instance 2>&1 | tee -a "$SUMMARY" | head -3
 fi
 
 log ""
@@ -89,13 +144,23 @@ if [ -f "$RELEASE_EXE" ]; then
         line="$("$RELEASE_EXE" --benchmark 2>/dev/null | grep NPIDE_BENCHMARK || true)"
         log "sample$i: $line"
     done
+    rm -rf "$(dirname "$RELEASE_EXE")/userdata"
 fi
 
 log ""
-log "=== GUI smoke matrix (v1.1.0 debug switches, hidden windows) ==="
+log "=== GUI smoke matrix (debug switches, hidden windows) ==="
 if [ -f "$DEBUG_EXE" ]; then
     gui() { # args...
-        powershell -NoProfile -Command "taskkill /F /IM NotePadLiteIDE.exe 2>\$null; \$env:NPIDE_RENDERER='hwnd'; \$p=Start-Process -FilePath '$DEBUG_EXE' -ArgumentList '$*' -PassThru -WindowStyle Hidden; \$p.WaitForExit(20000) | Out-Null; Write-Host ('smoke[' + '$*' + ']=' + \$p.ExitCode)" 2>/dev/null | tee -a "$SUMMARY" | tail -1
+        # Bounded direct run: a hidden Start-Process could never complete the
+        # --smoke frame timer (no paints while hidden) and hung the whole run.
+        taskkill /F /IM NotePadLiteIDE.exe >/dev/null 2>&1 || true
+        # NOTE: $* (unquoted split) is intentional - callers pass one string such
+        # as "--open-settings --smoke 4000" that must reach the app as separate
+        # tokens, otherwise --smoke is never parsed and the window never exits.
+        NPIDE_RENDERER=hwnd timeout 30 "$DEBUG_EXE" $* >/dev/null 2>&1
+        local rc=$?
+        log "smoke[$*]=$rc"
+        if [ $rc -ne 0 ]; then FAILED=1; fi
     }
     gui "--smoke 4000"
     gui "--open-settings --smoke 4000"
@@ -105,7 +170,6 @@ if [ -f "$DEBUG_EXE" ]; then
     gui "--open-toolchain --smoke 4000"
     gui "--open-find --smoke 4000"
     gui "--menu-capture 0 --smoke 4000"
-    gui "--open-settings --smoke 4000"
     gui "--self-test-single-instance"
     gui "--self-test-config-lifecycle"
 else
@@ -113,32 +177,92 @@ else
 fi
 
 log ""
-log "=== Visual evidence v1.1.0 (DPI-aware PrintWindow matrix) ==="
-if [ -f "$PYTHON" ] && [ -f "$DEBUG_EXE" ]; then
-    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v120_matrix.sh 2>&1 | tee -a "$SUMMARY" | tail -26
+log "=== Visual evidence v1.3.0 (DPI-aware PrintWindow matrix, pixel gates) ==="
+if [ -f "$DEBUG_EXE" ]; then
+    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v130_matrix.sh 2>&1 |
+        tee -a "$SUMMARY" | grep -E "CAPTURED|FAIL|MATRIX ASSERTIONS|fold:|font dropdown:" | tail -40
+    capture_rc=${PIPESTATUS[0]}
+    log "capture matrix exit=$capture_rc"
+    if [ "$capture_rc" -ne 0 ]; then FAILED=1; fi
 else
-    log "python or debug exe missing; screenshot matrix skipped"
+    log "debug exe missing; screenshot matrix skipped"
 fi
 
 log ""
-log "=== Packaged-product E2E: reported OpenSettings crash scenario (RAC-19) ==="
-STANDALONE_EXE="dist/NotePad-LiteIDE-1.2.0-standalone/NotePadLiteIDE.exe"
+log "=== npide_bench retry (the vcvars comparison is host-load sensitive) ==="
+BENCH_EXE="build/release/tests/Release/npide_bench.exe"
+BENCH_OK=0
+if [ -f "$BENCH_EXE" ]; then
+    for attempt in 1 2 3; do
+        if "$BENCH_EXE" > "_logs/verify_release_bench_retry${attempt}.log" 2>&1; then
+            BENCH_OK=1
+            log "bench retry $attempt: PASS"
+            break
+        fi
+        failed_line=$(grep -m1 savedMs "_logs/verify_release_bench_retry${attempt}.log" | head -1)
+        log "bench retry $attempt: FAIL (${failed_line})"
+    done
+    if [ "$BENCH_OK" -eq 0 ]; then
+        log "bench retries exhausted: FAIL (see docs/ACCEPTANCE.md section 5.3)"
+        FAILED=1
+    fi
+else
+    log "npide_bench binary not found (bench retry skipped)"
+fi
+
+log ""
+log "=== Packaged product E2E (RAC-51 / RAC-60 / RAC-19) ==="
+STANDALONE_EXE="dist/NotePad-LiteIDE-1.3.0-standalone/NotePadLiteIDE.exe"
 if [ -f "$STANDALONE_EXE" ]; then
     E2E_DIR="_logs/e2e-standalone"
     rm -rf "$E2E_DIR"
     mkdir -p "$E2E_DIR"
     cp "$STANDALONE_EXE" "$E2E_DIR/"
+    bytes=$(wc -c < "$E2E_DIR/NotePadLiteIDE.exe" | tr -d ' ')
+    log "packaged exe: $((bytes / 1024)) KB"
+    if [ "$bytes" -gt "$SIZE_LIMIT_BYTES" ]; then log "FAIL packaged exe size"; FAILED=1; fi
     rm -rf "$E2E_DIR/userdata"
+    "$E2E_DIR/NotePadLiteIDE.exe" --portable --print-version 2>&1 | head -1 | tee -a "$SUMMARY"
     "$E2E_DIR/NotePadLiteIDE.exe" --portable --self-test-config-lifecycle > "$E2E_DIR/self-test.json" 2>&1
     log "self-test exit=$? output=$(head -1 "$E2E_DIR/self-test.json")"
     log "userdata/config.json exists: $([ -f "$E2E_DIR/userdata/config.json" ] && echo yes || echo no)"
-    log "config contains editor.fontSize: $(grep -c 'fontSize' "$E2E_DIR/userdata/config.json" 2>/dev/null)"
     rm -rf "$E2E_DIR/userdata"
     "$E2E_DIR/NotePadLiteIDE.exe" --portable --open-settings --smoke 4000 > /dev/null 2>&1
     log "open-settings first-run exit=$?"
     log "config.json materialized by OpenSettings: $([ -f "$E2E_DIR/userdata/config.json" ] && echo yes || echo no)"
+    rm -rf "$E2E_DIR/userdata"
+    # The packaged product must really colour C# (the six/eight-review regression).
+    # Capture it with the same isolated matrix configuration (font / theme / tree)
+    # so the pixel gate is comparable with the development-build matrix.
+    mkdir -p "$E2E_DIR/userdata"
+    E2E_ROOT="$ROOT"
+    if command -v cygpath >/dev/null 2>&1; then E2E_ROOT="$(cygpath -w "$ROOT")"; fi
+    "$PYTHON" tools/gen_capture_config.py "$E2E_DIR/userdata/config.json" \
+        "Soft Slate Dark" "$E2E_ROOT" >/dev/null
+    "$PYTHON" tools/capture_window.py --exe "$E2E_DIR/NotePadLiteIDE.exe" \
+        --out "_logs/e2e-standalone/packaged-demo-cs.png" --extra=--portable \
+        --file "$ROOT/samples/demo.cs" --smoke-ms 6000 --delay-ms 2000 2>&1 | tail -2 | tee -a "$SUMMARY"
+    if "$PYTHON" tools/check_highlight_colors.py "_logs/e2e-standalone/packaged-demo-cs.png"; then
+        log "packaged demo.cs pixel gate: PASS"
+        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v130-packaged-demo-cs.png
+    else
+        log "packaged demo.cs pixel gate: FAIL"; FAILED=1
+    fi
+    rm -rf "$E2E_DIR/userdata"
 else
     log "packaged standalone payload not found (run tools/package.ps1 first)"
+fi
+
+log ""
+log "=== dist cleanliness (DOC-R8-01) ==="
+if [ -d dist ]; then
+    junk=$(find dist -name userdata -o -name '*.log' 2>/dev/null | head -10)
+    if [ -z "$junk" ]; then
+        log "dist has no userdata/ or log residue: PASS"
+    else
+        log "dist residue found:"; echo "$junk" | tee -a "$SUMMARY"; FAILED=1
+    fi
+    [ -f "dist/SIZE-AND-CLEANLINESS-REPORT.txt" ] && log "size/cleanliness report present"
 fi
 
 log ""

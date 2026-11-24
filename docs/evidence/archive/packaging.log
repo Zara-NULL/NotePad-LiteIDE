@@ -1,0 +1,783 @@
+== Visual Studio 18.10.12224.181 -> generator 'Visual Studio 18 2026'
+== cmake: D:\VS2026\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe
+== dumpbin: D:\VS2026\VS2026\VC\Tools\MSVC\14.51.36231\bin\Hostx64\x64\dumpbin.exe
+== configure+build release-standalone
+-- Selecting Windows SDK version 10.0.26100.0 to target Windows 10.0.26300.
+-- The C compiler identification is MSVC 19.51.36260.0
+-- The CXX compiler identification is MSVC 19.51.36260.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Could NOT find BZip2 (missing: BZIP2_LIBRARIES BZIP2_INCLUDE_DIR) 
+-- Could NOT find ZLIB (missing: ZLIB_LIBRARY ZLIB_INCLUDE_DIR) 
+-- Could NOT find Readline (missing: READLINE_INCLUDE_DIR READLINE_LIBRARY) 
+-- Could NOT find Editline (missing: EDITLINE_INCLUDE_DIR EDITLINE_LIBRARY) 
+-- Looking for assert.h
+-- Looking for assert.h - found
+-- Looking for dirent.h
+-- Looking for dirent.h - not found
+-- Looking for sys/stat.h
+-- Looking for sys/stat.h - found
+-- Looking for sys/types.h
+-- Looking for sys/types.h - found
+-- Looking for unistd.h
+-- Looking for unistd.h - not found
+-- Looking for windows.h
+-- Looking for windows.h - found
+-- Looking for bcopy
+-- Looking for bcopy - not found
+-- Looking for memfd_create
+-- Looking for memfd_create - not found
+-- Looking for memmove
+-- Looking for memmove - found
+-- Looking for secure_getenv
+-- Looking for secure_getenv - not found
+-- Looking for strerror
+-- Looking for strerror - found
+-- Performing Test HAVE_REALPATH
+-- Performing Test HAVE_REALPATH - Failed
+-- Performing Test HAVE_ATTRIBUTE_UNINITIALIZED
+-- Performing Test HAVE_ATTRIBUTE_UNINITIALIZED - Failed
+-- Performing Test HAVE_VISIBILITY
+-- Performing Test HAVE_VISIBILITY - Failed
+-- Performing Test HAVE_BUILTIN_ASSUME
+-- Performing Test HAVE_BUILTIN_ASSUME - Success
+-- Performing Test HAVE_BUILTIN_MUL_OVERFLOW
+-- Performing Test HAVE_BUILTIN_MUL_OVERFLOW - Failed
+-- Performing Test HAVE_BUILTIN_UNREACHABLE
+-- Performing Test HAVE_BUILTIN_UNREACHABLE - Failed
+-- Performing Test INTEL_CET_ENABLED
+-- Performing Test INTEL_CET_ENABLED - Failed
+-- 
+-- 
+-- PCRE2-10.45 configuration summary:
+-- 
+--   Install prefix .................... : C:/Program Files/NotePadLiteIDE
+--   C compiler ........................ : D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe
+--   C compiler flags (Release) ........ : /DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG
+-- 
+--   Build configurations .............. : Release
+--   Build 8 bit PCRE2 library ......... : ON
+--   Build 16 bit PCRE2 library ........ : OFF
+--   Build 32 bit PCRE2 library ........ : OFF
+--   Include debugging code ............ : IfDebugBuild
+--   Enable JIT compiling support ...... : OFF
+--   Use SELinux allocator in JIT ...... : IGNORE
+--   Enable Unicode support ............ : ON
+--   Newline char/sequence ............. : LF
+--   \R matches only ANYCRLF ........... : OFF
+--   \C is disabled .................... : OFF
+--   EBCDIC coding ..................... : OFF
+--   EBCDIC coding with NL=0x25 ........ : OFF
+--   Rebuild char tables ............... : OFF
+--   Internal link size ................ : 2
+--   Maximum variable lookbehind ....... : 255
+--   Parentheses nest limit ............ : 250
+--   Heap limit ........................ : 20000000
+--   Match limit ....................... : 10000000
+--   Match depth limit ................. : MATCH_LIMIT
+--   Build shared libs ................. : OFF
+--   Build static libs ................. : ON
+--      with PIC enabled ............... : OFF
+--   Build pcre2grep ................... : OFF
+--   Enable JIT in pcre2grep ........... : ON
+--   Enable callouts in pcre2grep ...... : ON
+--   Enable callout fork in pcre2grep .. : ON
+--   Buffer size for pcre2grep ......... : 20480
+--   Build tests (implies pcre2test .... : OFF
+--                and pcre2grep)
+--   Link pcre2grep with libz .......... : Library not found
+--   Link pcre2grep with libbz2 ........ : Library not found
+--   Link pcre2test with libeditline ... : Library not found
+--   Link pcre2test with libreadline ... : Library not found
+--   Support Valgrind .................. : OFF
+--   Use %zu and %td ................... : AUTO
+--   Install MSVC .pdb files ........... : OFF
+-- 
+-- dual-product: STANDALONE (embedded-only themes)
+-- NFR-09 boundary check: non-UI layers clean
+-- 
+-- NotePad-LiteIDE 1.2.0
+--   generator         : Visual Studio 18 2026
+--   tests             : OFF
+--   ASan              : OFF
+--   LTO Release       : ON
+--   source dir        : D:/DSh workspace/NotePad-LiteIDE
+-- 
+-- Configuring done (19.9s)
+-- Generating done (0.1s)
+-- Build files have been written to: D:/DSh workspace/NotePad-LiteIDE/build/release-standalone
+== configure+build release-portable
+-- Selecting Windows SDK version 10.0.26100.0 to target Windows 10.0.26300.
+-- The C compiler identification is MSVC 19.51.36260.0
+-- The CXX compiler identification is MSVC 19.51.36260.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Could NOT find BZip2 (missing: BZIP2_LIBRARIES BZIP2_INCLUDE_DIR) 
+-- Could NOT find ZLIB (missing: ZLIB_LIBRARY ZLIB_INCLUDE_DIR) 
+-- Could NOT find Readline (missing: READLINE_INCLUDE_DIR READLINE_LIBRARY) 
+-- Could NOT find Editline (missing: EDITLINE_INCLUDE_DIR EDITLINE_LIBRARY) 
+-- Looking for assert.h
+-- Looking for assert.h - found
+-- Looking for dirent.h
+-- Looking for dirent.h - not found
+-- Looking for sys/stat.h
+-- Looking for sys/stat.h - found
+-- Looking for sys/types.h
+-- Looking for sys/types.h - found
+-- Looking for unistd.h
+-- Looking for unistd.h - not found
+-- Looking for windows.h
+-- Looking for windows.h - found
+-- Looking for bcopy
+-- Looking for bcopy - not found
+-- Looking for memfd_create
+-- Looking for memfd_create - not found
+-- Looking for memmove
+-- Looking for memmove - found
+-- Looking for secure_getenv
+-- Looking for secure_getenv - not found
+-- Looking for strerror
+-- Looking for strerror - found
+-- Performing Test HAVE_REALPATH
+-- Performing Test HAVE_REALPATH - Failed
+-- Performing Test HAVE_ATTRIBUTE_UNINITIALIZED
+-- Performing Test HAVE_ATTRIBUTE_UNINITIALIZED - Failed
+-- Performing Test HAVE_VISIBILITY
+-- Performing Test HAVE_VISIBILITY - Failed
+-- Performing Test HAVE_BUILTIN_ASSUME
+-- Performing Test HAVE_BUILTIN_ASSUME - Success
+-- Performing Test HAVE_BUILTIN_MUL_OVERFLOW
+-- Performing Test HAVE_BUILTIN_MUL_OVERFLOW - Failed
+-- Performing Test HAVE_BUILTIN_UNREACHABLE
+-- Performing Test HAVE_BUILTIN_UNREACHABLE - Failed
+-- Performing Test INTEL_CET_ENABLED
+-- Performing Test INTEL_CET_ENABLED - Failed
+-- 
+-- 
+-- PCRE2-10.45 configuration summary:
+-- 
+--   Install prefix .................... : C:/Program Files/NotePadLiteIDE
+--   C compiler ........................ : D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe
+--   C compiler flags (Release) ........ : /DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG
+-- 
+--   Build configurations .............. : Release
+--   Build 8 bit PCRE2 library ......... : ON
+--   Build 16 bit PCRE2 library ........ : OFF
+--   Build 32 bit PCRE2 library ........ : OFF
+--   Include debugging code ............ : IfDebugBuild
+--   Enable JIT compiling support ...... : OFF
+--   Use SELinux allocator in JIT ...... : IGNORE
+--   Enable Unicode support ............ : ON
+--   Newline char/sequence ............. : LF
+--   \R matches only ANYCRLF ........... : OFF
+--   \C is disabled .................... : OFF
+--   EBCDIC coding ..................... : OFF
+--   EBCDIC coding with NL=0x25 ........ : OFF
+--   Rebuild char tables ............... : OFF
+--   Internal link size ................ : 2
+--   Maximum variable lookbehind ....... : 255
+--   Parentheses nest limit ............ : 250
+--   Heap limit ........................ : 20000000
+--   Match limit ....................... : 10000000
+--   Match depth limit ................. : MATCH_LIMIT
+--   Build shared libs ................. : OFF
+--   Build static libs ................. : ON
+--      with PIC enabled ............... : OFF
+--   Build pcre2grep ................... : OFF
+--   Enable JIT in pcre2grep ........... : ON
+--   Enable callouts in pcre2grep ...... : ON
+--   Enable callout fork in pcre2grep .. : ON
+--   Buffer size for pcre2grep ......... : 20480
+--   Build tests (implies pcre2test .... : OFF
+--                and pcre2grep)
+--   Link pcre2grep with libz .......... : Library not found
+--   Link pcre2grep with libbz2 ........ : Library not found
+--   Link pcre2test with libeditline ... : Library not found
+--   Link pcre2test with libreadline ... : Library not found
+--   Support Valgrind .................. : OFF
+--   Use %zu and %td ................... : AUTO
+--   Install MSVC .pdb files ........... : OFF
+-- 
+-- dual-product: PORTABLE (external themes/ overrides enabled)
+-- NFR-09 boundary check: non-UI layers clean
+-- 
+-- NotePad-LiteIDE 1.2.0
+--   generator         : Visual Studio 18 2026
+--   tests             : OFF
+--   ASan              : OFF
+--   LTO Release       : ON
+--   source dir        : D:/DSh workspace/NotePad-LiteIDE
+-- 
+-- Configuring done (18.8s)
+-- Generating done (0.1s)
+-- Build files have been written to: D:/DSh workspace/NotePad-LiteIDE/build/release-portable
+适用于 .NET Framework MSBuild 版本 18.10.1-1.26427.6+3cd27c13e
+
+  Checking File Globs
+  1>Checking Build System
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/third_party/pcre2/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-bash.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-json.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\_deps\pcre2\pcre2-8-static.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_treesitter.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-go.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-c.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-c-sharp.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-typescript.vcxproj]
+  parser.c
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-cmake.vcxproj]
+  pcre2_auto_possess.c
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-javascript.vcxproj]
+  lib.c
+  parser.c
+  parser.c
+  parser.c
+  ConfigStore.cpp
+  Encoding.cpp
+  LanguageId.cpp
+  Log.cpp
+  MappedFileLoader.cpp
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-rust.vcxproj]
+  PathUtil.cpp
+  PieceTable.cpp
+  SessionManager.cpp
+  Settings.cpp
+  StringUtil.cpp
+  parser.c
+  TextCodec.cpp
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-yaml.vcxproj]
+  pcre2_chartables.c
+  ThreadPool.cpp
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-batch.vcxproj]
+  parser.c
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-lua.vcxproj]
+  Types.cpp
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-powershell.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-markdown.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-cpp.vcxproj]
+  parser.c
+  pcre2_chkdint.c
+  parser.c
+  scanner.c
+  parser.c
+  parser.c
+  parser.c
+  pcre2_compile.c
+  scanner.c
+  正在生成代码...
+  pcre2_compile_class.c
+  正在生成代码...
+  scanner.c
+  scanner.c
+  pcre2_config.c
+  正在生成代码...
+  正在生成代码...
+  pcre2_context.c
+  scanner.c
+  pcre2_convert.c
+  正在生成代码...
+  pcre2_dfa_match.c
+  pcre2_error.c
+  pcre2_extuni.c
+  pcre2_find_bracket.c
+  pcre2_jit_compile.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-toml.vcxproj]
+  scanner.c
+  pcre2_maketables.c
+  scanner.c
+  parser.c
+  pcre2_match.c
+  正在生成代码...
+  正在生成代码...
+  scanner.c
+  正在生成代码...
+  npide_g_tree-sitter-json.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-json.lib
+  scanner.c
+  pcre2_match_data.c
+  正在生成代码...
+  pcre2_newline.c
+  pcre2_ord2utf.c
+  npide_g_tree-sitter-lua.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-lua.lib
+  pcre2_pattern_info.c
+  scanner.c
+  pcre2_script_run.c
+  正在生成代码...
+  正在生成代码...
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_g_tree-sitter-python.vcxproj]
+  parser.c
+  npide_g_tree-sitter-batch.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-batch.lib
+  scanner.c
+  正在生成代码...
+  npide_g_tree-sitter-c.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-c.lib
+  npide_g_tree-sitter-go.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-go.lib
+  npide_g_tree-sitter-cmake.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-cmake.lib
+  npide_g_tree-sitter-markdown.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-markdown.lib
+  npide_g_tree-sitter-yaml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-yaml.lib
+  npide_g_tree-sitter-toml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-toml.lib
+  scanner.c
+  正在生成代码...
+  npide_g_tree-sitter-bash.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-bash.lib
+  npide_g_tree-sitter-python.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-python.lib
+  npide_g_tree-sitter-cpp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-cpp.lib
+  npide_treesitter.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_treesitter.lib
+  npide_g_tree-sitter-rust.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-rust.lib
+  npide_g_tree-sitter-powershell.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-powershell.lib
+  npide_g_tree-sitter-typescript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-typescript.lib
+  npide_g_tree-sitter-javascript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-javascript.lib
+  scanner.c
+  正在生成代码...
+  npide_g_tree-sitter-c-sharp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_g_tree-sitter-c-sharp.lib
+  npide_core_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_core_obj.dir\Release\npide_core_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_core.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_core.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  PathSanitizer.cpp
+  SanitizedLogger.cpp
+  ToolchainTrustPolicy.cpp
+  WorkspaceTrust.cpp
+  npide_security_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_security_obj.dir\Release\npide_security_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_security.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_security.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  AtomicFileWriter.cpp
+  Dpi.cpp
+  FileWatcher.cpp
+  ImeBridge.cpp
+  KnownFolders.cpp
+  ProcessRunner.cpp
+  RegistryQuery.cpp
+  npide_platform_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_platform_obj.dir\Release\npide_platform_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_platform.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_platform.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  BuildEnvBuilder.cpp
+  BuildManager.cpp
+  BuildToolProber.cpp
+  ClangGccProber.cpp
+  CompilerFlagPolicy.cpp
+  IsolatedBuildRunner.cpp
+  MsvcProber.cpp
+  OutputParser.cpp
+  ProbeUtil.cpp
+  ToolchainCache.cpp
+  ToolchainProber.cpp
+  ToolchainTypes.cpp
+  正在编译...
+  pcre2_serialize.c
+  pcre2_string_utils.c
+  pcre2_study.c
+  pcre2_substitute.c
+  pcre2_substring.c
+  pcre2_tables.c
+  pcre2_ucd.c
+  pcre2_valid_utf.c
+  pcre2_xclass.c
+  正在生成代码...
+  pcre2-8-static.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\_deps\pcre2\Release\pcre2-8-static.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  SearchEngine.cpp
+  TextDocument.cpp
+  TextEditOperations.cpp
+  ViewModel.cpp
+  npide_toolchain_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_toolchain_obj.dir\Release\npide_toolchain_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_editor_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_editor_obj.dir\Release\npide_editor_obj.lib
+  npide_toolchain.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_toolchain.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_editor.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_editor.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  AutoFixEngine.cpp
+  BreadcrumbTracker.cpp
+  CompletionEngine.cpp
+  ContextDependencyResolver.cpp
+  DiagnosticBus.cpp
+  DocumentAnalyzer.cpp
+  HighlightMapper.cpp
+  LanguageRegistry.cpp
+  LspClient.cpp
+  LspManager.cpp
+  LspProtocol.cpp
+  ProjectRootSniffer.cpp
+  SyntaxRuleEngine.cpp
+  TsEngine.cpp
+  Types.cpp
+  WorkspaceSymbolIndex.cpp
+  npide_generated_queries.cpp
+  npide_intel_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_intel_obj.dir\Release\npide_intel_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_intel.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_intel.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  AnimationClock.cpp
+  AppShell.cpp
+  BreadcrumbBar.cpp
+  BuildPanel.cpp
+  CommandController.cpp
+  D2DContext.cpp
+  DpiGeometry.cpp
+  EditorViewport.cpp
+  FileDialogs.cpp
+  FileTreePanel.cpp
+  FindReplaceBar.cpp
+  FontManager.cpp
+  ImageAssets.cpp
+  IntelliSensePopup.cpp
+  MainWindow.cpp
+  MainWindowCommands.cpp
+  MainWindowDocuments.cpp
+  MenuBar.cpp
+  ModalCard.cpp
+  QuickJumpPopup.cpp
+  SettingsTab.cpp
+  StatusBar.cpp
+  TabBar.cpp
+  ThemeManager.cpp
+  ThemedPopupMenu.cpp
+  ToolchainDialog.cpp
+  TooltipPopup.cpp
+  UiWidgetKit.cpp
+  WelcomeView.cpp
+  WindowChrome.cpp
+  npide_ui_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\npide_ui_obj.dir\Release\npide_ui_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Generating generated_res/app.ico
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_ui.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\npide_ui.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  App.cpp
+  CommandLine.cpp
+  SingleInstance.cpp
+  main.cpp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release-standalone/Release/NotePadLiteIDE.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release-standalone/Release/NotePadLiteIDE.exp
+  正在生成代码
+  已完成代码的生成
+  NotePadLiteIDE.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-standalone\Release\NotePadLiteIDE.exe
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+适用于 .NET Framework MSBuild 版本 18.10.1-1.26427.6+3cd27c13e
+
+  Checking File Globs
+  1>Checking Build System
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/third_party/pcre2/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-markdown.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-python.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-yaml.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\_deps\pcre2\pcre2-8-static.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-rust.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-lua.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-javascript.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-bash.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-typescript.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-powershell.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-c-sharp.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_treesitter.vcxproj]
+  parser.c
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-cmake.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-json.vcxproj]
+  parser.c
+  parser.c
+  parser.c
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-cpp.vcxproj]
+  parser.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-c.vcxproj]
+  pcre2_auto_possess.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-go.vcxproj]
+  parser.c
+  parser.c
+  parser.c
+  lib.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-batch.vcxproj]
+  ConfigStore.cpp
+  parser.c
+  parser.c
+  parser.c
+  Encoding.cpp
+  LanguageId.cpp
+  Log.cpp
+  MappedFileLoader.cpp
+  PathUtil.cpp
+  parser.c
+  PieceTable.cpp
+  SessionManager.cpp
+  Settings.cpp
+  parser.c
+  scanner.c
+  pcre2_chartables.c
+  StringUtil.cpp
+  TextCodec.cpp
+  ThreadPool.cpp
+  parser.c
+  正在生成代码...
+  scanner.c
+  scanner.c
+  pcre2_chkdint.c
+  Types.cpp
+  正在生成代码...
+  正在生成代码...
+  pcre2_compile.c
+  pcre2_compile_class.c
+  scanner.c
+  scanner.c
+  scanner.c
+  正在生成代码...
+  pcre2_config.c
+  正在生成代码...
+  pcre2_context.c
+  正在生成代码...
+  pcre2_convert.c
+  scanner.c
+  正在生成代码...
+  pcre2_dfa_match.c
+  pcre2_error.c
+  scanner.c
+  pcre2_extuni.c
+  正在生成代码...
+  pcre2_find_bracket.c
+  pcre2_jit_compile.c
+  pcre2_maketables.c
+  pcre2_match.c
+  scanner.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_g_tree-sitter-toml.vcxproj]
+  parser.c
+  正在生成代码...
+  scanner.c
+  pcre2_match_data.c
+  正在生成代码...
+  scanner.c
+  pcre2_newline.c
+  正在生成代码...
+  pcre2_ord2utf.c
+  pcre2_pattern_info.c
+  npide_g_tree-sitter-batch.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-batch.lib
+  npide_g_tree-sitter-json.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-json.lib
+  pcre2_script_run.c
+  npide_g_tree-sitter-lua.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-lua.lib
+  正在生成代码...
+  npide_g_tree-sitter-c.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-c.lib
+  npide_g_tree-sitter-cmake.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-cmake.lib
+  npide_g_tree-sitter-go.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-go.lib
+  npide_g_tree-sitter-markdown.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-markdown.lib
+  npide_g_tree-sitter-python.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-python.lib
+  npide_g_tree-sitter-yaml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-yaml.lib
+  scanner.c
+  正在生成代码...
+  npide_g_tree-sitter-toml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-toml.lib
+  npide_g_tree-sitter-bash.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-bash.lib
+  npide_g_tree-sitter-cpp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-cpp.lib
+  npide_treesitter.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_treesitter.lib
+  npide_g_tree-sitter-typescript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-typescript.lib
+  npide_g_tree-sitter-rust.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-rust.lib
+  npide_g_tree-sitter-javascript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-javascript.lib
+  npide_g_tree-sitter-powershell.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-powershell.lib
+  scanner.c
+  正在生成代码...
+  npide_g_tree-sitter-c-sharp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_g_tree-sitter-c-sharp.lib
+  npide_core_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_core_obj.dir\Release\npide_core_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_core.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_core.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  PathSanitizer.cpp
+  SanitizedLogger.cpp
+  ToolchainTrustPolicy.cpp
+  WorkspaceTrust.cpp
+  npide_security_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_security_obj.dir\Release\npide_security_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_security.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_security.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  AtomicFileWriter.cpp
+  Dpi.cpp
+  FileWatcher.cpp
+  ImeBridge.cpp
+  KnownFolders.cpp
+  ProcessRunner.cpp
+  RegistryQuery.cpp
+  npide_platform_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_platform_obj.dir\Release\npide_platform_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_platform.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_platform.lib
+  正在编译...
+  pcre2_serialize.c
+  pcre2_string_utils.c
+  pcre2_study.c
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  pcre2_substitute.c
+  pcre2_substring.c
+  pcre2_tables.c
+  pcre2_ucd.c
+  pcre2_valid_utf.c
+  pcre2_xclass.c
+  BuildEnvBuilder.cpp
+  BuildManager.cpp
+  BuildToolProber.cpp
+  ClangGccProber.cpp
+  CompilerFlagPolicy.cpp
+  IsolatedBuildRunner.cpp
+  MsvcProber.cpp
+  OutputParser.cpp
+  ProbeUtil.cpp
+  ToolchainCache.cpp
+  ToolchainProber.cpp
+  ToolchainTypes.cpp
+  正在生成代码...
+  pcre2-8-static.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\_deps\pcre2\Release\pcre2-8-static.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  SearchEngine.cpp
+  TextDocument.cpp
+  TextEditOperations.cpp
+  ViewModel.cpp
+  npide_editor_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_editor_obj.dir\Release\npide_editor_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_editor.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_editor.lib
+  npide_toolchain_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_toolchain_obj.dir\Release\npide_toolchain_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  AutoFixEngine.cpp
+  BreadcrumbTracker.cpp
+  CompletionEngine.cpp
+  ContextDependencyResolver.cpp
+  DiagnosticBus.cpp
+  DocumentAnalyzer.cpp
+  HighlightMapper.cpp
+  LanguageRegistry.cpp
+  LspClient.cpp
+  LspManager.cpp
+  LspProtocol.cpp
+  ProjectRootSniffer.cpp
+  SyntaxRuleEngine.cpp
+  TsEngine.cpp
+  Types.cpp
+  WorkspaceSymbolIndex.cpp
+  npide_generated_queries.cpp
+  npide_toolchain.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_toolchain.lib
+  npide_intel_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_intel_obj.dir\Release\npide_intel_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_intel.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_intel.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  AnimationClock.cpp
+  AppShell.cpp
+  BreadcrumbBar.cpp
+  BuildPanel.cpp
+  CommandController.cpp
+  D2DContext.cpp
+  DpiGeometry.cpp
+  EditorViewport.cpp
+  FileDialogs.cpp
+  FileTreePanel.cpp
+  FindReplaceBar.cpp
+  FontManager.cpp
+  ImageAssets.cpp
+  IntelliSensePopup.cpp
+  MainWindow.cpp
+  MainWindowCommands.cpp
+  MainWindowDocuments.cpp
+  MenuBar.cpp
+  ModalCard.cpp
+  QuickJumpPopup.cpp
+  SettingsTab.cpp
+  StatusBar.cpp
+  TabBar.cpp
+  ThemeManager.cpp
+  ThemedPopupMenu.cpp
+  ToolchainDialog.cpp
+  TooltipPopup.cpp
+  UiWidgetKit.cpp
+  WelcomeView.cpp
+  WindowChrome.cpp
+  npide_ui_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\npide_ui_obj.dir\Release\npide_ui_obj.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  Generating generated_res/app.ico
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  npide_ui.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\npide_ui.lib
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+  App.cpp
+  CommandLine.cpp
+  SingleInstance.cpp
+  main.cpp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release-portable/Release/NotePadLiteIDE.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release-portable/Release/NotePadLiteIDE.exp
+  正在生成代码
+  已完成代码的生成
+  NotePadLiteIDE.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release-portable\Release\NotePadLiteIDE.exe
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+
+NotePad-LiteIDE v1.2.0 packaging summary
+standalone exe sha256: e1b842364572214ef8e478dc32dc7aa47fe2e0494f283cd0eee1e0ea4e39dd5f
+portable   exe sha256: 702226e53ca4eae5a053f7e59afdafc546746b5bc5bfbffd3c93001648171495
+standalone PE audit: PASS
+portable   PE audit: PASS
+dual products differ: True
+standalone has external themes dir: False
+portable has themes dir: True
+
+
+Name                                 Length  LastWriteTime     
+----                                 ------  -------------     
+NotePad-LiteIDE-1.2.0-portable               2026/11/25 2:27:06
+NotePad-LiteIDE-1.2.0-standalone             2026/11/25 2:27:06
+NotePad-LiteIDE-1.2.0-portable.zip   3273198 2026/11/25 2:27:09
+NotePad-LiteIDE-1.2.0-standalone.zip 3238489 2026/11/25 2:27:08
+PACKAGING-SUMMARY.txt                379     2026/11/25 2:27:09
+PE-HARDENING-REPORT-portable.txt     1527    2026/11/25 2:27:07
+PE-HARDENING-REPORT-standalone.txt   1531    2026/11/25 2:27:07
+SBOM.md                              6655    2026/11/25 2:25:23
+SHA256SUMS.txt                       4481    2026/11/25 2:27:09
+
+
+packaging complete: D:\DSh workspace\NotePad-LiteIDE\dist
+PACKAGE_EXIT=0

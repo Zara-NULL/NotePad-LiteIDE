@@ -28,6 +28,7 @@
 #include "intelligence/DocumentAnalyzer.hpp"
 #include "intelligence/LspManager.hpp"
 #include "intelligence/ProjectRootSniffer.hpp"
+#include "intelligence/SyntaxRuleEngine.hpp"
 #include "intelligence/WorkspaceSymbolIndex.hpp"
 #include "platform/AtomicFileWriter.hpp"
 #include "platform/FileWatcher.hpp"
@@ -112,6 +113,38 @@ AnalyzerOptions MakeAnalyzerOptions(bool largeFile) {
     return options;
 }
 
+// T2.2 (HL-R8-02 / BR-61): a document whose extension maps to PlainText is
+// upgraded from its first 4 KB (shebang / XML / HTML / INI / Dockerfile / a real
+// Makefile rule). Called on every load path so extension-less scripts such as
+// `#!/usr/bin/env python3` or `#!/usr/bin/env pwsh` highlight immediately.
+void RefineLanguageFromContent(const std::shared_ptr<TextDocument>& document) {
+    if (!document || document->language() != LanguageId::PlainText) return;
+    const std::shared_ptr<const std::string> snapshot = document->snapshot();
+    if (!snapshot || snapshot->empty()) return;
+    constexpr Size kSniffBytes = 4 * 1024;
+    const std::string_view prefix(snapshot->data(), std::min<Size>(snapshot->size(), kSniffBytes));
+    const LanguageId sniffed = LanguageFromContent(prefix);
+    if (sniffed != LanguageId::PlainText) document->setLanguage(sniffed);
+}
+
+// Strict single-exe product (`NPIDE_STANDALONE_EMBED_ONLY`): the declarative
+// syntax rules must come from the build-time embedded tables only. This
+// translation unit is compiled with the product macro, so it is the natural
+// place to propagate the product form into the intelligence layer.
+void ConfigureSyntaxRuleProduct() {
+#if defined(NPIDE_STANDALONE_EMBED_ONLY)
+    SyntaxRuleEngine::instance().setExternalRulesEnabled(false);
+#endif
+}
+
+// Wires the per-tab analyzer to the (possibly content-sniffed) document language.
+// PlainText keeps the analyzer's own content sniffing alive (dynamic upgrade when
+// the first line changes) instead of pinning it as an explicit language.
+void SyncAnalyzerLanguage(const std::shared_ptr<TextDocument>& document, DocumentAnalyzer& analyzer) {
+    if (!document) return;
+    if (document->language() != LanguageId::PlainText) analyzer.setLanguage(document->language());
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- tabs
@@ -125,13 +158,15 @@ void MainWindow::newDocument(const std::string& initialText) {
     const std::string displayName = "未命名-" + std::to_string(untitledIndex);
     auto document = TextDocument::createUntitled(displayName, initialText);
     if (!document) return;
+    ConfigureSyntaxRuleProduct();
+    RefineLanguageFromContent(document);
     TabState tab;
     tab.document = document;
     tab.autoFix = std::make_unique<AutoFixEngine>(MakeAutoFixSettings(services_->settings.editor));
     tab.analyzer = std::make_unique<DocumentAnalyzer>(services_->diagnostics,
                                                       MakeAnalyzerOptions(false));
     tab.analyzer->setDocument(document);
-    tab.analyzer->setLanguage(document->language());
+    SyncAnalyzerLanguage(document, *tab.analyzer);
     tabs_.push_back(std::move(tab));
     activeTab_ = static_cast<int>(tabs_.size()) - 1;
     updateEditorForActiveTab();
@@ -171,6 +206,8 @@ void MainWindow::openFile(const std::filesystem::path& path,
         ::MessageBoxW(hwnd_, Utf8ToWide(message).c_str(), L"NotePad-LiteIDE", MB_ICONERROR);
         return;
     }
+    ConfigureSyntaxRuleProduct();
+    RefineLanguageFromContent(document);
     TabState tab;
     tab.document = document;
     tab.autoFix = std::make_unique<AutoFixEngine>(MakeAutoFixSettings(services_->settings.editor));
@@ -179,7 +216,7 @@ void MainWindow::openFile(const std::filesystem::path& path,
     tab.analyzer =
         std::make_unique<DocumentAnalyzer>(services_->diagnostics, MakeAnalyzerOptions(largeFile));
     tab.analyzer->setDocument(document);
-    tab.analyzer->setLanguage(document->language());
+    SyncAnalyzerLanguage(document, *tab.analyzer);
     tabs_.push_back(std::move(tab));
     activeTab_ = static_cast<int>(tabs_.size()) - 1;
     updateEditorForActiveTab();
@@ -615,6 +652,7 @@ void MainWindow::updateTabStrip() {
 void MainWindow::restoreSession() {
     if (services_ == nullptr || services_->session == nullptr) return;
     if (!services_->settings.restoreSession) return;
+    ConfigureSyntaxRuleProduct();
     std::string error;
     const auto state = SessionManager::loadSession(services_->paths, &error);
     if (!state.has_value() || !state->valid) return;
@@ -661,6 +699,7 @@ void MainWindow::restoreSession() {
             if (!document) continue;
             if (sessionTab.modified) document->markModified();
         }
+        RefineLanguageFromContent(document);
         TabState tab;
         tab.document = document;
         tab.caret = Caret{sessionTab.caret, sessionTab.anchor};
@@ -675,7 +714,7 @@ void MainWindow::restoreSession() {
         tab.analyzer = std::make_unique<DocumentAnalyzer>(services_->diagnostics,
                                                           MakeAnalyzerOptions(largeFile));
         tab.analyzer->setDocument(document);
-        tab.analyzer->setLanguage(document->language());
+        SyncAnalyzerLanguage(document, *tab.analyzer);
         tabs_.push_back(std::move(tab));
     }
     // v1.2.0 T0.3 (3): session restore must build the workspace index and wake
@@ -809,6 +848,8 @@ void MainWindow::pollExternalChanges() {
         if (!tab.document->modified()) {
             std::string error;
             if (tab.document->reload(&error)) {
+                RefineLanguageFromContent(tab.document);
+                if (tab.analyzer) SyncAnalyzerLanguage(tab.document, *tab.analyzer);
                 if (tab.analyzer) tab.analyzer->notifyFullReload();
                 if (i == activeTab_) {
                     editor_.invalidateLayout();

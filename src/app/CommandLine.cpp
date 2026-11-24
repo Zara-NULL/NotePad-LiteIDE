@@ -137,6 +137,10 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.openFind = true;
             continue;
         }
+        if (argument == "--open-shortcuts") {
+            options.openShortcuts = true;
+            continue;
+        }
         if (argument == "--open-menu") {
             if (hasNext) {
                 int menuIndex = 0;
@@ -249,6 +253,7 @@ std::string CommandLine::usage() {
         "      --profile <名称>  指定工具链预设名称\n"
         "      --portable        优先使用便携模式（同目录 userdata/）\n"
         "      --open-settings   启动后自动打开 userdata/config.json（调试/截图）\n"
+        "      --open-shortcuts  启动后打开交互式键盘快捷方式映射（调试/截图）\n"
         "      --smoke [毫秒]    冒烟自检：创建窗口渲染若干帧后自动退出（默认 1500）\n"
         "      --benchmark       无交互基准：测量启动到首帧耗时与工作集后打印并退出\n"
         "  -h, --help            显示本帮助\n"

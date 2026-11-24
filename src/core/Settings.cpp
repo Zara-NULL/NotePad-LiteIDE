@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 
 #include "core/ConfigStore.hpp"
 #include "core/StringUtil.hpp"
@@ -142,6 +145,71 @@ void SetStringIfChanged(ConfigStore& config, std::string_view key, std::string_v
     }
 }
 
+// ---- v1.3.0 (BR-59) keyboard shortcut persistence -------------------------
+// Stored as root["keybindings"] = { "<stable command id>": "<chord>" }. The
+// core layer deliberately does not know the command table: it round-trips the
+// strings verbatim (including "" = explicitly unbound) and the UI layer
+// validates them through CommandController::installOverrides().
+constexpr std::size_t kMaxKeybindingEntries = 512;
+
+std::unordered_map<std::string, std::string> ReadKeybindings(const ConfigStore& config) {
+    std::unordered_map<std::string, std::string> bindings;
+    const nlohmann::json& root = config.root();
+    if (!root.is_object()) {
+        return bindings;
+    }
+    const auto keybindingsIt = root.find("keybindings");
+    if (keybindingsIt == root.end() || !keybindingsIt->is_object()) {
+        return bindings;  // missing / malformed container: keep defaults
+    }
+    for (auto entry = keybindingsIt->begin(); entry != keybindingsIt->end(); ++entry) {
+        if (bindings.size() >= kMaxKeybindingEntries) {
+            break;  // pathological config: bound the in-memory map
+        }
+        // Only string values are accepted; numbers/null/objects are skipped
+        // instead of being stringified.
+        if (!entry.value().is_string()) {
+            continue;
+        }
+        std::string id = str::TrimCopy(entry.key());
+        if (id.empty()) {
+            continue;
+        }
+        std::string chord = str::TrimCopy(entry.value().get<std::string>());
+        bindings[std::move(id)] = std::move(chord);
+    }
+    return bindings;
+}
+
+void WriteKeybindings(ConfigStore& config,
+                      const std::unordered_map<std::string, std::string>& bindings) {
+    nlohmann::json object = nlohmann::json::object();
+    // std::map keeps the on-disk key order deterministic.
+    std::map<std::string, std::string> ordered(bindings.begin(), bindings.end());
+    for (const auto& [id, chord] : ordered) {
+        if (id.empty()) {
+            continue;
+        }
+        object[id] = chord;
+    }
+    nlohmann::json& root = config.root();
+    if (!root.is_object()) {
+        root = nlohmann::json::object();
+    }
+    const auto keybindingsIt = root.find("keybindings");
+    if (keybindingsIt == root.end()) {
+        // First save after upgrading an older config: materialise the schema
+        // field once (an already-written empty object is left untouched below).
+        root["keybindings"] = std::move(object);
+        config.markDirty();
+        return;
+    }
+    if (*keybindingsIt != object) {
+        *keybindingsIt = std::move(object);
+        config.markDirty();
+    }
+}
+
 }  // namespace
 
 const char* ToString(ThemeMode mode) {
@@ -175,6 +243,7 @@ AppSettings AppSettings::FromConfig(const ConfigStore& config) {
     settings.codeTheme = config.getString("appearance.codeTheme", settings.codeTheme);
     settings.toolchainActiveId = ReadToolchainActiveId(config);
     settings.manualToolchainPaths = ReadManualToolchainPaths(config);
+    settings.keybindings = ReadKeybindings(config);
 
     settings.editor.fontFamily = config.getString("editor.fontFamily", defaults.fontFamily);
     settings.editor.fallbackFontFamily =
@@ -278,6 +347,7 @@ void AppSettings::SaveTo(ConfigStore& config) const {
         ReadManualToolchainPaths(config) != manualToolchainPaths) {
         WriteManualToolchainPaths(config, manualToolchainPaths);
     }
+    WriteKeybindings(config, keybindings);
     SetDoubleIfChanged(config, "layout.sidebarWidth",
                        static_cast<double>(ClampSidebarWidth(sidebarWidth)));
     SetDoubleIfChanged(config, "layout.panelHeight",

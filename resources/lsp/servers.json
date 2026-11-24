@@ -1,7 +1,31 @@
 {
   "$schema": "https://notepad-liteide.local/schemas/lsp-servers-v1.json",
-  "comment": "Optional user-extensible LSP server manifest. Every executable still passes ToolchainTrustPolicy (a manifest can never widen the L1/L2 execution rule). Commands are resolved against PATH first, then the manifest directory.",
+  "comment": "Optional user-extensible LSP server manifest. Every executable still passes ToolchainTrustPolicy (a manifest can never widen the L1/L2 execution rule). A bare command is resolved against PATH first, then the manifest directory, probing name -> name.exe -> name.cmd on Windows, so the same manifest works for pyright-langserver.cmd / gopls.exe installs. An explicit \"args\": [] means 'launch with no arguments' and is never replaced by a language default (T2.6 / SR-18).",
   "servers": [
+    {
+      "language": "c",
+      "command": "clangd",
+      "args": [],
+      "source": "manifest"
+    },
+    {
+      "language": "cpp",
+      "command": "clangd",
+      "args": [],
+      "source": "manifest"
+    },
+    {
+      "language": "lua",
+      "command": "lua-language-server",
+      "args": [],
+      "source": "manifest"
+    },
+    {
+      "language": "rust",
+      "command": "rust-analyzer",
+      "args": [],
+      "source": "manifest"
+    },
     {
       "language": "python",
       "command": "pyright-langserver",

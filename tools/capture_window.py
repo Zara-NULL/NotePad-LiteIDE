@@ -214,9 +214,23 @@ def main():
                         help="also capture a same-process popup window whose class name "
                              "contains this substring (e.g. ThemedPopupMenu); saved next to "
                              "--out with a -popup suffix")
-    parser.add_argument("--click", default="",
+    parser.add_argument("--popup-wheel", type=int, default=0,
+                        help="after capturing a popup, post this many wheel notches to it "
+                             "(positive = scroll up) and capture a second -popup-scrolled image")
+    parser.add_argument("--close-popup", action="store_true",
+                        help="post WM_CLOSE to the captured popup after saving it (needed for "
+                             "modal dialogs such as the shortcut map, which otherwise keep the "
+                             "application in a nested message loop)")
+    parser.add_argument("--popup-delay-ms", type=int, default=400,
+                        help="extra settle delay before capturing the popup window")
+    parser.add_argument("--window-class", default="",
+                        help="find the main window by class-name substring instead of the "
+                             "first visible top-level window (v1.3.0: required when a modal "
+                             "popup such as NoteIDE.ShortcutMap is also visible)")
+    parser.add_argument("--click", action="append", default=[],
                         help="click inside the main window before capture, in DIP client "
-                             "coordinates 'x,y' (used to open themed popup menus)")
+                             "coordinates 'x,y' (repeatable, e.g. open a settings sub-page "
+                             "then a dropdown)")
     args = parser.parse_args()
 
     awareness = set_dpi_awareness()
@@ -237,22 +251,53 @@ def main():
 
     proc = subprocess.Popen(command, env=environment)
     try:
-        hwnd = find_window(proc.pid, args.timeout_s)
+        if args.window_class:
+            hwnd = find_window_by_class(proc.pid, args.window_class, args.timeout_s)
+        else:
+            hwnd = find_window(proc.pid, args.timeout_s)
         if hwnd is None:
             raise RuntimeError("application window never appeared")
         time.sleep(args.delay_ms / 1000.0)
-        if args.click:
-            click_client_dip(hwnd, args.click)
+        for spec in args.click:
+            click_client_dip(hwnd, spec)
             time.sleep(0.35)
         width, height, ok = capture_settled(hwnd, args.out)
         print(f"CAPTURED {args.out} {width}x{height} printwindow={ok} dpi={awareness}")
         if args.popup_class:
             popup = find_window_by_class(proc.pid, args.popup_class, args.timeout_s)
             if popup is not None:
+                if args.popup_delay_ms > 0:
+                    time.sleep(args.popup_delay_ms / 1000.0)
                 stem, ext = os.path.splitext(args.out)
                 popup_out = f"{stem}-popup{ext}"
                 pw, ph, pok = capture_settled(popup, popup_out)
                 print(f"CAPTURED {popup_out} {pw}x{ph} printwindow={pok} dpi={awareness}")
+                if args.popup_wheel:
+                    user32 = ctypes.windll.user32
+                    rect = wt.RECT()
+                    if user32.GetWindowRect(popup, ctypes.byref(rect)):
+                        wheel_x = (rect.left + rect.right) // 2
+                        wheel_y = (rect.top + rect.bottom) // 2
+                    else:
+                        wheel_x, wheel_y = 0, 0
+                    wheel_lparam = ((wheel_y & 0xFFFF) << 16) | (wheel_x & 0xFFFF)
+                    for _ in range(abs(args.popup_wheel)):
+                        delta = 120 if args.popup_wheel > 0 else -120
+                        user32.PostMessageW(popup, 0x020A, (delta & 0xFFFF) << 16,
+                                            wheel_lparam)  # WM_MOUSEWHEEL
+                        time.sleep(0.04)
+                    time.sleep(0.3)
+                    scrolled_out = f"{stem}-popup-scrolled{ext}"
+                    pw2, ph2, pok2 = capture_settled(popup, scrolled_out)
+                    print(f"CAPTURED {scrolled_out} {pw2}x{ph2} printwindow={pok2} "
+                          f"wheel={args.popup_wheel}")
+                if args.close_popup:
+                    user32 = ctypes.windll.user32
+                    user32.PostMessageW(popup, 0x0010, 0, 0)  # WM_CLOSE
+                    deadline = time.time() + 4.0
+                    while time.time() < deadline and user32.IsWindow(popup):
+                        time.sleep(0.05)
+                    print(f"POPUP CLOSED closed={not user32.IsWindow(popup)}")
             else:
                 print(f"POPUP NOT FOUND class~={args.popup_class}")
     finally:

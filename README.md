@@ -3,15 +3,37 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.2.0`（GUI 美化 + 真实多语言高亮/引用感知版）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.3.0`（体积治理 + 真实折叠 + 可配置快捷键 + UI/UX 重构版）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）、`VULN/ADV/RTASK/CR-NPIDE-004`（五次）· `...-005`（六次）
-- 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [SBOM.md](SBOM.md)）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）、`VULN/ADV/RTASK/CR-NPIDE-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）
+- 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [docs/SBOM.md](docs/SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
 ---
 
-## 0.0 v1.1.0 GUI 美化要点（Win11 Fluent Craft × 极简轻量 IDE 锐度）
+## 0.0 v1.3.0 体积治理与交互重构要点（八次审查整改）
+
+- **体积回落约 71%**：程序由 `21,030 KB` 降至 **`6,165.5 KB`（standalone）/ `6,186.5 KB`（portable）**（≤ `6,500 KB` 门禁）。做法是把 17 门
+  Tree-sitter 语法的大型解析表从 `.rdata` 移入 `.bss`，构建期用文档化 Windows Compression API（MSZIP）
+  压缩后内嵌，运行期**首次使用某语言时一次性解压进堆块**（最慢 C# `8.6 ms`，预算 30 ms），字节级还原，
+  解析/高亮/折叠/索引行为零差异；单 EXE 零外部 DLL，PE 加固（CFG/ASLR/DEP/`/GS`）全 PASS。
+- **真实代码折叠**：`DocumentAnalyzer` 为全部 17 门语法（含词法降级语种）产出折叠区间，编辑器行号槽
+  出现展开/收起箭头，左键真实折叠隐藏代码块并在行末显示 `⋯ N 行` 摘要，光标移动自动绕行。
+- **可配置快捷键**：`帮助 → 键盘快捷方式` 打开自绘 ANSI-104 键盘图：按修饰过滤、点键帽筛选命令、
+  双击录制新组合键、冲突提示“替换/保留”、`Backspace` 解绑、一键恢复默认；绑定持久化到 `config.json`
+  并以稳定命令 ID 编解码，重启后仍生效（`Alt+F12`/`Alt+←`/`Alt+→` 等原先硬编码热键已纳入统一表）。
+- **设置页字体真下拉**：DirectWrite 枚举本机等宽字体（推荐 8 款置顶 + 其余系统等宽 + 自定义字族），
+  点击在控件下方真实弹出可选列表，选中即时应用并落盘。
+- **多标签栏重构**：溢出时右侧常驻 `<`/`>`/`v` 控制区（不再误拖窗口、不再压字/穿透），`maxScroll`
+  完整、滚轮步进 72 DIP、新建/切页自动滚入，`v` 打开“全部标签”下拉一键直达。
+- 附带修复：`Ctrl+.` Quick Fix 首击吞失、设置页开启时分割线/标签拖拽卡死、主题背景/行槽/光标 alpha
+  兜底、构建预设切换落盘、`,` 触发参数签名、`->` 成员补全、`Alt+←/→` 导航栈、Snippet 多占位存活、
+  注释/字符串内同名符号不再误高亮、Windows 多语言 LSP 探测与协议时序。
+
+> 验收截图见 `docs/screenshots/v130-*.png`；整改记录见 `docs/REMEDIATION-REPORT.md` §12，
+> 验收矩阵见 `docs/ACCEPTANCE.md` §1.7（`RAC-51`–`60`）。
+
+## 0.1 v1.1.0 GUI 美化要点（历史里程碑）
 
 - **视觉系统**：Theme v2 四级表面色阶（base/raised/elevated/overlay）+ 内高光描边 + 焦点环 + L1/L2/L3
   信任徽章色；内置 5 套原创主题（Notepad Light / IDE Dark / Soft Slate Dark / Warm Paper Light /
@@ -45,9 +67,10 @@
 | [docs/BUILD-PERF.md](docs/BUILD-PERF.md) | 零 `vcvars` 缓存直注 vs 传统基线对比实测 |
 | [docs/LSP-VERIFICATION.md](docs/LSP-VERIFICATION.md) | mock LSP 协议/熔断/进程清理端到端验证 |
 
-![深色主题与 C++ 语法高亮（集成中期截图）](docs/screenshots/ui-smoke-01.png)
+![深色主题与多语言语法高亮](docs/screenshots/v130-demo-cs.png)
 
-> 上图为集成中期实机截图（深色主题、自绘标签/面包屑、C++ 语法高亮、状态栏）。此后修复了信任横幅/状态栏矩形计算缺陷；最终视觉走查截图待宿主桌面空闲时补拍。
+> v1.3.0 实机截图（Soft Slate Dark 主题、自绘标签/面包屑、C# 语法高亮、可折叠行号槽、状态栏）。
+> 像素级校验（`tools/check_highlight_colors.py`）与全部视觉证据见 `docs/ACCEPTANCE.md` §1.7。
 
 ---
 
@@ -56,9 +79,9 @@
 | 支柱 | 能力 |
 |---|---|
 | **Notepad 行为基线** | 多标签、毫秒级冷启动、多编码/换行符无损探测、100 MB 大文件秒开、未保存草稿会话恢复、DWM Mica、PerMonitorV2 HiDPI、完整中文 IME 组字 |
-| **代码高亮与面包屑** | Tree-sitter 增量语法高亮（C / C++ / Lua / JSON+C / Markdown / CMake / PowerShell 内置，另含轻量词法降级语言）、彩虹括号、折叠、双段面包屑（路径 + AST 符号作用域）与弹出快跳 |
+| **代码高亮、折叠与面包屑** | 17 门 MIT Tree-sitter 增量语法高亮（C/C++/Lua/JSON/CMake/Markdown/PowerShell/Batch + Python/Go/C#/Bash/Rust/JS/TS/YAML/TOML）与 22 套声明式规则补齐 Shell/SQL/HTML/XML/CSS/Java/INI/Makefile/Dockerfile；真实可点击代码折叠（`⋯ N 行` 摘要、光标绕行）、彩虹括号、双段面包屑（路径 + AST 符号作用域）与弹出快跳 |
 | **自动纠错与补全** | Tree-sitter `ERROR`/`MISSING` 实时语法诊断、L0 安全微纠错（智能括号闭合/缩进）、L1 Quick Fix（缺分号/缺 `end`/JSON 修复，全部可单步撤销）、本地 `< 30 ms` 补全 + Snippet、LSP 语义补全合并 |
-| **上下文关联** | 受控项目根嗅探（≤ 5 层、Symlink 环路熔断）、`#include`/`require` 自动关联主机标准库与 SDK、后台轻量符号索引（`F12` 定义/引用/大纲/全局符号） |
+| **上下文关联** | 受控项目根嗅探（≤ 5 层、Symlink 环路熔断）、`#include`/`require` 自动关联主机标准库与 SDK、后台轻量符号索引（`F12` 定义/引用/大纲/全局符号）、编辑区同名符号读写高亮/悬停卡/签名/CodeLens/Peek/Ctrl+Click；**全部快捷键可在 `帮助 → 键盘快捷方式` 中自定义并持久化** |
 | **编译器嗅探与构建** | 多源并发探测 MSVC（`vswhere`+SDK）、Clang/LLVM、MinGW-w64/GCC、Lua 工具链、CMake/Ninja/MSBuild 及多语言运行时；工具链快照缓存 + 内存环境块直注（跳过 `vcvars`）、零 Shell `CreateProcessW` + Job Object 隔离、并行编译、错误行点击跳转、F7 编译 / F5 编译运行 |
 | **渐进式双态** | 单文件极简 Notepad 态 ⇄ 工作区轻量 IDE 态平滑展开，状态栏与侧栏按需出现 |
 | **安全与隐私** | 100% 离线零遥测、`asInvoker` 标准用户、工作区零信任（Workspace Trust）、编译器三级路径信任（L1/L2/L3）、零全局环境变量与注册表写入 |
@@ -74,7 +97,9 @@
 | Windows | 10 1903+ / 11 x64 | 当前 CI 基线 Windows 11 `10.0.26200` |
 | Visual Studio | 2026（MSVC 14.51+，含 Windows SDK 10.0.26100） | 亦兼容 VS 2022（MSVC 14.3x） |
 | CMake | ≥ 3.24（VS 内置 4.3.1 已实测） | `CMakePresets.json` 锁定 |
-| 其它 | 无 | 全部依赖已 vendor 于 `third_party/`，**断网可构建** |
+| Python | 3.8+（仅构建期） | v1.3.0 起用于生成解析表压缩负载（`tools/gen_grammar_*.py`，只用标准库）；`-DNPIDE_PYTHON=<path>` 可显式指定，`-DNPIDE_GRAMMAR_COMPRESS=OFF` 可退回直出模式 |
+| 系统 API | Windows 8+ 自带 `Cabinet.dll` | 运行期首次解压解析表使用文档化 Compression API（MSZIP）；系统组件，不随包分发、不新增 DLL |
+| 其它 | 无 | 全部依赖已 vendor 于 `third_party/`，**断网可构建**（Python 除外） |
 
 ### 2.2 一键构建与测试
 
@@ -99,9 +124,14 @@ ctest --test-dir build/debug -C Debug --output-on-failure
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
 
-最终一轮测试结果（2026-11-23，v1.0.3）：Debug / Release / ASan 三配置 **8 个测试目标全部通过**，
-合计 **319 个测试用例、约 170 万条断言**（PieceTable 随机一致性对照占 96.7 万条），含 14.1 万轮
-ASan 模糊压测、真实 `lua-language-server` 联调与 7 组端到端/性能基准。Release 构建 `/W4` 零警告。
+最终一轮测试结果（2026-11-25，v1.3.0）：Debug / Release / ASan 三配置 **10 个测试目标全部通过**
+（新增 `npide_test_tables`：17 门语法压缩表解压/解析正确性/首次使用延迟），合计**约 450 个测试用例、
+约 180 万条断言**（PieceTable 随机一致性对照占 96.7 万条），含 14 万轮 ASan 模糊压测与端到端/性能基准。
+Release 构建 `/W4` 零警告。详细数字见 `docs/ACCEPTANCE.md` §5（以该表为准）。
+
+> **体积门禁**：发布产物 `NotePadLiteIDE.exe` 必须 ≤ `6,500 KB`（`SIZE-R8-01`）。该门禁同时由
+> `tests/ui/ui_binary_size_test.cpp`（Release 断言）、`tools/package.ps1`（打包前后双校验）与
+> `tools/verify_all.sh` 强制执行。实测 v1.3.0：standalone `6,165.5 KB` / portable `6,186.5 KB`。
 
 ### 2.3 双形态打包（Q-05 / `NPIDE_STANDALONE_EMBED_ONLY`）
 
@@ -118,7 +148,8 @@ powershell -ExecutionPolicy Bypass -File tools/package.ps1
 
 `tools/package.ps1` 通过 `vswhere.exe` 动态定位 Visual Studio 生成器、`cmake.exe` 与 `dumpbin.exe`，
 输出 `dist/`：两个独立目录与 zip、`SHA256SUMS.txt`、`PACKAGING-SUMMARY.txt`、
-`PE-HARDENING-REPORT-{standalone,portable}.txt`（系统 DLL 白名单过滤 + `/loadconfig` 校验 `/GS` 与 CFG）。
+`PE-HARDENING-REPORT-{standalone,portable}.txt`（系统 DLL 白名单过滤 + `/loadconfig` 校验 `/GS` 与 CFG）、
+`SIZE-AND-CLEANLINESS-REPORT.txt`（双包 EXE ≤ 6,500 KB 门禁 + 解压目录零 `userdata/`/日志残留）。
 
 清理开发中间产物（构建树/日志/下载缓存/测试残留）可用：
 
@@ -132,7 +163,7 @@ powershell -ExecutionPolicy Bypass -File tools/clean_workspace.ps1 -KeepBuild
 NotePad-LiteIDE/
 ├── CMakeLists.txt / CMakePresets.json
 ├── cmake/                  # 依赖锁定、语法查询嵌入、安全编译策略、架构边界检查
-├── third_party/            # 离线 vendor（tree-sitter + 8 语法、json、Catch2、PCRE2）
+├── third_party/            # 离线 vendor（tree-sitter + 17 语法、json、Catch2、PCRE2）
 ├── resources/              # app.manifest（asInvoker/PerMonitorV2）、app.rc、原创图标、主题
 ├── src/
 │   ├── core/               # 零 UI 依赖：UTF 编解码、PieceTable、编码探测、配置、会话
@@ -140,10 +171,11 @@ NotePad-LiteIDE/
 │   ├── intelligence/       # Tree-sitter、诊断、微纠错/QuickFix、补全、上下文、符号索引、LSP
 │   ├── toolchain/          # 多源嗅探、快照缓存、环境直注、零 Shell 构建、输出解析
 │   ├── security/           # Workspace Trust、L1/L2/L3 信任、路径护栏、脱敏日志、熔断阈值
+│   ├── grammar_rt/         # v1.3.0：内嵌解析表懒解压运行时（Windows Compression API）
 │   ├── platform/           # Win32 封装：原子写盘、文件监听、JobObject 进程、IMM32、DPI
 │   ├── ui/                 # 仅此处允许 D2D/DWrite/DWM：主窗、标签、视口、面包屑、面板
 │   └── app/                # wWinMain、命令行、单实例 IPC、服务装配
-└── tests/                  # unit / security(SV 对抗) / fuzz / bench
+└── tests/                  # unit / ui / tables(压缩表) / security(SV 对抗) / fuzz / bench
 ```
 
 > **架构铁律（NFR-09）**：`core/editor/intelligence/toolchain/security` 物理禁止引用 `ui/`、`d2d1.h`、`dwrite.h` 或窗口句柄创建代码；该规则由 `cmake/BoundaryCheck.cmake` 在 configure 阶段强制校验，单元测试工程不链接 Direct2D。
@@ -165,6 +197,8 @@ NotePadLiteIDE.exe [选项] [文件|目录|文件:行:列 ...]
   --portable         强制便携模式（数据写入 exe 同级 userdata/）
   --smoke <ms>       [自检] 建窗渲染指定毫秒后退出
   --benchmark        [自检] 无窗口性能基准，输出启动/内存指标
+  --open-settings / --open-shortcuts / --open-panel <p> / --open-find / --open-toolchain
+                     [截图/调试] 启动后自动打开对应界面
   -v, --version      版本信息
   -h, --help         帮助
 ```
@@ -181,7 +215,13 @@ NotePadLiteIDE.exe [选项] [文件|目录|文件:行:列 ...]
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 | `Ctrl+Shift+O` | 当前文件大纲 |
 | `Ctrl+滚轮` / `Ctrl++` / `Ctrl+-` | 缩放 | `Ctrl+T` | 工作区符号快搜 |
 | `Ctrl+Shift+F` | 工作区全局搜索 | `F11` | 专注模式（隐藏辅助栏） |
-| `Ctrl+B` | 展开/收起侧栏 | `Ctrl+Shift+S` | 工具链面板 |
+| `Ctrl+B` | 展开/收起侧栏 | `Ctrl+Shift+B` | 显示/隐藏面包屑 |
+| `Alt+F12` | 预览定义（Peek） | `Alt+←` / `Alt+→` | 导航后退 / 前进 |
+| `Ctrl+H` / `Ctrl+.` | 替换 / Quick Fix | `F10` | 键盘打开菜单栏 |
+
+> v1.3.0 起快捷键**可自定义**：`帮助 → 键盘快捷方式` 打开键盘图，点键帽筛选、双击命令录制新组合键
+> （`Backspace` 解绑、`Esc` 取消），冲突时可选“替换原绑定”或“保留”，支持一键恢复默认；改动即时生效
+> 并写入 `config.json`（`keybindings` 稳定命令 ID 映射），重启后保留。
 
 ### 3.3 双态布局
 
@@ -226,6 +266,7 @@ tests/unit/        Catch2 单元测试（core/editor/intelligence/toolchain/secu
 tests/security/    安全对抗矩阵 SV-01 ~ SV-14（伪造编译器、注入文件名、Junction 环路、环境零污染…）
 tests/fuzz/        解析器/编码/大文件抗 DoS 压测（ASan 构建）
 tests/bench/       启动/内存/100MB 大文件/高亮/补全/构建直注对比 vcvars 基准
+tests/tables/      v1.3.0：17 门语法压缩解析表解压正确性与首次使用延迟（RAC-51）
 ```
 
 ```bash
@@ -233,11 +274,25 @@ ctest --test-dir build/debug -C Debug --output-on-failure   # 全量
 ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 ```
 
-验收矩阵（`AC-01`~`AC-16`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
+验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-60`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
 
 ---
 
-## 5.1 v1.2.0 多语言与引用感知能力
+## 5.1 v1.3.0 体积治理、折叠、可配置快捷键与 UI/UX 重构
+
+- **零功能损失体积压缩（`SR-17`）**：17 门语法的解析表在构建期由专用 dumper 以 `sizeof` 字节级
+  序列化、MSZIP 压缩、回读校验后内嵌；运行期首次使用该语言时一次性解压进堆块（最慢 C# `8.6 ms`），
+  并对每门语法断言“解析无 ERROR/MISSING + 根节点类型正确”。EXE `21,030 KB → 6,165.5/6,186.5 KB`。
+- **真实折叠（`BR-60`）**：`DocumentAnalyzer` 对全部语种产出折叠区间；行号槽箭头、点击折叠、`⋯ N 行`
+  摘要芯片、可见行映射与光标绕行全部落地。
+- **可配置快捷键（`BR-59`）**：稳定命令 ID + `keybindings` 持久化 + ANSI-104 交互键盘图（筛选/录制/
+  冲突/解绑/恢复默认），`Alt+F12`/`Alt+←`/`Alt+→` 等原硬编码热键纳入统一表。
+- **字体真下拉（`BR-57`）**、**多标签溢出重构（`BR-58`）**、**词法/嗅探/引用/LSP 收口（`BR-61`–`66`、
+  `SR-18`）** 详见 `docs/REMEDIATION-REPORT.md` §12。
+- `tools/capture_v130_matrix.sh` 生成 30+ 张截图，对全部代码截图执行像素色彩断言，并强制校验
+  字体下拉/全部标签下拉/快捷键映射弹层/折叠前后差异/设置 4 子页互异等交互证据。
+
+## 5.2 v1.2.0 多语言与引用感知能力（沿用）
 
 - **17+ 语言真实语法高亮**：9 门 MIT Tree-sitter（Python/Go/C#/Bash/Rust/JavaScript/TypeScript/YAML/TOML）
   与 22 套声明式 `resources/syntaxes/*.syntax.json` 规则（Shell/SQL/HTML/XML/CSS/Java/INI/Makefile/
@@ -252,9 +307,12 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 - 上述能力的像素级验收由 `tools/capture_v120_matrix.sh` + `tools/check_highlight_colors.py` 强制执行
   （全灰截图 0 个同色 run，必定 FAIL），杜绝“文件大小通过、实际全灰”的假验收。
 
-## 6 已知限制（v1.2.0）
+## 6 已知限制（v1.3.0）
 
 - P2 能力（多光标、Minimap、i18n 词表）不在 v1.0 范围内，见需求单第 11 节与 `W8`。
+- **解析表懒解压的内存行为**：每种语言首次打开时把其解析表解压进一个堆块（最大 C# 约 7 MB）并常驻，
+  **未使用的语言不占内存**——空载私有内存实测 30.3 MB（v1.2.0 为 31.5–34.5 MB），同时打开多种重型
+  语言时进程内存随语言数增加。详见 `docs/ARCHITECTURE.md` §14.1。
 - **渲染与内存**：产品默认使用 **HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、
   私有内存 29–31 MB），并实现「首帧后空闲工作集修剪 + 按需懒加载」以满足 `NFR-01`（启动 < 150 ms、
   空载工作集 < 30 MB）。**真 Mica**（DirectComposition 透明合成）已实现但作为显式 opt-in：设置环境变量
@@ -272,3 +330,9 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 - 代码调试器、插件市场、云端同步按需求单“明确不做”范围不提供。
 - 非 Tree-sitter 语言的折叠/大纲/引用为启发式词法兜底（多行签名、宏内声明可能漏识别）；
   Python/Go/C#/JS/TS/Lua 的真实语义能力依赖宿主是否安装对应 LSP server（不随产品分发）。
+- **LSP 服务端形态**：本机未安装 pyright/pylsp/gopls/csharp-ls 等真实服务端，v1.3.0 的探测顺序、
+  `args` 保真、握手时序与语义令牌能力由 mock + 单测覆盖，**未做真实会话联调**；npm 安装的
+  `*.cmd` shim 通过解析其 node 入口以 `node.exe` 直接拉起（不经 `cmd.exe`，遵守 RED-05），
+  解析失败时给出可诊断提示而不降级到不安全路径。
+- **快捷键热重载**：`config.json` 中 `keybindings` 在启动与快捷键对话框保存后生效；
+  运行中手工编辑 config.json 后需重启（或重新打开对话框保存）才能应用。

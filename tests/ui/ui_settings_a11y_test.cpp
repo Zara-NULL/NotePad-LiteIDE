@@ -301,17 +301,45 @@ TEST_CASE("SettingsTab font dropdown never loses a custom font family",
     (void)ClickLeft(fixture.tab(), CenterOf(UiWidgetKit::switchBox(micaRow)));
     CHECK(fixture.tab().settingsForTest().editor.fontFamily == "My Custom Coding Font");
 
-    // Cycling through the dropdown must keep the custom family in the list and
-    // eventually return to it (never a permanent overwrite / empty value).
+    // v1.3.0 BR-57: a mouse click on the dropdown now asks the host for the real
+    // enumerated popup (it must never blind-cycle the family), and the request
+    // carries the DirectWrite model with the custom family pinned to the top.
+    SettingsTab::Delegate delegate;
+    int dropdownRequests = 0;
+    RectF requestedAnchor{};
+    std::vector<std::string> requestedChoices;
+    std::string requestedCurrent;
+    delegate.onRequestFontDropdown = [&](RectF anchor, const std::vector<std::string>& choices,
+                                         const std::string& current) {
+        ++dropdownRequests;
+        requestedAnchor = anchor;
+        requestedChoices = choices;
+        requestedCurrent = current;
+    };
+    fixture.tab().setDelegate(std::move(delegate));
     NavigateTo(fixture, area, 1 /*Editor*/);
     RectF fontRow{};
     REQUIRE(fixture.tab().hitRectForTest(402 /*ActionFontDropdown*/, &fontRow));
     CHECK_FALSE(fontRow.empty());
+    CHECK(ClickLeft(fixture.tab(), CenterOf(fontRow)));
+    CHECK(dropdownRequests == 1);
+    CHECK(requestedCurrent == "My Custom Coding Font");
+    CHECK_FALSE(requestedAnchor.empty());
+    REQUIRE_FALSE(requestedChoices.empty());
+    // The custom family is pinned as the first selectable entry (never dropped).
+    CHECK(requestedChoices.front() == "My Custom Coding Font");
+    CHECK(fixture.tab().settingsForTest().editor.fontFamily == "My Custom Coding Font");
+
+    // The keyboard Left/Right fallback still walks the same model and always
+    // returns to the remembered custom family (accessibility must not regress).
+    // The model size depends on the machine's installed monospace fonts, so
+    // walk one full cycle plus margin.
     bool returnedToCustom = false;
-    for (int click = 0; click < 12; ++click) {
-        CHECK(ClickLeft(fixture.tab(), CenterOf(fontRow)));
+    const int walkSteps = static_cast<int>(requestedChoices.size()) + 4;
+    for (int press = 0; press < walkSteps; ++press) {
+        CHECK(fixture.tab().onKeyDown(VK_RIGHT));
         const std::string current = fixture.tab().settingsForTest().editor.fontFamily;
-        INFO("click " << click << " fontFamily=" << current);
+        INFO("press " << press << " fontFamily=" << current);
         CHECK_FALSE(current.empty());
         if (current == "My Custom Coding Font") {
             returnedToCustom = true;

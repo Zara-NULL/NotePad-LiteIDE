@@ -331,10 +331,22 @@ std::size_t scanVerbatimString(std::string_view text, std::size_t quote) {
     return text.size();
 }
 
-// C# raw string literal """...""" (any indentation/content, may span lines).
+// C# raw string literal """...""" (3+ quotes, content may span lines). The
+// opening run length is the delimiter length; a matching closing run of the same
+// length terminates it, with a 3-quote fallback for the degenerate
+// `""""""`-style empty literal (HL-R8-04 / BR-63).
 std::size_t scanRawString(std::string_view text, std::size_t quote) {
-    const std::size_t close = text.find("\"\"\"", quote + 3);
-    return close == std::string_view::npos ? text.size() : close + 3;
+    std::size_t opening = 0;
+    while (quote + opening < text.size() && text[quote + opening] == '"') ++opening;
+    if (opening < 3) opening = 3;
+    const std::size_t searchFrom = quote + opening;
+    for (std::size_t delimiter = opening; delimiter >= 3; --delimiter) {
+        const std::string closeToken(delimiter, '"');
+        const std::size_t close = text.find(closeToken, searchFrom);
+        if (close != std::string_view::npos) return close + delimiter;
+        if (delimiter == 3) break;
+    }
+    return text.size();
 }
 
 // Generic quoted literal: backslash escapes, optionally allowing newlines
@@ -457,7 +469,12 @@ void highlightMarkdown(std::string_view text, std::size_t firstLine, std::size_t
                        std::vector<StyledSpan>& out) {
     std::size_t line = 0;
     std::size_t lineStart = 0;
+    // Document-level fence state: it must be tracked from line 0 even when the
+    // viewport starts after the opening fence, otherwise scrolling past the
+    // first line of a long code block loses the "inside fence" colour
+    // (HL-R8-04 / BR-63). `fenceChar` distinguishes ``` from ~~~ fences.
     bool fenced = false;
+    char fenceChar = '\0';
     std::size_t i = 0;
     while (i <= text.size()) {
         const std::size_t lineEnd = text.find('\n', i);
@@ -465,17 +482,32 @@ void highlightMarkdown(std::string_view text, std::size_t firstLine, std::size_t
         const std::string_view lineText = text.substr(i, end - i);
         std::size_t contentStart = 0;
         while (contentStart < lineText.size() && isSpace(lineText[contentStart])) ++contentStart;
-        if (line >= firstLine && line <= lastLine) {
-            const std::string_view trimmed = lineText.substr(contentStart);
-            const std::size_t absoluteLineStart = lineStart;
-            if (trimmed.size() >= 3 && (trimmed.substr(0, 3) == "```" || trimmed.substr(0, 3) == "~~~")) {
-                emitSpan(out, text, absoluteLineStart + contentStart, absoluteLineStart + lineText.size(),
-                         line, contentStart, StyleId::Punctuation, firstLine, lastLine);
-                fenced = !fenced;
-            } else if (fenced) {
+        const std::string_view trimmed = lineText.substr(contentStart);
+        const bool isFenceLine =
+            trimmed.size() >= 3 && ((trimmed.substr(0, 3) == "```") || (trimmed.substr(0, 3) == "~~~"));
+        const bool inRange = line >= firstLine && line <= lastLine;
+        const std::size_t absoluteLineStart = lineStart;
+        if (isFenceLine) {
+            if (inRange) {
+                emitSpan(out, text, absoluteLineStart + contentStart,
+                         absoluteLineStart + lineText.size(), line, contentStart,
+                         StyleId::Punctuation, firstLine, lastLine);
+            }
+            const char marker = trimmed[0];
+            if (!fenced) {
+                fenced = true;
+                fenceChar = marker;
+            } else if (fenceChar == marker) {
+                fenced = false;
+                fenceChar = '\0';
+            }
+        } else if (fenced) {
+            if (inRange) {
                 emitSpan(out, text, absoluteLineStart, absoluteLineStart + lineText.size(), line, 0,
                          StyleId::String, firstLine, lastLine);
-            } else if (!trimmed.empty() && trimmed.front() == '#') {
+            }
+        } else if (inRange) {
+            if (!trimmed.empty() && trimmed.front() == '#') {
                 std::size_t hashes = 0;
                 while (hashes < trimmed.size() && trimmed[hashes] == '#') ++hashes;
                 if (hashes <= 6 && (hashes == trimmed.size() || trimmed[hashes] == ' ')) {
@@ -561,20 +593,16 @@ std::vector<StyledSpan> HighlightMapper::lexicalLine(std::string_view line, Lang
     return lexicalHighlights(line, language, 0, 0);
 }
 
-std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text, LanguageId language,
-                                                           Size firstLine, Size lastLine) {
+// Core lexical scanner (never routes to the rule engine, so it is safe for the
+// rule engine to use it as its multi-line overlay without recursion).
+namespace {
+
+std::vector<StyledSpan> scanLexicalText(std::string_view text, LanguageId language, Size firstLine,
+                                        Size lastLine) {
     std::vector<StyledSpan> out;
     const LexerTraits traits = traitsFor(language);
     if (text.empty()) return out;
     if (firstLine > lastLine) return out;
-    // Languages without a Tree-sitter grammar may still have declarative rules
-    // (resources/syntaxes/<id>.syntax.json) - route them to the rule engine.
-    // This must run before the Family::None early return so purely declarative
-    // languages (SQL/HTML/XML/INI/Makefile/Dockerfile) are not dropped.
-    if (!TsEngine::grammarAvailable(language) && SyntaxRuleEngine::hasRules(language)) {
-        const Size lineCount = lastLine >= firstLine ? lastLine - firstLine + 1 : 0;
-        return SyntaxRuleEngine::instance().highlight(text, language, firstLine, lineCount);
-    }
     if (traits.family == Family::None) return out;
     if (traits.family == Family::Markdown) {
         highlightMarkdown(text, firstLine, lastLine, out);
@@ -643,8 +671,39 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                 continue;
             }
         }
-        if (traits.family == Family::Lua && c == '-' && i + 1 < text.size() && text[i + 1] == '-' &&
-            !(i + 2 < text.size() && text[i + 2] == '[')) {
+        if (traits.family == Family::Lua && c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            // Lua long comment: `--` + `[` + N '=' + `[` ... `]` + N '=' + `]`.
+            // The equal-sign count must be paired exactly: `--[=[ ... ]=]` closes
+            // on `]=]`; a bare `--[foo` is a normal line comment (HL-R8-04 / BR-63).
+            std::size_t equals = 0;
+            std::size_t open = i + 2;
+            bool longComment = false;
+            if (open < text.size() && text[open] == '[') {
+                ++open;
+                while (open < text.size() && text[open] == '=') {
+                    ++equals;
+                    ++open;
+                }
+                longComment = open < text.size() && text[open] == '[';
+                if (longComment) ++open;
+            }
+            if (longComment) {
+                std::string closeToken = "]";
+                closeToken.append(equals, '=');
+                closeToken.push_back(']');
+                const std::size_t close = text.find(closeToken, open);
+                const std::size_t end =
+                    close == std::string_view::npos ? text.size() : close + closeToken.size();
+                emitSpan(out, text, i, end, line, i - lineStart, StyleId::Comment, firstLine, lastLine);
+                for (std::size_t k = i; k < end; ++k) {
+                    if (text[k] == '\n') {
+                        ++line;
+                        lineStart = k + 1;
+                    }
+                }
+                i = end;
+                continue;
+            }
             scanLineCommentToEol(i);
             continue;
         }
@@ -663,21 +722,6 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
         }
         if (traits.blockAngle && c == '<' && i + 1 < text.size() && text[i + 1] == '#') {
             const std::size_t close = text.find("#>", i + 2);
-            const std::size_t end = close == std::string_view::npos ? text.size() : close + 2;
-            emitSpan(out, text, i, end, line, i - lineStart, StyleId::Comment, firstLine, lastLine);
-            for (std::size_t k = i; k < end; ++k) {
-                if (text[k] == '\n') {
-                    ++line;
-                    lineStart = k + 1;
-                }
-            }
-            i = end;
-            continue;
-        }
-        if (traits.family == Family::Lua && c == '-' && i + 2 < text.size() && text[i + 1] == '-' &&
-            text[i + 2] == '[') {
-            // --[[ ... ]] block comment
-            const std::size_t close = text.find("]]", i + 3);
             const std::size_t end = close == std::string_view::npos ? text.size() : close + 2;
             emitSpan(out, text, i, end, line, i - lineStart, StyleId::Comment, firstLine, lastLine);
             for (std::size_t k = i; k < end; ++k) {
@@ -737,30 +781,31 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                 consume(scanVerbatimString(text, i + 1), StyleId::String);
                 continue;
             }
-            if (i + 1 < text.size() && text[i] == '$' && text[i + 1] == '"' &&
-                !(i + 3 < text.size() && text[i + 2] == '"' && text[i + 3] == '"')) {
-                consume(scanQuoted(text, i + 1, false), StyleId::String);
-                continue;
-            }
-            if (i + 3 < text.size() && text[i] == '"' && text[i + 1] == '"' && text[i + 2] == '"') {
-                consume(scanRawString(text, i), StyleId::String);
-                continue;
-            }
-            // $"..." / $@"..." / @$"..." / $"""...""" with multiple '$' sigils.
+            // `$...` interpolated / raw strings. Dollar-sigil count is arbitrary
+            // (`$"""..."""`, `$$"""..."""`) and the raw delimiter may be 3+ quotes:
+            // this must run before the generic quoted scanner (HL-R8-04 / BR-63).
             std::size_t dollars = 0;
             while (i + dollars < text.size() && text[i + dollars] == '$') ++dollars;
-            if (dollars > 0 && i + dollars < text.size()) {
-                const std::size_t afterDollars = i + dollars;
-                if (afterDollars + 2 < text.size() && text[afterDollars] == '@' &&
-                    text[afterDollars + 1] == '"') {
-                    consume(scanVerbatimString(text, afterDollars + 1), StyleId::String);
+            if (dollars > 0) {
+                std::size_t quoteIndex = i + dollars;
+                if (quoteIndex < text.size() && text[quoteIndex] == '@') ++quoteIndex;
+                if (quoteIndex < text.size() && text[quoteIndex] == '"') {
+                    std::size_t run = 0;
+                    while (quoteIndex + run < text.size() && text[quoteIndex + run] == '"') ++run;
+                    if (run >= 3) {
+                        consume(scanRawString(text, quoteIndex), StyleId::String);
+                    } else {
+                        consume(scanQuoted(text, quoteIndex, false), StyleId::String);
+                    }
                     continue;
                 }
-                if (afterDollars + 2 < text.size() && text[afterDollars] == '"' &&
-                    text[afterDollars + 1] == '"' && text[afterDollars + 2] == '"') {
-                    consume(scanRawString(text, afterDollars), StyleId::String);
-                    continue;
-                }
+            }
+            // Plain raw string: the `i + 2 < size` bound recognises a literal that
+            // ends the document with exactly three quotes (the old `i + 3 < size`
+            // missed the last character, HL-R8-04).
+            if (i + 2 < text.size() && text[i] == '"' && text[i + 1] == '"' && text[i + 2] == '"') {
+                consume(scanRawString(text, i), StyleId::String);
+                continue;
             }
         }
         // Python string prefixes (r/f/b/u, rf/fr/br) before the quote.
@@ -1028,6 +1073,30 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
         ++i;
     }
     return out;
+}
+
+}  // namespace
+
+std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text, LanguageId language,
+                                                           Size firstLine, Size lastLine) {
+    // Languages without a Tree-sitter grammar may still have declarative rules
+    // (resources/syntaxes/<id>.syntax.json) - route them to the rule engine.
+    // Shell keeps its Tree-sitter grammar for the main path but its lexical
+    // fallback (degraded/large files, viewport base layer) must also honour
+    // ${VAR} / $(cmd) / heredocs, so it is routed to the rule engine as well
+    // (HL-R8-04 / BR-63).
+    if (SyntaxRuleEngine::hasRules(language) &&
+        (!TsEngine::grammarAvailable(language) || language == LanguageId::Shell)) {
+        const Size lineCount = lastLine >= firstLine ? lastLine - firstLine + 1 : 0;
+        return SyntaxRuleEngine::instance().highlight(text, language, firstLine, lineCount);
+    }
+    return scanLexicalText(text, language, firstLine, lastLine);
+}
+
+std::vector<StyledSpan> HighlightMapper::lexicalHighlightsNoRules(std::string_view text,
+                                                                  LanguageId language, Size firstLine,
+                                                                  Size lastLine) {
+    return scanLexicalText(text, language, firstLine, lastLine);
 }
 
 }  // namespace npide

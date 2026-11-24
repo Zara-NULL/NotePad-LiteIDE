@@ -20,6 +20,8 @@ benchmark.txt
 layout-debug.txt
 
 # test fixture residue (created by test runs in the repo root)
+/npide-build-preset-roundtrip/
+/npide-test-corekeybindings/
 /lua_project/
 /project/
 /rust_project/
@@ -36,3 +38,7 @@ __pycache__/
 /*.obj
 /*.pdb
 /*.ilk
+
+# regression evidence logs under docs/evidence are deliverables (not scratch)
+!docs/evidence/*.log
+!docs/evidence/archive/*.log

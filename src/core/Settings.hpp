@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace npide {
@@ -65,6 +66,14 @@ struct AppSettings {
     float panelHeight = 220.0f;
     bool overlayScrollbars = true;
     bool experimentalMica = false;
+
+    // v1.3.0 (BR-59 / UX-R8-03): user keyboard-shortcut overrides persisted in
+    // config.json as the "keybindings" object: stable command ID -> canonical
+    // chord text (e.g. "editor.toggle_word_wrap": "Alt+Z", "editor.redo":
+    // "Ctrl+Shift+Z"). An empty value is an explicit unbind. The core layer is
+    // UI independent: it only stores strings, CommandController validates and
+    // applies them (NFR-09).
+    std::unordered_map<std::string, std::string> keybindings;
 
     static AppSettings FromConfig(const ConfigStore& config);
     void SaveTo(ConfigStore& config) const;

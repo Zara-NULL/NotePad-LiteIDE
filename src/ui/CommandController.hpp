@@ -7,7 +7,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +58,11 @@ enum class Command : std::uint16_t {
     PreviousTab,
     GoToDefinition,
     FindReferences,
+    // v1.3.0 BR-59: previously hard-coded in MainWindow::onKeyDown; now first
+    // class, user-rebindable commands.
+    PeekDefinition,
+    NavigateBack,
+    NavigateForward,
     Outline,
     WorkspaceSymbol,
     QuickFix,
@@ -134,6 +141,53 @@ public:
     void clearShortcuts();
 
     static const wchar_t* DisplayName(Command command);
+
+    // ---- v1.3.0 (BR-59 / RAC-54) configurable shortcut system -------------
+    // Stable persisted command IDs: Command::None -> "" (never persisted),
+    // every other enumerator has a permanent, human readable ID such as
+    // "editor.toggle_word_wrap" or "navigation.peek_definition". Unknown IDs
+    // map back to Command::None.
+    static std::string CommandId(Command command);
+    static Command CommandFromId(std::string_view id);
+
+    // Canonical chord text with normalised modifier order (Ctrl, Shift, Alt)
+    // and a stable key spelling, e.g. "Ctrl+Shift+Alt+F12", "Ctrl+.",
+    // "Alt+\u2190". FormatChord returns "" for an empty chord; ParseChord
+    // accepts the same canonical form (case-insensitive, any modifier order,
+    // optional spaces) plus common aliases ("Escape", "Left", "PageUp", ...).
+    // ParseChord(\"\") and modifier-only text return std::nullopt.
+    static std::string FormatChord(const KeyChord& chord);
+    static std::optional<KeyChord> ParseChord(std::string_view text);
+    // True for chords owned by Windows and therefore never rebindable:
+    // Alt+F4 / Alt+Space / Alt+Tab / Alt+Esc / Alt+PrintScreen, the Win keys,
+    // the F10 menu-bar key, Ctrl+Alt+Delete and Ctrl+Shift+Esc.
+    static bool IsReservedChord(const KeyChord& chord);
+
+    // Rebinds `command` to exactly one chord after removing its previous
+    // entries. Returns false (and leaves the table untouched) for an empty or
+    // OS reserved chord and for a chord that already belongs to another
+    // command; use findConflict() first for the interactive replace flow.
+    bool setShortcut(Command command, KeyChord chord);
+    // Removes every binding of `command`; returns true when one existed.
+    bool removeShortcut(Command command);
+    // First OTHER command bound to `chord` (Command::None when free).
+    Command findConflict(const KeyChord& chord, Command exclude = Command::None) const;
+    // Applies persisted overrides on top of the current table. Entries:
+    //   * known command ID + parsable chord -> rebind (a conflicting owner is
+    //     unbound first so the persisted state always wins),
+    //   * known command ID + empty value       -> remove the command binding,
+    //   * malformed / unknown IDs and reserved chords are ignored.
+    void installOverrides(const std::unordered_map<std::string, std::string>& overrides);
+    // Inverse of installOverrides(): only the commands whose current chords
+    // differ from the built-in defaults are emitted ("" = explicitly unbound),
+    // so the persisted config stays a minimal diff.
+    std::unordered_map<std::string, std::string> exportOverrides() const;
+    // Drops every override / user binding and reinstalls the built-in table.
+    void restoreDefaultShortcuts();
+    // Snapshot of the live table, sorted by command id (menu / dialog model).
+    std::vector<ShortcutEntry> allShortcuts() const;
+    // The built-in table (independent of the live state).
+    static std::vector<ShortcutEntry> defaultShortcuts();
 
 private:
     std::unordered_map<Command, std::function<void()>> handlers_;

@@ -39,128 +39,10 @@ bool isAllUpper(std::string_view word) {
     return sawLetter;
 }
 
-// Blanks out comments and string literals (same byte length, newlines kept) so
-// the identifier scan never suggests words from comments, strings or #include
-// paths and never mistakes them for references (XREF-R7-02 / T2.3).
-std::string sanitizeForCompletion(std::string_view text, LanguageId language) {
-    const bool slashLine = language != LanguageId::Python && language != LanguageId::Yaml &&
-                           language != LanguageId::Toml && language != LanguageId::CMake &&
-                           language != LanguageId::Markdown && language != LanguageId::Batch &&
-                           language != LanguageId::Lua && language != LanguageId::PlainText;
-    const bool cBlock = slashLine;
-    const bool hashLine = language == LanguageId::Python || language == LanguageId::Yaml ||
-                          language == LanguageId::Toml || language == LanguageId::CMake ||
-                          language == LanguageId::Markdown || language == LanguageId::PowerShell ||
-                          language == LanguageId::Shell;
-    const bool luaComments = language == LanguageId::Lua;
-    const bool backtickLiterals = language == LanguageId::JavaScript || language == LanguageId::TypeScript ||
-                                  language == LanguageId::Go;
-    const bool tripleStrings = language == LanguageId::Python || language == LanguageId::Toml ||
-                               language == LanguageId::CSharp;
-    std::string sanitized(text);
-    const auto blank = [&sanitized](std::size_t start, std::size_t end) {
-        const std::size_t limit = std::min(end, sanitized.size());
-        for (std::size_t i = start; i < limit; ++i) {
-            if (sanitized[i] != '\n' && sanitized[i] != '\r') sanitized[i] = ' ';
-        }
-    };
-    const auto singleLine = [&text](std::size_t start, char quote) {
-        std::size_t i = start + 1;
-        while (i < text.size()) {
-            if (text[i] == '\\' && i + 1 < text.size()) {
-                i += 2;
-                continue;
-            }
-            if (text[i] == quote) return i + 1;
-            if (text[i] == '\n') return i;
-            ++i;
-        }
-        return text.size();
-    };
-    const auto tripleLine = [&text](std::size_t start, char quote) {
-        std::size_t i = start + 3;
-        while (i + 2 < text.size()) {
-            if (text[i] == '\\' && i + 1 < text.size()) {
-                i += 2;
-                continue;
-            }
-            if (text[i] == quote && text[i + 1] == quote && text[i + 2] == quote) return i + 3;
-            ++i;
-        }
-        return text.size();
-    };
-    std::size_t i = 0;
-    while (i < text.size()) {
-        const char c = text[i];
-        if (luaComments && c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
-            if (i + 2 < text.size() && text[i + 2] == '[') {
-                const std::size_t close = text.find("]]", i + 3);
-                const std::size_t end = close == std::string_view::npos ? text.size() : close + 2;
-                blank(i, end);
-                i = end;
-            } else {
-                const std::size_t eol = text.find('\n', i);
-                const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
-                blank(i, end);
-                i = end;
-            }
-            continue;
-        }
-        if (slashLine && c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
-            const std::size_t eol = text.find('\n', i);
-            const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
-            blank(i, end);
-            i = end;
-            continue;
-        }
-        if (cBlock && c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
-            const std::size_t close = text.find("*/", i + 2);
-            const std::size_t end = close == std::string_view::npos ? text.size() : close + 2;
-            blank(i, end);
-            i = end;
-            continue;
-        }
-        if (hashLine && c == '#') {
-            const std::size_t eol = text.find('\n', i);
-            const std::size_t end = eol == std::string_view::npos ? text.size() : eol;
-            blank(i, end);
-            i = end;
-            continue;
-        }
-        if ((c == '"' || c == '\'') && tripleStrings && i + 2 < text.size() && text[i + 1] == c &&
-            text[i + 2] == c) {
-            const std::size_t end = tripleLine(i, c);
-            blank(i, end);
-            i = end;
-            continue;
-        }
-        if (c == '"' || c == '\'') {
-            const std::size_t end = singleLine(i, c);
-            blank(i, end);
-            i = end;
-            continue;
-        }
-        if (c == '`' && backtickLiterals) {
-            std::size_t j = i + 1;
-            while (j < text.size()) {
-                if (text[j] == '\\' && j + 1 < text.size()) {
-                    j += 2;
-                    continue;
-                }
-                if (text[j] == '`') {
-                    ++j;
-                    break;
-                }
-                ++j;
-            }
-            blank(i, j);
-            i = j;
-            continue;
-        }
-        ++i;
-    }
-    return sanitized;
-}
+// T2.7 / BR-65: the comment/string guard is shared with the workspace symbol
+// index (BlankCommentsAndStrings) so both the completion scan and the reference
+// scan use identical per-language rules (Lua `--[foo`, Shell `#` vs `//`,
+// SQL/HTML/XML/INI/Makefile/Dockerfile comments, C# raw/interpolated strings).
 
 // True when the caret sits directly after `.` / `->` / `::` / `:` (member or
 // qualified access) and returns the receiver identifier before it.
@@ -353,7 +235,7 @@ std::vector<CompletionItem> CompletionEngine::complete(std::string_view text, La
     {
         std::unordered_map<std::string, int> counts;
         counts.reserve(512);
-        const std::string sanitized = sanitizeForCompletion(text, language);
+        const std::string sanitized = BlankCommentsAndStrings(text, language);
         const Size caret = std::min(caretOffset, text.size());
         const Size caretWordStart = caret >= prefix.size() ? caret - prefix.size() : 0;
         Size i = 0;

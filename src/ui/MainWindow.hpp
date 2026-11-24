@@ -53,11 +53,13 @@ class TextDocument;
 class DocumentAnalyzer;
 class AutoFixEngine;
 class DiagnosticBus;
+class ConfigStore;
 }  // namespace npide
 
 namespace npide::ui {
 
 class SettingsTab;
+class ShortcutMapDialog;
 
 class MainWindow {
 public:
@@ -80,6 +82,26 @@ public:
     // the product default (v1.1.1).
     static bool ShouldRequestComposition(bool experimentalMica,
                                          const wchar_t* rendererEnvOverride);
+
+    // v1.3.0 (BR-59/UX-R8-03): opens the interactive keyboard-shortcut map.
+    // Public because the Help menu handler lives in MainWindowCommands.cpp; the
+    // body is implemented in MainWindowShortcutWiring.cpp.
+    void openShortcutMapDialog();
+
+    // ---- v1.3.0 BR-67 / UI-R8-02: build preset state + persistence --------
+    // The Settings-tab preset callback (setDelegate in initializeSubsystems)
+    // performs exactly the same state transition + persist step as the
+    // Command::BuildDebugPreset / Command::BuildReleasePreset handlers.
+    struct BuildPresetState {
+        bool debug = true;
+        std::string customFlags;
+    };
+    static BuildPresetState ResolveBuildPreset(bool debug, const std::string& defaultFlags);
+    // Writes/reads "build.debugPreset" + "build.customFlags" through the shared
+    // ConfigStore (see MainWindow::saveSettings / initialize); used by the
+    // Settings-tab preset callback so the choice survives a restart.
+    static void PersistBuildPreset(ConfigStore& config, const BuildPresetState& state);
+    static BuildPresetState LoadBuildPreset(const ConfigStore& config);
 
 private:
     struct TabState {
@@ -153,6 +175,9 @@ private:
     void updateSplitterHover(PointF point);
     void persistLayoutSizes();
     void onTimer(UINT_PTR timerId);
+    // v1.3.0 (BR-59/UX-R8-03): configurable keyboard bindings.
+    // Defined in MainWindowShortcutWiring.cpp (owned by the shortcut-map task).
+    void applyKeybindingOverrides();
     // 0 = window focused, 1 = still focused; 0.65 = unfocused (WM_ACTIVATE).
     float windowFocusDim() const { return animClock_.value(0); }
     void onSettingChange();
@@ -212,6 +237,11 @@ private:
     // ---- commands / menus --------------------------------------------------
     void buildMenus();
     void bindCommands();
+    // v1.3.0 BR-59: binds the commands that were hard-coded Alt+F12/Alt+Left/
+    // Alt+Right branches in onKeyDown before the configurable shortcut table.
+    // (bindCommands() itself lives in MainWindowCommands.cpp, owned elsewhere;
+    // this companion is called immediately after it.)
+    void bindNavigationCommands();
     void updateCommandStates();
     void executeCommand(Command command);
     void openMenuBarMenu(int index,
@@ -382,6 +412,12 @@ private:
     UINT showThemedMenu(std::vector<ThemedMenuItem> items, POINT screenAnchor, bool above,
                         ThemedPopupMenu::OpenTrigger trigger =
                             ThemedPopupMenu::OpenTrigger::Keyboard);
+    // v1.3.0 BR-57: Settings-tab font dropdown -> real themed popup under the
+    // control; selecting an entry hot-applies + persists the editor font.
+    void showFontFamilyMenu(RectF anchor, const std::vector<std::string>& choices,
+                            const std::string& current);
+    // v1.3.0 BR-58: the tab strip "v" button -> full open-tab list popup.
+    void showAllTabsMenu(RectF anchor);
     // v1.1.0 U4.3: hover tooltip target for the current mouse position (tab full
     // path, breadcrumb symbol/ellipsis, status-bar segment detail + toolchain).
     void updateTooltip(PointF point);
@@ -424,6 +460,8 @@ private:
     AnimationClock animClock_;
     ThemedPopupMenu themedPopup_;
     std::unique_ptr<SettingsTab> settingsTab_;
+    // v1.3.0 (BR-59/UX-R8-03): lazily created interactive shortcut map window.
+    std::unique_ptr<ShortcutMapDialog> shortcutDialog_;
     bool settingsVisible_ = false;
     WindowChrome chrome_;
     D2DContext d2d_;

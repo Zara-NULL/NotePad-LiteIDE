@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -338,6 +339,179 @@ std::string_view TrimLeadingSpaces(std::string_view text) {
     return text;
 }
 
+bool IsAsciiSpace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+
+// Last path component of an interpreter path ("/usr/local/bin/python3" ->
+// "python3"). Both separators are accepted because shebangs are also written on
+// Windows (Git Bash / WSL paths).
+std::string_view BaseNameOf(std::string_view path) noexcept {
+    while (!path.empty() && (path.front() == '"' || path.front() == '\'')) path.remove_prefix(1);
+    while (!path.empty() && (path.back() == '"' || path.back() == '\'')) path.remove_suffix(1);
+    const std::size_t slash = path.find_last_of("/\\");
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+// "python", "python2", "python3", "python3.11" - never "python-config" or an
+// unrelated path containing "python".
+bool IsPythonInterpreter(std::string_view base) noexcept {
+    constexpr std::string_view kPrefix = "python";
+    if (base.size() < kPrefix.size() || base.substr(0, kPrefix.size()) != kPrefix) return false;
+    for (std::size_t i = kPrefix.size(); i < base.size(); ++i) {
+        if (!IsAsciiDigit(base[i]) && base[i] != '.') return false;
+    }
+    return true;
+}
+
+// Parses a `#!` shebang line into the interpreter basename and maps it to the
+// language. `env` is unwrapped (`env -S python3`, `env VAR=1 bash`, ...) and only
+// the exact program basename is matched so a path that merely contains "sh"
+// (e.g. `/usr/local/share/tools/python3`) can never be misread as Shell
+// (HL-R8-02 / R8-56).
+LanguageId LanguageFromShebang(std::string_view firstLine) {
+    std::string_view rest = firstLine.substr(2);
+    std::string_view tokens[16];
+    std::size_t tokenCount = 0;
+    std::size_t cursor = 0;
+    while (cursor < rest.size() && tokenCount < std::size(tokens)) {
+        while (cursor < rest.size() && IsAsciiSpace(rest[cursor])) ++cursor;
+        if (cursor >= rest.size()) break;
+        const std::size_t start = cursor;
+        while (cursor < rest.size() && !IsAsciiSpace(rest[cursor])) ++cursor;
+        tokens[tokenCount++] = rest.substr(start, cursor - start);
+    }
+    if (tokenCount == 0) return LanguageId::PlainText;
+
+    std::size_t command = 0;
+    if (BaseNameOf(tokens[0]) == "env") {
+        std::size_t index = 1;
+        bool splitString = false;
+        while (index < tokenCount) {
+            const std::string_view token = tokens[index];
+            if (token == "-S" || token == "--split-string") {
+                splitString = true;
+                ++index;
+                break;
+            }
+            if (token == "-u" || token == "--unset") {
+                index += 2;  // option + its argument
+                continue;
+            }
+            if (token.size() > 1 && token.front() == '-') {
+                ++index;  // other env flags
+                continue;
+            }
+            // VAR=value assignments (not absolute paths) come before the command.
+            if (token.find('=') != std::string_view::npos && !token.empty() &&
+                token.front() != '/' && token.front() != '.') {
+                ++index;
+                continue;
+            }
+            break;
+        }
+        if (index >= tokenCount) return LanguageId::PlainText;
+        command = index;
+        if (splitString) {
+            // `env -S "python3 -u"` keeps the whole command string in one token:
+            // the interpreter is its first whitespace-separated word.
+            std::string_view token = tokens[command];
+            while (!token.empty() && (token.front() == '"' || token.front() == '\'')) {
+                token.remove_prefix(1);
+            }
+            const std::size_t space = token.find_first_of(" \t");
+            if (space != std::string_view::npos) token = token.substr(0, space);
+            if (token.empty()) return LanguageId::PlainText;
+            const std::string_view base = BaseNameOf(token);
+            if (base == "bash" || base == "sh" || base == "zsh" || base == "fish" || base == "ksh" ||
+                base == "dash" || base == "ash") {
+                return LanguageId::Shell;
+            }
+            if (IsPythonInterpreter(base)) return LanguageId::Python;
+            if (base == "pwsh" || base == "powershell") return LanguageId::PowerShell;
+            if (base == "node" || base == "nodejs" || base == "deno" || base == "bun") {
+                return LanguageId::JavaScript;
+            }
+            return LanguageId::PlainText;
+        }
+    }
+
+    const std::string_view base = BaseNameOf(tokens[command]);
+    if (base == "bash" || base == "sh" || base == "zsh" || base == "fish" || base == "ksh" ||
+        base == "dash" || base == "ash") {
+        return LanguageId::Shell;
+    }
+    if (IsPythonInterpreter(base)) return LanguageId::Python;
+    if (base == "pwsh" || base == "powershell") return LanguageId::PowerShell;
+    if (base == "node" || base == "nodejs" || base == "deno" || base == "bun") {
+        return LanguageId::JavaScript;
+    }
+    return LanguageId::PlainText;
+}
+
+// True when the target part of a make rule line is plausible (`all`, `build/obj`,
+// `.PHONY`, ...) and is not a variable assignment or a URL-looking token.
+bool LooksLikeMakeTarget(std::string_view line) {
+    if (line.empty() || line.front() == '\t') return false;
+    if (line.front() == '#' || line.front() == ' ') return false;
+    // Make variable assignments (`CC = gcc`, `CFLAGS := -O2`) are not rules.
+    const std::size_t colon = line.find(':');
+    if (colon == std::string_view::npos) return false;
+    if (colon == 0) return false;
+    const char next = colon + 1 < line.size() ? line[colon + 1] : '\0';
+    if (next != '\0' && next != ':' && !IsAsciiSpace(next)) return false;
+    for (std::size_t i = 0; i < colon; ++i) {
+        const char c = line[i];
+        if (c == '=' || c == '#' || c == ';' || c == '"' || c == '\'') return false;
+        if (IsAsciiSpace(c)) return false;  // Make targets never contain spaces.
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsAsciiDigit(c) || c == '_' ||
+              c == '-' || c == '.' || c == '/' || c == '%' || c == '$' || c == '(' || c == ')' ||
+              c == '*' || c == '?' || c == '[' || c == ']' || c == '~' || c == '+')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A genuine Makefile needs at least one rule (target line) followed by a
+// tab-indented recipe line. Plain `key: value` text, HTTP headers and YAML
+// mappings never satisfy that, so they no longer get misclassified (HL-R8-02).
+bool LooksLikeMakefile(std::string_view prefix) {
+    bool sawTarget = false;
+    std::size_t lineStart = 0;
+    while (lineStart <= prefix.size()) {
+        std::size_t lineEnd = prefix.find('\n', lineStart);
+        if (lineEnd == std::string_view::npos) lineEnd = prefix.size();
+        std::string_view line = prefix.substr(lineStart, lineEnd - lineStart);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (!line.empty() && line.front() == '\t') {
+            if (sawTarget) return true;  // rule + recipe
+        } else if (LooksLikeMakeTarget(line) || line.rfind("include ", 0) == 0 ||
+                   line.rfind("include\t", 0) == 0) {
+            sawTarget = true;
+        }
+        if (lineEnd >= prefix.size()) break;
+        lineStart = lineEnd + 1;
+    }
+    return false;
+}
+
+// `[1,2,3]`, `["a", "b"]` / `[ ]` are JSON arrays, not INI sections.
+bool LooksLikeIniSection(std::string_view line) {
+    if (line.size() <= 2 || line.front() != '[' || line.back() != ']') return false;
+    const std::string_view body = line.substr(1, line.size() - 2);
+    if (body.empty()) return false;
+    for (const char c : body) {
+        if (c == ',' || c == '"' || c == '\'' || c == '{' || c == '}' || c == ':' || c == '=' ||
+            IsAsciiSpace(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 LanguageId LanguageFromContent(std::string_view prefix) {
@@ -349,50 +523,24 @@ LanguageId LanguageFromContent(std::string_view prefix) {
     const std::string_view first = FirstLineOf(prefix);
     const std::string_view trimmed = TrimLeadingSpaces(first);
     if (trimmed.rfind("#!", 0) == 0) {
-        if (ContainsIgnoreCase(first, "bash") || ContainsIgnoreCase(first, "zsh") ||
-            ContainsIgnoreCase(first, "ksh") || ContainsIgnoreCase(first, "fish") ||
-            ContainsIgnoreCase(first, "sh")) {
-            return LanguageId::Shell;
-        }
-        if (ContainsIgnoreCase(first, "python")) return LanguageId::Python;
-        if (ContainsIgnoreCase(first, "node") || ContainsIgnoreCase(first, "deno") ||
-            ContainsIgnoreCase(first, "bun")) {
-            return LanguageId::JavaScript;
-        }
-        return LanguageId::PlainText;
+        return LanguageFromShebang(trimmed);
     }
     if (trimmed.rfind("<?xml", 0) == 0) return LanguageId::Xml;
     if (ContainsIgnoreCase(trimmed.substr(0, 15), "doctype html") || trimmed.rfind("<html", 0) == 0 ||
         ContainsIgnoreCase(trimmed.substr(0, 6), "<html")) {
         return LanguageId::Html;
     }
-    if (trimmed.size() > 2 && trimmed.front() == '[' && trimmed.back() == ']' &&
-        trimmed.find(' ') == std::string_view::npos) {
+    if (LooksLikeIniSection(trimmed)) {
         return LanguageId::Ini;
     }
     for (const char* instruction : {"FROM ", "RUN ", "COPY ", "ADD ", "ENTRYPOINT ", "CMD ", "WORKDIR ",
                                     "ENV ", "ARG ", "EXPOSE ", "VOLUME ", "USER ", "LABEL "}) {
         if (trimmed.rfind(instruction, 0) == 0) return LanguageId::Dockerfile;
     }
-    if (!trimmed.empty() && trimmed.back() == ':' && trimmed.find(' ') == std::string_view::npos) {
-        return LanguageId::Makefile;
-    }
-    // `target: prerequisites` (e.g. "all: build") is Makefile syntax.
-    const std::size_t colon = trimmed.find(':');
-    if (colon != std::string_view::npos && colon + 1 < trimmed.size() &&
-        (trimmed[colon + 1] == ' ' || trimmed[colon + 1] == '\t')) {
-        bool targetOnly = colon > 0;
-        for (std::size_t i = 0; i < colon; ++i) {
-            const char c = trimmed[i];
-            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                  c == '_' || c == '-' || c == '.' || c == '/' || c == '%')) {
-                targetOnly = false;
-                break;
-            }
-        }
-        if (targetOnly) return LanguageId::Makefile;
-    }
-    if (!first.empty() && first.front() == '\t') return LanguageId::Makefile;
+    // Makefile detection looks at the whole 4 KB prefix: only a real rule
+    // (target line) followed by a tab-indented recipe counts. Neither a lone
+    // `key: value` nor a tab-indented first line is enough any more.
+    if (LooksLikeMakefile(prefix)) return LanguageId::Makefile;
     return LanguageId::PlainText;
 }
 

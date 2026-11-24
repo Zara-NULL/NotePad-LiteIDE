@@ -37,6 +37,9 @@ struct CommandLineOptions {
     std::string openPanel;                   // --open-panel output|problems|search
     bool openToolchain = false;              // --open-toolchain
     bool openFind = false;                   // --open-find
+    // v1.3.0 (BR-59 / RAC-54): screenshot/interaction aid that opens the
+    // interactive keyboard-shortcut map once the main window is ready.
+    bool openShortcuts = false;              // --open-shortcuts
     bool imeSelfTest = false;                // --ime-self-test (headless IME probe)
     bool selfTestSingleInstance = false;     // --self-test-single-instance
     int smokeMilliseconds = 1500;

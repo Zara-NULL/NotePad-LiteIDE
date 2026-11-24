@@ -202,12 +202,18 @@ public:
     // Bumped whenever the active token set changes (components may drop caches).
     std::uint64_t generation() const { return generation_; }
 
+    // v1.3.0 BR-67 / UI-R8-02: applies the minimum-alpha visibility floor to an
+    // external theme token set (surfaces, code canvas, gutter text, caret and
+    // syntax colours). Public so the regression suite can verify the guard
+    // without loading a JSON skin; loadThemeFile()/initialize() call it on every
+    // merged external theme before it can become active.
+    static void clampThemeVisibility(Theme* theme);
+
 private:
     void rebuildActive();
     void applyCodeTokens(CodeThemeTokens* target, const CodeThemeTokens& source) const;
     const Theme* findTheme(std::string_view name) const;
     bool loadThemeDirectory(const std::filesystem::path& directory, std::string* error);
-    static void clampThemeVisibility(Theme* theme);
     static void ensureThemeContrast(Theme* theme);
 
     Theme light_ = MakeNotepadLightTheme();
