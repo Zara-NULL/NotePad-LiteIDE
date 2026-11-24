@@ -873,6 +873,314 @@ void BreadcrumbTracker::buildFolds(const TsEngine& engine, const TsTree& tree, s
                        impl_->folds.end());
 }
 
+void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language, bool includeFolds) {
+    reset();
+    impl_->language = language;
+    impl_->built = true;
+    if (language == LanguageId::PlainText || text.empty()) return;
+
+    // Line table (start byte + raw length) shared by all fallback scanners.
+    std::vector<Size> lineStart;
+    std::vector<Size> lineLength;
+    lineStart.push_back(0);
+    for (Size i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n') {
+            lineLength.push_back(i - lineStart.back());
+            lineStart.push_back(i + 1);
+        }
+    }
+    lineLength.push_back(text.size() - lineStart.back());
+    const std::uint32_t lastRow = static_cast<std::uint32_t>(lineStart.size() - 1);
+    const auto lineAt = [&](std::uint32_t row) {
+        return text.substr(lineStart[row], lineLength[row]);
+    };
+    const auto setSpan = [&](Scope& scope, std::uint32_t startRow, std::uint32_t endRow) {
+        scope.startRow = startRow;
+        scope.endRow = endRow;
+        scope.startByte = lineStart[startRow];
+        scope.endByte = std::min<Size>(text.size(), lineStart[endRow] + lineLength[endRow]);
+    };
+    const auto pushScope = [&](std::string kind, std::string label, std::uint32_t startRow,
+                               std::int32_t parent) -> std::int32_t {
+        Scope scope;
+        scope.kind = std::move(kind);
+        scope.label = std::move(label);
+        scope.parent = parent;
+        setSpan(scope, startRow, startRow);
+        impl_->scopes.push_back(std::move(scope));
+        return static_cast<std::int32_t>(impl_->scopes.size()) - 1;
+    };
+    const auto finishFolds = [&]() {
+        if (!includeFolds) return;
+        for (const Scope& scope : impl_->scopes) {
+            if (scope.endRow > scope.startRow) {
+                impl_->folds.push_back(FoldRegion{scope.startRow, scope.endRow});
+            }
+        }
+        std::stable_sort(impl_->folds.begin(), impl_->folds.end(), [](const FoldRegion& a, const FoldRegion& b) {
+            if (a.startLine != b.startLine) return a.startLine < b.startLine;
+            return a.endLine < b.endLine;
+        });
+        impl_->folds.erase(std::unique(impl_->folds.begin(), impl_->folds.end(),
+                                       [](const FoldRegion& a, const FoldRegion& b) {
+                                           return a.startLine == b.startLine && a.endLine == b.endLine;
+                                       }),
+                           impl_->folds.end());
+        impl_->foldsBuilt = true;
+    };
+    const auto isIdentStartAt = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    const auto isIdentAt = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    const auto nextWord = [&](std::string_view line, std::size_t& cursor) -> std::string_view {
+        while (cursor < line.size() && !isIdentStartAt(line[cursor])) ++cursor;
+        const std::size_t start = cursor;
+        while (cursor < line.size() && isIdentAt(line[cursor])) ++cursor;
+        return line.substr(start, cursor - start);
+    };
+
+    if (language == LanguageId::Yaml || language == LanguageId::Toml) {
+        std::vector<std::uint32_t> sectionRows;
+        std::vector<std::int32_t> sectionIndices;
+        for (std::uint32_t row = 0; row <= lastRow; ++row) {
+            const std::string_view line = trimView(lineAt(row));
+            if (line.empty() || line.front() == '#') continue;
+            if (language == LanguageId::Toml && line.front() == '[') {
+                const std::size_t close = line.find(']');
+                const std::string label =
+                    trimmedCopy(line.substr(1, close == std::string_view::npos ? line.size() - 1 : close - 1));
+                if (!label.empty()) {
+                    sectionRows.push_back(row);
+                    sectionIndices.push_back(pushScope("module", label, row, -1));
+                }
+                continue;
+            }
+            if (language == LanguageId::Yaml && line.size() > 1 && line.front() != '-') {
+                const std::size_t colon = line.find(':');
+                if (colon != std::string_view::npos && colon > 0 &&
+                    (colon + 1 == line.size() || line[colon + 1] == ' ' || line[colon + 1] == '\t')) {
+                    const std::string label = trimmedCopy(line.substr(0, colon));
+                    if (!label.empty()) {
+                        sectionRows.push_back(row);
+                        sectionIndices.push_back(pushScope("module", label, row, -1));
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0; i < sectionIndices.size(); ++i) {
+            const std::uint32_t endRow =
+                i + 1 < sectionRows.size() ? (sectionRows[i + 1] > 0 ? sectionRows[i + 1] - 1 : 0) : lastRow;
+            setSpan(impl_->scopes[static_cast<std::size_t>(sectionIndices[i])], sectionRows[i], endRow);
+        }
+        finishFolds();
+        return;
+    }
+
+    if (language == LanguageId::Python) {
+        struct IndentFrame {
+            Size indent = 0;
+            std::int32_t scope = -1;
+        };
+        std::vector<IndentFrame> stack;
+        for (std::uint32_t row = 0; row <= lastRow; ++row) {
+            const std::string_view line = lineAt(row);
+            Size indent = 0;
+            while (indent < line.size() && (line[indent] == ' ' || line[indent] == '\t')) ++indent;
+            const std::string_view body = trimView(line.substr(indent));
+            if (body.empty() || body.front() == '#') continue;
+            while (!stack.empty() && stack.back().indent >= indent) {
+                Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
+                setSpan(scope, scope.startRow, row > 0 ? row - 1 : 0);
+                stack.pop_back();
+            }
+            std::string_view kind;
+            std::size_t cursor = 0;
+            const std::string_view first = nextWord(body, cursor);
+            if (first == "async") {
+                cursor = 0;
+                (void)nextWord(body, cursor);
+                const std::string_view second = nextWord(body, cursor);
+                if (second == "def") kind = "function";
+            } else if (first == "def") {
+                kind = "function";
+            } else if (first == "class") {
+                kind = "class";
+            }
+            if (kind.empty()) continue;
+            const std::string_view name = nextWord(body, cursor);
+            if (name.empty()) continue;
+            const std::int32_t parent = stack.empty() ? -1 : stack.back().scope;
+            const std::int32_t index = pushScope(std::string(kind), std::string(name), row, parent);
+            stack.push_back(IndentFrame{indent, index});
+        }
+        while (!stack.empty()) {
+            Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
+            setSpan(scope, scope.startRow, lastRow);
+            stack.pop_back();
+        }
+        finishFolds();
+        return;
+    }
+
+    // Brace languages (C#/Rust/Go/JS/TS and any C-family lexical fallback).
+    const auto kindForKeyword = [](std::string_view word) -> const char* {
+        if (word == "namespace") return "namespace";
+        if (word == "class") return "class";
+        if (word == "struct") return "struct";
+        if (word == "interface") return "interface";
+        if (word == "record") return "class";
+        if (word == "enum") return "enum";
+        if (word == "type") return "type";
+        if (word == "trait") return "type";
+        if (word == "impl") return "type";
+        if (word == "mod") return "module";
+        if (word == "fn") return "function";
+        if (word == "func") return "function";
+        if (word == "function") return "function";
+        if (word == "def") return "function";
+        if (word == "delegate") return "function";
+        return nullptr;
+    };
+    const auto modifierWord = [](std::string_view word) {
+        return word == "public" || word == "private" || word == "protected" || word == "internal" ||
+               word == "static" || word == "sealed" || word == "abstract" || word == "partial" ||
+               word == "virtual" || word == "override" || word == "async" || word == "unsafe" ||
+               word == "extern" || word == "readonly" || word == "const" || word == "new" ||
+               word == "required" || word == "file" || word == "export" || word == "default" ||
+               word == "declare" || word == "pub" || word == "mut";
+    };
+    const auto controlWord = [](std::string_view word) {
+        return word == "if" || word == "for" || word == "foreach" || word == "while" || word == "switch" ||
+               word == "catch" || word == "using" || word == "lock" || word == "return" || word == "new" ||
+               word == "throw" || word == "else" || word == "do" || word == "fixed" || word == "checked" ||
+               word == "unchecked" || word == "match" || word == "when";
+    };
+    const auto braceDelta = [](std::string_view line) {
+        int delta = 0;
+        char quote = '\0';
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (quote != '\0') {
+                if (c == '\\' && i + 1 < line.size()) {
+                    ++i;
+                } else if (c == quote) {
+                    quote = '\0';
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'' || c == '`') {
+                quote = c;
+                continue;
+            }
+            if (c == '/' && i + 1 < line.size() && line[i + 1] == '/') break;
+            if (c == '{') ++delta;
+            if (c == '}') --delta;
+        }
+        return delta;
+    };
+
+    struct BraceFrame {
+        std::int32_t scope = -1;
+        int depth = 0;
+        bool opened = false;
+    };
+    std::vector<BraceFrame> stack;
+    int depth = 0;
+    std::int32_t fileNamespace = -1;
+    for (std::uint32_t row = 0; row <= lastRow; ++row) {
+        const std::string_view raw = lineAt(row);
+        std::size_t indent = 0;
+        while (indent < raw.size() && (raw[indent] == ' ' || raw[indent] == '\t')) ++indent;
+        const std::string_view line = trimView(raw.substr(indent));
+        std::string_view label;
+        const char* kind = nullptr;
+        bool fileScopedNamespace = false;
+        if (!line.empty() && line.front() != '/' && line.front() != '*' && line.front() != '#') {
+            std::vector<std::string_view> words;
+            const std::size_t lineLen = line.size();
+            for (std::size_t c = 0; c < lineLen;) {
+                if (!isIdentStartAt(line[c])) {
+                    ++c;
+                    continue;
+                }
+                const std::size_t start = c;
+                while (c < lineLen && isIdentAt(line[c])) ++c;
+                words.push_back(line.substr(start, c - start));
+            }
+            std::size_t wordIndex = 0;
+            while (wordIndex < words.size() && modifierWord(words[wordIndex])) ++wordIndex;
+            if (wordIndex < words.size()) {
+                const char* keyword = kindForKeyword(words[wordIndex]);
+                if (keyword != nullptr && wordIndex + 1 < words.size()) {
+                    kind = keyword;
+                    label = words[wordIndex + 1];
+                    if (words[wordIndex] == "namespace" && line.find('{') == std::string_view::npos &&
+                        line.find(';') != std::string_view::npos) {
+                        fileScopedNamespace = true;
+                    }
+                    // C# file-scoped namespace: take the dotted name (NoteIDE.Demo).
+                    if (words[wordIndex] == "namespace") {
+                        const std::size_t keywordPos = line.find("namespace");
+                        if (keywordPos != std::string_view::npos) {
+                            std::size_t end = keywordPos + 9;
+                            while (end < line.size() && (isIdentAt(line[end]) || line[end] == '.')) ++end;
+                            const std::string_view dotted = trimView(line.substr(keywordPos + 9, end - keywordPos - 9));
+                            if (!dotted.empty()) label = dotted;
+                        }
+                    }
+                } else if (!controlWord(words[0]) && line.find('(') != std::string_view::npos &&
+                           (line.back() != ';' || line.find('{') != std::string_view::npos)) {
+                    // Method/function: word immediately before '(' (handles
+                    // "public static async Task<int> CountAsync(...)").
+                    const std::size_t paren = line.find('(');
+                    if (paren != std::string_view::npos) {
+                        std::size_t end = paren;
+                        while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t')) --end;
+                        std::size_t start = end;
+                        while (start > 0 && isIdentAt(line[start - 1])) --start;
+                        if (start < end) {
+                            const std::string_view name = line.substr(start, end - start);
+                            if (!controlWord(name) && name.size() > 1) {
+                                kind = "function";
+                                label = name;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (kind != nullptr && !label.empty()) {
+            const std::int32_t parent = !stack.empty() ? stack.back().scope
+                                                       : (fileNamespace >= 0 ? fileNamespace : -1);
+            const std::int32_t index = pushScope(kind, std::string(label), row, parent);
+            if (fileScopedNamespace) {
+                fileNamespace = index;
+                Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+                setSpan(scope, row, lastRow);
+            } else {
+                stack.push_back(BraceFrame{index, depth});
+            }
+        }
+        depth += braceDelta(line);
+        for (BraceFrame& frame : stack) {
+            if (depth > frame.depth) frame.opened = true;
+        }
+        while (!stack.empty() && stack.back().opened && depth <= stack.back().depth) {
+            Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
+            setSpan(scope, scope.startRow, row > 0 ? row - 1 : 0);
+            stack.pop_back();
+        }
+    }
+    while (!stack.empty()) {
+        Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
+        setSpan(scope, scope.startRow, lastRow);
+        stack.pop_back();
+    }
+    finishFolds();
+}
+
 void BreadcrumbTracker::buildJson(std::string_view text, LanguageId language) {
     reset();
     impl_->language = language;

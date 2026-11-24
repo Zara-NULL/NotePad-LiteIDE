@@ -1,0 +1,40 @@
+WROTE _logs/theme_export/notepad-light.code.json (1108 bytes)
+WROTE _logs/theme_export/ide-dark.code.json (1108 bytes)
+WROTE _logs/theme_export/soft-slate-dark.code.json (1108 bytes)
+WROTE _logs/theme_export/warm-paper-light.code.json (1108 bytes)
+WROTE _logs/theme_export/high-contrast.code.json (1108 bytes)
+
+=== CODE CANVAS CONTRAST REPORT (runtime, min over 23 syntax tokens) ===
+Notepad Light    canvas=#FFFFFF minSyntax= 4.59:1 (type) target>=4.5 PASS editorFg=17.22:1 gutterFg= 5.27:1
+IDE Dark         canvas=#1E1E1E minSyntax= 5.00:1 (comment) target>=4.5 PASS editorFg=11.25:1 gutterFg= 4.69:1
+Soft Slate Dark  canvas=#1F2328 minSyntax= 4.74:1 (comment) target>=4.5 PASS editorFg=11.00:1 gutterFg= 5.07:1
+Warm Paper Light canvas=#FFFDF8 minSyntax= 4.51:1 (type) target>=4.5 PASS editorFg=15.10:1 gutterFg= 4.59:1
+High Contrast    canvas=#000000 minSyntax= 8.65:1 (error) target>=7.0 PASS editorFg=21.00:1 gutterFg=12.55:1
+High Contrast per-token (target >= 7.00:1):
+  plain         #FFFFFF  21.00:1
+  keyword       #FFD700  14.97:1
+  type          #66D9FF  12.93:1
+  function      #FFC878  13.78:1
+  string        #9CFF9C  17.20:1
+  number        #FFA07A  10.56:1
+  comment       #B9B9B9  10.70:1
+  operator      #FFFFFF  21.00:1
+  punctuation   #FFFFFF  21.00:1
+  preprocessor  #FF9ED2  11.07:1
+  constant      #7FE7FF  14.78:1
+  variable      #FFE66E  16.80:1
+  parameter     #FFD1A3  14.90:1
+  property      #C8A2FF  10.07:1
+  macro         #FFB3B3  12.35:1
+  namespace     #66FFE0  16.95:1
+  tag           #FF9F7F  10.52:1
+  attribute     #FFD700  14.97:1
+  heading       #FFFFFF  21.00:1
+  emphasis      #FFFF99  20.02:1
+  link          #80D4FF  12.78:1
+  error         #FF8080   8.65:1
+  invalid       #FF8080   8.65:1
+WROTE _logs/theme_export/external-dark-canvas.json (98 bytes)
+
+External skin backstop: canvas=#000000 minSyntaxAfterNudge= 6.30:1
+External skin editorFg=14.17:1 gutterFg= 5.91:1

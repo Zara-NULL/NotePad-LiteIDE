@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MIT
-// v1.1.1 T3.2 (RAC-26 / FUNC-R5-01) REAL interaction regression:
+// v1.1.2 regression (FUNC-R5-01 / RAC-26, kept from T3.2 v1.1.1 and hardened):
 // ThemedPopupMenu::show() must be driven through its real nested message loop
-// with REAL Win32 messages (PostMessage from a worker thread) - showForCapture
-// is explicitly forbidden here because it skipped the loop that used to
-// self-destruct before the first frame.
+// with REAL Win32 messages. showForCapture is explicitly forbidden here because
+// it skipped the loop that used to self-destruct before the first frame.
 //
-// Coverage:
-//   1. keyboard navigation across a separator returns the exact command id and
+// v1.1.2 hardening: inputs are delivered with synchronous SendMessage from the
+// worker thread instead of PostMessage+sleep. Delivery is then ordered and the
+// assertions cannot be disturbed by unrelated physical mouse input (the popup
+// owns the mouse capture, so any desktop click would otherwise be routed here).
+//
+// Covered:
+//   1. keyboard traversal across separators returns the exact command id and
 //      the call lasts > 30 ms (proves the loop was alive, not self-destroyed);
 //   2. VK_ESCAPE dismisses an opened menu (returns 0, > 30 ms);
-//   3. right click outside the popup client area returns no command id.
+//   3. a real left click on a row returns that command id;
+//   4. a click on a separator keeps the menu open (FUNC-R6-06) and Esc then
+//      dismisses it without a command id;
+//   5. a right click outside the client area returns no command id.
 #include <windows.h>
 
 #include <chrono>
@@ -57,13 +64,14 @@ struct ShowOutcome {
     double elapsedMs = 0.0;
     bool windowFound = false;
     bool safetyValveUsed = false;
+    bool aliveAfterSeparatorClick = false;
 };
 
 // Calls the REAL ThemedPopupMenu::show() on the main thread while a worker
-// thread discovers the popup window and posts real Win32 messages to it.
+// thread discovers the popup window and injects real Win32 messages.
 ShowOutcome ShowWithDriver(ThemedPopupMenu& menu, HWND owner,
                            const std::vector<ThemedMenuItem>& items,
-                           const std::function<void(HWND)>& driver) {
+                           const std::function<void(HWND, ShowOutcome&)>& driver) {
     const DWORD mainThreadId = ::GetCurrentThreadId();
     ShowOutcome outcome;
     std::thread worker([&outcome, mainThreadId, driver] {
@@ -75,10 +83,15 @@ ShowOutcome ShowWithDriver(ThemedPopupMenu& menu, HWND owner,
             return;
         }
         outcome.windowFound = true;
+        // Watchdog: even if the injected click/key is lost (wrong geometry,
+        // semantic change, desktop input noise) the menu is dismissed with Esc
+        // after 1.5 s, so the test can never hang CTest.
+        PopupWatchdog watchdog(popup, mainThreadId);
         // Give the nested loop plenty of time to start: any implementation that
         // destroys itself before the loop leaves this call returning too early.
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        driver(popup);
+        driver(popup, outcome);
+        watchdog.Disarm();
     });
 
     const auto start = std::chrono::steady_clock::now();
@@ -91,9 +104,33 @@ ShowOutcome ShowWithDriver(ThemedPopupMenu& menu, HWND owner,
     return outcome;
 }
 
-void PostKey(HWND popup, WPARAM key) {
-    ::PostMessageW(popup, WM_KEYDOWN, key, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+// Synchronous key delivery: returns after the popup proc handled the key, which
+// keeps multi-key sequences deterministic under desktop input noise.
+void SendKey(HWND popup, WPARAM key) { ::SendMessageW(popup, WM_KEYDOWN, key, 0); }
+
+void SendLeftClick(HWND popup, LPARAM point) {
+    ::SendMessageW(popup, WM_MOUSEMOVE, 0, point);
+    ::SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, point);
+    ::SendMessageW(popup, WM_LBUTTONUP, 0, point);
+}
+
+void SendRightClick(HWND popup, LPARAM point) {
+    ::SendMessageW(popup, WM_MOUSEMOVE, 0, point);
+    ::SendMessageW(popup, WM_RBUTTONDOWN, MK_RBUTTON, point);
+    ::SendMessageW(popup, WM_RBUTTONUP, 0, point);
+}
+
+// Popup layout mirrors ThemedPopupMenu.cpp: padding 6, row 26, separator 9 DIP.
+constexpr double kRowHeightDip = 26.0;
+constexpr double kSeparatorHeightDip = 9.0;
+constexpr double kPaddingDip = 6.0;
+
+LPARAM PointAtDip(HWND popup, double centerYDip) {
+    const UINT dpi = ::GetDpiForWindow(popup);
+    const double scale = (dpi == 0 ? 96.0 : static_cast<double>(dpi)) / 96.0;
+    RECT client{};
+    ::GetClientRect(popup, &client);
+    return MAKELPARAM(client.right / 2, static_cast<int>(centerYDip * scale));
 }
 
 }  // namespace
@@ -114,10 +151,10 @@ TEST_CASE("ThemedPopupMenu::show keeps a live loop and returns keyboard commands
 
     SECTION("two VK_DOWN presses cross both separators and VK_RETURN returns 103") {
         const ShowOutcome outcome = ShowWithDriver(
-            menu, owner.hwnd(), SampleItems(), [](HWND popup) {
-                PostKey(popup, VK_DOWN);
-                PostKey(popup, VK_DOWN);
-                PostKey(popup, VK_RETURN);
+            menu, owner.hwnd(), SampleItems(), [](HWND popup, ShowOutcome&) {
+                SendKey(popup, VK_DOWN);
+                SendKey(popup, VK_DOWN);
+                SendKey(popup, VK_RETURN);
             });
         INFO("popup found=" << outcome.windowFound << " elapsedMs=" << outcome.elapsedMs);
         REQUIRE(outcome.windowFound);
@@ -135,9 +172,9 @@ TEST_CASE("ThemedPopupMenu::show keeps a live loop and returns keyboard commands
         ThemedPopupMenu secondMenu;
         secondMenu.initialize(&services.fonts(), &services.theme(), nullptr);
         const ShowOutcome outcome =
-            ShowWithDriver(secondMenu, owner.hwnd(), SampleItems(), [](HWND popup) {
-                PostKey(popup, VK_DOWN);
-                PostKey(popup, VK_RETURN);
+            ShowWithDriver(secondMenu, owner.hwnd(), SampleItems(), [](HWND popup, ShowOutcome&) {
+                SendKey(popup, VK_DOWN);
+                SendKey(popup, VK_RETURN);
             });
         INFO("elapsedMs=" << outcome.elapsedMs);
         REQUIRE(outcome.windowFound);
@@ -163,7 +200,7 @@ TEST_CASE("ThemedPopupMenu::show stays alive until VK_ESCAPE dismisses it",
 
     const ShowOutcome outcome =
         ShowWithDriver(menu, owner.hwnd(), SampleItems(),
-                       [](HWND popup) { ::PostMessageW(popup, WM_KEYDOWN, VK_ESCAPE, 0); });
+                       [](HWND popup, ShowOutcome&) { SendKey(popup, VK_ESCAPE); });
     INFO("found=" << outcome.windowFound << " elapsedMs=" << outcome.elapsedMs);
     REQUIRE(outcome.windowFound);
     CHECK(outcome.elapsedMs > 30.0);
@@ -184,30 +221,13 @@ TEST_CASE("ThemedPopupMenu::show returns the clicked command id",
     menu.initialize(&services.fonts(), &services.theme(), nullptr);
     REQUIRE(menu.initialized());
 
-    // Row geometry mirrors ThemedPopupMenu.cpp: padding 6, row 26, separator 9.
-    // SampleItems(): row0=A(102) [6,32), separator [32,41), row1=B(102) [41,67),
-    // separator [67,76), row2=C [76,102).
-    constexpr double kRowHeightDip = 26.0;
-    constexpr double kSeparatorHeightDip = 9.0;
-    constexpr double kPaddingDip = 6.0;
-
     SECTION("left click on the second command row returns its id") {
         const ShowOutcome outcome = ShowWithDriver(
-            menu, owner.hwnd(), SampleItems(), [](HWND popup) {
-                const UINT dpi = ::GetDpiForWindow(popup);
-                const double scale = (dpi == 0 ? 96.0 : static_cast<double>(dpi)) / 96.0;
-                RECT client{};
-                ::GetClientRect(popup, &client);
+            menu, owner.hwnd(), SampleItems(), [](HWND popup, ShowOutcome&) {
                 const double secondRowCenterDip =
                     kPaddingDip + kRowHeightDip + kSeparatorHeightDip + kRowHeightDip / 2.0;
-                const LPARAM point =
-                    MAKELPARAM(client.right / 2, static_cast<int>(secondRowCenterDip * scale));
                 std::this_thread::sleep_for(std::chrono::milliseconds(60));
-                ::PostMessageW(popup, WM_MOUSEMOVE, 0, point);
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                ::PostMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, point);
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                ::PostMessageW(popup, WM_LBUTTONUP, 0, point);
+                SendLeftClick(popup, PointAtDip(popup, secondRowCenterDip));
             });
         INFO("found=" << outcome.windowFound << " elapsedMs=" << outcome.elapsedMs
                       << " id=" << outcome.id);
@@ -216,26 +236,23 @@ TEST_CASE("ThemedPopupMenu::show returns the clicked command id",
         CHECK(outcome.id == kSecondCommand);
     }
 
-    SECTION("left click on a separator row returns no command id") {
+    SECTION("left click on a separator keeps the menu open, Esc then returns 0") {
         ThemedPopupMenu separatorMenu;
         separatorMenu.initialize(&services.fonts(), &services.theme(), nullptr);
         const ShowOutcome outcome = ShowWithDriver(
-            separatorMenu, owner.hwnd(), SampleItems(), [](HWND popup) {
-                const UINT dpi = ::GetDpiForWindow(popup);
-                const double scale = (dpi == 0 ? 96.0 : static_cast<double>(dpi)) / 96.0;
-                RECT client{};
-                ::GetClientRect(popup, &client);
+            separatorMenu, owner.hwnd(), SampleItems(), [](HWND popup, ShowOutcome& result) {
                 const double separatorCenterDip =
                     kPaddingDip + kRowHeightDip + kSeparatorHeightDip / 2.0;
-                const LPARAM point =
-                    MAKELPARAM(client.right / 2, static_cast<int>(separatorCenterDip * scale));
                 std::this_thread::sleep_for(std::chrono::milliseconds(60));
-                ::PostMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, point);
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                ::PostMessageW(popup, WM_LBUTTONUP, 0, point);
+                SendLeftClick(popup, PointAtDip(popup, separatorCenterDip));
+                // FUNC-R6-06: a separator click must not dismiss the menu.
+                result.aliveAfterSeparatorClick = ::IsWindow(popup) != FALSE;
+                SendKey(popup, VK_ESCAPE);
             });
-        INFO("elapsedMs=" << outcome.elapsedMs << " id=" << outcome.id);
+        INFO("elapsedMs=" << outcome.elapsedMs << " id=" << outcome.id
+                          << " aliveAfterSeparator=" << outcome.aliveAfterSeparatorClick);
         REQUIRE(outcome.windowFound);
+        CHECK(outcome.aliveAfterSeparatorClick);
         CHECK(outcome.elapsedMs > 30.0);
         CHECK(outcome.id == 0);
         CHECK(outcome.id != kFirstCommand);
@@ -256,15 +273,17 @@ TEST_CASE("ThemedPopupMenu::show ignores right clicks outside the client area",
     menu.initialize(&services.fonts(), &services.theme(), nullptr);
     REQUIRE(menu.initialized());
 
-    const ShowOutcome outcome = ShowWithDriver(
-        menu, owner.hwnd(), SampleItems(), [](HWND popup) {
+    const ShowOutcome outcome =
+        ShowWithDriver(menu, owner.hwnd(), SampleItems(), [](HWND popup, ShowOutcome&) {
             RECT clientRect{};
             ::GetClientRect(popup, &clientRect);
+            // Let the nested loop settle before injecting input (same 60 ms
+            // delay as the other mouse cases) so the elapsed-time assertion is
+            // deterministic instead of racing popup creation.
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
             // Out-of-bounds: far right of the client area, first row height.
             const LPARAM outside = MAKELPARAM(clientRect.right + 50, clientRect.top + 10);
-            ::PostMessageW(popup, WM_RBUTTONDOWN, MK_RBUTTON, outside);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            ::PostMessageW(popup, WM_RBUTTONUP, 0, outside);
+            SendRightClick(popup, outside);
         });
     INFO("found=" << outcome.windowFound << " elapsedMs=" << outcome.elapsedMs
                   << " id=" << outcome.id);

@@ -435,6 +435,7 @@ void MainWindow::initializeSubsystems() {
         [this](int index) { onBreadcrumbSymbolClicked(index); }, [this]() { showQuickOpenPopup(); }});
     // U1.5: welcome page (empty-workspace state) uses the normal command paths.
     welcome_.initialize(&fonts_, &theme_, &icons_);
+    welcome_.setVersionLabel(L"v" + Utf8ToWide(NPIDE_VERSION_STRING));  // UI-R6-04
     welcome_.setDelegate(WelcomeView::Delegate{
         [this]() { commands_.execute(Command::NewFile); },
         [this]() { commands_.execute(Command::OpenFile); },
@@ -744,7 +745,9 @@ void MainWindow::initializeSubsystems() {
     }
     if (options_.debugOpenMenu >= 0) {
         const int menuIndex = options_.debugOpenMenu;
-        queueUiTask([this, menuIndex]() { menuBar_.openMenu(hwnd_, menuIndex); });
+        queueUiTask([this, menuIndex]() {
+                openMenuBarMenu(menuIndex, ThemedPopupMenu::OpenTrigger::Keyboard);
+            });
     }
     if (options_.menuCaptureIndex >= 0) {
         // --menu-capture: modeless self-drawn menu kept on screen for the
@@ -930,17 +933,21 @@ LRESULT MainWindow::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_KEYDOWN:
-        case WM_SYSKEYDOWN:
             lastActivityTick_ = ::GetTickCount64();
             // GUI-PNL-04: the build panel owns Up/Down/Enter while its body has
             // the keyboard focus (cleared by clicking anywhere outside it).
-            if (message == WM_KEYDOWN && buildPanelVisible_ && buildPanel_.hasKeyboardFocus() &&
+            if (buildPanelVisible_ && buildPanel_.hasKeyboardFocus() &&
                 buildPanel_.handleKeyDown(wParam)) {
                 invalidateAll();
                 return 0;
             }
             onKeyDown(wParam);
             return 0;
+        case WM_SYSKEYDOWN:
+            // FUNC-R6-08: system keys (Alt+F4 / Alt+Space / Alt+Tab) must remain
+            // untouched by the application — never translated or swallowed.
+            lastActivityTick_ = ::GetTickCount64();
+            return ::DefWindowProcW(hwnd, message, wParam, lParam);
         case WM_CHAR:
             lastActivityTick_ = ::GetTickCount64();
             onChar(static_cast<wchar_t>(wParam));
@@ -1993,6 +2000,11 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
     const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+    // FUNC-R6-06: F10 opens the menu bar from the keyboard (Keyboard trigger).
+    if (virtualKey == VK_F10 && !ctrl && !shift && !alt) {
+        openMenuBarMenu(0, ThemedPopupMenu::OpenTrigger::Keyboard);
+        return;
+    }
     if (quickJump_.visible()) {
         if (quickJump_.handleKeyDown(virtualKey)) {
             invalidateAll();

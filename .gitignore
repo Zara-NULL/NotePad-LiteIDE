@@ -31,3 +31,8 @@ layout-debug.txt
 
 # python bytecode from the visual-verification helpers
 __pycache__/
+
+# stray compiler scratch from ad-hoc verification builds
+/*.obj
+/*.pdb
+/*.ilk

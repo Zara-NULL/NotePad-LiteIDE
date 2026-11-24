@@ -31,7 +31,6 @@ set(NPIDE_GRAMMAR_LIST
     tree-sitter-json
     tree-sitter-cmake
     tree-sitter-markdown
-    tree-sitter-markdown-inline
     tree-sitter-powershell
     tree-sitter-batch)
 

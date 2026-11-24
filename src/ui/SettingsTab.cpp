@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
@@ -63,6 +64,19 @@ enum SwitchField : int {
 
 std::wstring ToWide(std::string_view text) { return D2DContext::Utf8ToWideText(text); }
 
+// Monospace families offered by the font dropdown (FUNC-R6-09). A custom
+// configured family is remembered separately and appended as an extra entry.
+constexpr const char* kFontFamilies[] = {"Cascadia Mono",    "Consolas",     "Courier New",
+                                         "Cascadia Code",    "Lucida Console", "JetBrains Mono",
+                                         "Fira Code",        "Source Code Pro", "Microsoft YaHei UI"};
+
+bool IsKnownFontFamily(const std::string& family) {
+    for (const char* known : kFontFamilies) {
+        if (family == known) return true;
+    }
+    return false;
+}
+
 // A single row helper: keeps drawing, hit recording and the y cursor in lockstep
 // so the 30 DIP paint/hit drift of v1.1.0 cannot come back.
 struct RowCursor {
@@ -86,6 +100,11 @@ void SettingsTab::initialize(FontManager* fonts, ThemeManager* theme, ImageAsset
 void SettingsTab::setSettings(const AppSettings& settings, std::string themeName) {
     settings_ = settings;
     themeName_ = std::move(themeName);
+    // v1.1.2 T2.3: keep a custom (non-listed) family so the dropdown can always
+    // cycle back to it instead of permanently overwriting the user choice.
+    if (!settings_.editor.fontFamily.empty() && !IsKnownFontFamily(settings_.editor.fontFamily)) {
+        customFontFamily_ = settings_.editor.fontFamily;
+    }
 }
 
 void SettingsTab::notifyChanged() {
@@ -130,7 +149,56 @@ void SettingsTab::setFilterText(std::string_view text) {
 
 bool SettingsTab::rowVisible(std::wstring_view label) const {
     if (filter_.empty()) return true;
-    return label.find(filter_) != std::wstring_view::npos;
+    // v1.1.2 FUNC-R6-09: case-insensitive substring match so user input like
+    // "mica", "lsp", "debug", "dark" finds "Mica"/"LSP"/"Debug"/"Dark".
+    const auto toLower = [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+    };
+    std::wstring lowerLabel;
+    lowerLabel.reserve(label.size());
+    for (const wchar_t ch : label) lowerLabel.push_back(toLower(ch));
+    std::wstring lowerFilter;
+    lowerFilter.reserve(filter_.size());
+    for (const wchar_t ch : filter_) lowerFilter.push_back(toLower(ch));
+    return lowerLabel.find(lowerFilter) != std::wstring::npos;
+}
+
+std::vector<std::string> SettingsTab::FontFamilyChoices(const std::string& current) const {
+    // v1.1.2 T2.3: stable canonical order (all known monospace families first),
+    // then the current value and the remembered custom family as extra entries.
+    // Cycling therefore walks the whole list and returns to the custom family
+    // instead of oscillating between two entries or losing it.
+    std::vector<std::string> families;
+    families.reserve(std::size(kFontFamilies) + 2);
+    for (const char* known : kFontFamilies) families.emplace_back(known);
+    const auto append = [&families](const std::string& family) {
+        if (family.empty()) return;
+        if (std::find(families.begin(), families.end(), family) == families.end()) {
+            families.push_back(family);
+        }
+    };
+    append(current);
+    append(customFontFamily_);
+    return families;
+}
+
+bool SettingsTab::hitRectForTest(int action, RectF* out) const {
+    for (const Hit& hit : hits_) {
+        if (hit.action != action) continue;
+        if (out != nullptr) *out = hit.rect;
+        return true;
+    }
+    return false;
+}
+
+void SettingsTab::cycleFontFamily() {
+    const std::vector<std::string> families = FontFamilyChoices(settings_.editor.fontFamily);
+    if (families.empty()) return;
+    const auto it = std::find(families.begin(), families.end(), settings_.editor.fontFamily);
+    const std::size_t index =
+        it == families.end() ? 0 : (static_cast<std::size_t>(std::distance(families.begin(), it)) + 1);
+    settings_.editor.fontFamily = families[index % families.size()];
+    notifyChanged();
 }
 
 void SettingsTab::addChromeHit(const RectF& rect, int action) {
@@ -235,9 +303,7 @@ void SettingsTab::activate(int action) {
         return;
     }
     if (action == ActionFontDropdown) {
-        settings_.editor.fontFamily =
-            settings_.editor.fontFamily == "Cascadia Mono" ? "Consolas" : "Cascadia Mono";
-        notifyChanged();
+        cycleFontFamily();
         return;
     }
     if (action == ActionOverlayScrollbars) {
@@ -326,11 +392,9 @@ void SettingsTab::paint(D2DContext& context, const RectF& area) {
                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
     // Top bar: filter input, then a >= 12 DIP gap, then the config.json button.
     kit_.drawFilterInput(context, filterRect_, filter_, L"搜索设置项…", filterFocused_);
-    addChromeHit(filterRect_, ActionFilter);
     kit_.drawPillButton(context, openConfigRect_, L"打开 config.json", false,
                         openConfigRect_.contains(hoverPoint_),
                         focusAction_ == ActionOpenConfigJson);
-    addChromeHit(openConfigRect_, ActionOpenConfigJson);
     // Left navigation.
     context.fillRect(navRect_, theme.surfaceRaised);
     context.drawLine({navRect_.right - 0.5f, navRect_.top}, {navRect_.right - 0.5f, navRect_.bottom},
@@ -339,7 +403,6 @@ void SettingsTab::paint(D2DContext& context, const RectF& area) {
         const RectF rect = navItemRect(i);
         kit_.drawNavigationItem(context, rect, kPageTitles[i], static_cast<int>(page_) == i,
                                 rect.contains(hoverPoint_));
-        addChromeHit(rect, ActionNavBase + i);
     }
     // Content area (clipped scroll viewport).
     context.pushClip(contentRect_);
@@ -360,38 +423,54 @@ void SettingsTab::paint(D2DContext& context, const RectF& area) {
 
 void SettingsTab::drawAppearance(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
+    const bool filtering = !filter_.empty();
+    // v1.1.2 T2.3: fall back to the active engine theme so the cards highlight
+    // correctly on cold start / after switching via the View menu.
+    const std::string activeName = !themeName_.empty()
+                                       ? themeName_
+                                       : (theme_ != nullptr ? theme_->activeThemeName()
+                                                            : std::string());
     RowCursor cursor{content.top - scrollOffset_};
-    const RectF section = cursor.row(content, 28.0f);
-    kit_.drawSectionHeader(context, section, L"内置主题");
-    recordContentRow(section);
-    cursor.advance(34.0f);
     const std::vector<std::string> names = theme_->availableThemes();
+    std::vector<std::size_t> visibleThemes;
+    visibleThemes.reserve(names.size());
     for (std::size_t i = 0; i < names.size(); ++i) {
-        const int column = static_cast<int>(i) % 2;
-        const int row = static_cast<int>(i) / 2;
-        const RectF card = RectF::FromXYWH(
-            content.left + static_cast<float>(column) * (kThemeCardWidth + 14.0f),
-            cursor.y + static_cast<float>(row) * (kThemeCardHeight + 12.0f), kThemeCardWidth,
-            kThemeCardHeight);
-        if (rowVisible(ToWide(names[i]))) {
-            const Theme preview = theme_->themeByName(names[i]);
-            kit_.drawThemeCard(context, card, preview, ToWide(names[i]), themeName_ == names[i],
-                               card.contains(hoverPoint_), focusAction_ == ActionThemeBase + i);
-            addContentHit(card, ActionThemeBase + static_cast<int>(i));
-        } else {
-            recordContentRow(card);
-        }
+        if (!filtering || rowVisible(ToWide(names[i]))) visibleThemes.push_back(i);
     }
-    cursor.advance(static_cast<float>((names.size() + 1) / 2) * (kThemeCardHeight + 12.0f) + 16.0f);
-    const RectF surfaceHeader = cursor.row(content, 24.0f);
-    kit_.drawSectionHeader(context, surfaceHeader, L"渲染与表面");
-    recordContentRow(surfaceHeader);
-    cursor.advance(30.0f);
-    // Mica switch row.
+    if (!visibleThemes.empty()) {
+        const RectF section = cursor.row(content, 28.0f);
+        kit_.drawSectionHeader(context, section, L"内置主题");
+        recordContentRow(section);
+        cursor.advance(34.0f);
+        for (std::size_t slot = 0; slot < visibleThemes.size(); ++slot) {
+            const std::size_t index = visibleThemes[slot];
+            const int column = static_cast<int>(slot) % 2;
+            const int row = static_cast<int>(slot) / 2;
+            const RectF card = RectF::FromXYWH(
+                content.left + static_cast<float>(column) * (kThemeCardWidth + 14.0f),
+                cursor.y + static_cast<float>(row) * (kThemeCardHeight + 12.0f), kThemeCardWidth,
+                kThemeCardHeight);
+            const Theme preview = theme_->themeByName(names[index]);
+            kit_.drawThemeCard(context, card, preview, ToWide(names[index]),
+                               activeName == names[index], card.contains(hoverPoint_),
+                               focusAction_ == ActionThemeBase + static_cast<int>(index));
+            addContentHit(card, ActionThemeBase + static_cast<int>(index));
+        }
+        const int gridRows = static_cast<int>((visibleThemes.size() + 1) / 2);
+        cursor.advance(static_cast<float>(gridRows) * (kThemeCardHeight + 12.0f) + 16.0f);
+    }
+    // "渲染与表面" section: hidden entirely when the filter excludes both rows.
     const wchar_t* micaLabel = L"实验性 Mica 透明合成（重启后生效）";
-    {
-        const RectF rowRect = cursor.row(content, kRowHeight);
-        if (rowVisible(micaLabel)) {
+    const wchar_t* overlayLabel = L"编辑器使用叠加细滚动条";
+    const bool micaVisible = rowVisible(micaLabel);
+    const bool overlayVisible = rowVisible(overlayLabel);
+    if (micaVisible || overlayVisible) {
+        const RectF surfaceHeader = cursor.row(content, 24.0f);
+        kit_.drawSectionHeader(context, surfaceHeader, L"渲染与表面");
+        recordContentRow(surfaceHeader);
+        cursor.advance(30.0f);
+        if (micaVisible) {
+            const RectF rowRect = cursor.row(content, kRowHeight);
             context.drawText(micaLabel, fonts_->uiSmall(),
                              RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
                                              kRowHeight),
@@ -400,16 +479,10 @@ void SettingsTab::drawAppearance(D2DContext& context, const RectF& content) {
             kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), settings_.experimentalMica,
                             hoverAction_ == ActionMica, focusAction_ == ActionMica);
             addContentHit(rowRect, ActionMica);
-        } else {
-            recordContentRow(rowRect);
+            cursor.advance(kRowHeight);
         }
-        cursor.advance(kRowHeight);
-    }
-    // Overlay scrollbar switch row.
-    const wchar_t* overlayLabel = L"编辑器使用叠加细滚动条";
-    {
-        const RectF rowRect = cursor.row(content, kRowHeight);
-        if (rowVisible(overlayLabel)) {
+        if (overlayVisible) {
+            const RectF rowRect = cursor.row(content, kRowHeight);
             context.drawText(overlayLabel, fonts_->uiSmall(),
                              RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
                                              kRowHeight),
@@ -419,8 +492,7 @@ void SettingsTab::drawAppearance(D2DContext& context, const RectF& content) {
                             settings_.overlayScrollbars, hoverAction_ == ActionOverlayScrollbars,
                             focusAction_ == ActionOverlayScrollbars);
             addContentHit(rowRect, ActionOverlayScrollbars);
-        } else {
-            recordContentRow(rowRect);
+            cursor.advance(kRowHeight);
         }
     }
 }
@@ -428,75 +500,9 @@ void SettingsTab::drawAppearance(D2DContext& context, const RectF& content) {
 void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
     RowCursor cursor{content.top - scrollOffset_};
-    const RectF section = cursor.row(content, 28.0f);
-    kit_.drawSectionHeader(context, section, L"字体与字号");
-    recordContentRow(section);
-    cursor.advance(34.0f);
-    // Font size slider row.
-    {
-        const wchar_t* label = L"字号";
-        const RectF rowRect = cursor.row(content, kRowHeight);
-        const RectF trackRow =
-            RectF::FromXYWH(content.left + 120.0f, cursor.y, std::max(80.0f, content.width() - 240.0f),
-                            kRowHeight);
-        if (rowVisible(label)) {
-            sliderRect_ = trackRow;
-            context.drawText(label, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            kit_.drawSlider(context, trackRow, settings_.editor.fontSize, kFontSizeMin,
-                            kFontSizeMax, hoverAction_ == ActionFontSlider || draggingSlider_,
-                            focusAction_ == ActionFontSlider);
-            addContentHit(rowRect, ActionFontSlider);
-        } else {
-            recordContentRow(rowRect);
-        }
-        cursor.advance(kRowHeight);
-    }
-    // Font family dropdown row.
-    {
-        const wchar_t* label = L"字体";
-        const RectF rowRect = cursor.row(content, kRowHeight);
-        const RectF dropdown =
-            RectF::FromXYWH(content.left + 120.0f, cursor.y + 8.0f, 220.0f, kRowHeight - 12.0f);
-        if (rowVisible(label)) {
-            context.drawText(label, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            kit_.drawDropdown(context, dropdown, ToWide(settings_.editor.fontFamily),
-                              hoverAction_ == ActionFontDropdown,
-                              focusAction_ == ActionFontDropdown);
-            addContentHit(rowRect, ActionFontDropdown);
-        } else {
-            recordContentRow(rowRect);
-        }
-        cursor.advance(kRowHeight);
-    }
-    // Tab-size stepper row (clickable -/+ halves).
-    {
-        const wchar_t* label = L"Tab 宽度";
-        const RectF rowRect = cursor.row(content, kRowHeight);
-        const RectF stepper =
-            RectF::FromXYWH(content.right - 180.0f, cursor.y + 8.0f, 150.0f, kRowHeight - 12.0f);
-        if (rowVisible(label)) {
-            stepperRect_ = stepper;
-            context.drawText(label, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, 160.0f, kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            const bool stepperHovered = hoverAction_ == ActionTabStepper;
-            kit_.drawStepper(
-                context, stepper, std::to_wstring(settings_.editor.tabSize),
-                stepperHovered && UiWidgetKit::stepperLeft(stepper).contains(hoverPoint_),
-                stepperHovered && UiWidgetKit::stepperRight(stepper).contains(hoverPoint_));
-            addContentHit(stepper, ActionTabStepper);
-        } else {
-            recordContentRow(rowRect);
-        }
-        cursor.advance(kRowHeight);
-    }
+    const wchar_t* sliderLabel = L"字号";
+    const wchar_t* fontLabel = L"字体";
+    const wchar_t* stepperLabel = L"Tab 宽度";
     const struct {
         int field;
         const wchar_t* label;
@@ -509,21 +515,81 @@ void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
         {FieldLigatures, L"启用编程连字", settings_.editor.ligatures},
         {FieldRainbowBrackets, L"彩虹括号", settings_.editor.rainbowBrackets},
     };
+    const bool sliderVisible = rowVisible(sliderLabel);
+    const bool fontVisible = rowVisible(fontLabel);
+    const bool stepperVisible = rowVisible(stepperLabel);
+    bool anySwitchVisible = false;
     for (const auto& entry : switches) {
-        const RectF rowRect = cursor.row(content, kRowHeight);
         if (rowVisible(entry.label)) {
-            const int action = ActionSwitchBase + entry.field;
-            context.drawText(entry.label, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
-                                             kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), entry.value,
-                            hoverAction_ == action, focusAction_ == action);
-            addContentHit(rowRect, action);
-        } else {
-            recordContentRow(rowRect);
+            anySwitchVisible = true;
+            break;
         }
+    }
+    if (sliderVisible || fontVisible || stepperVisible || anySwitchVisible) {
+        const RectF section = cursor.row(content, 28.0f);
+        kit_.drawSectionHeader(context, section, L"字体与字号");
+        recordContentRow(section);
+        cursor.advance(34.0f);
+    }
+    // Font size slider row (drag enabled).
+    if (sliderVisible) {
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const RectF trackRow = RectF::FromXYWH(content.left + 120.0f, cursor.y,
+                                               std::max(80.0f, content.width() - 240.0f),
+                                               kRowHeight);
+        sliderRect_ = trackRow;
+        context.drawText(sliderLabel, fonts_->uiSmall(),
+                         RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
+                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        kit_.drawSlider(context, trackRow, settings_.editor.fontSize, kFontSizeMin, kFontSizeMax,
+                        hoverAction_ == ActionFontSlider || draggingSlider_,
+                        focusAction_ == ActionFontSlider);
+        addContentHit(rowRect, ActionFontSlider);
+        cursor.advance(kRowHeight);
+    }
+    // Font family dropdown row (cycles an extensible list).
+    if (fontVisible) {
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const RectF dropdown =
+            RectF::FromXYWH(content.left + 120.0f, cursor.y + 8.0f, 240.0f, kRowHeight - 12.0f);
+        context.drawText(fontLabel, fonts_->uiSmall(),
+                         RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
+                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        kit_.drawDropdown(context, dropdown, ToWide(settings_.editor.fontFamily),
+                          hoverAction_ == ActionFontDropdown, focusAction_ == ActionFontDropdown);
+        addContentHit(rowRect, ActionFontDropdown);
+        cursor.advance(kRowHeight);
+    }
+    // Tab-size stepper row (clickable -/+ halves).
+    if (stepperVisible) {
+        const RectF stepper =
+            RectF::FromXYWH(content.right - 180.0f, cursor.y + 8.0f, 150.0f, kRowHeight - 12.0f);
+        stepperRect_ = stepper;
+        context.drawText(stepperLabel, fonts_->uiSmall(),
+                         RectF::FromXYWH(content.left, cursor.y, 160.0f, kRowHeight),
+                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        const bool stepperHovered = hoverAction_ == ActionTabStepper;
+        kit_.drawStepper(context, stepper, std::to_wstring(settings_.editor.tabSize),
+                         stepperHovered && UiWidgetKit::stepperLeft(stepper).contains(hoverPoint_),
+                         stepperHovered && UiWidgetKit::stepperRight(stepper).contains(hoverPoint_));
+        addContentHit(stepper, ActionTabStepper);
+        cursor.advance(kRowHeight);
+    }
+    for (const auto& entry : switches) {
+        if (!rowVisible(entry.label)) continue;
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const int action = ActionSwitchBase + entry.field;
+        context.drawText(entry.label, fonts_->uiSmall(),
+                         RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                         kRowHeight),
+                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), entry.value,
+                        hoverAction_ == action, focusAction_ == action);
+        addContentHit(rowRect, action);
         cursor.advance(kRowHeight);
     }
 }
@@ -531,10 +597,6 @@ void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
 void SettingsTab::drawIntelligence(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
     RowCursor cursor{content.top - scrollOffset_};
-    const RectF section = cursor.row(content, 28.0f);
-    kit_.drawSectionHeader(context, section, L"智能感知");
-    recordContentRow(section);
-    cursor.advance(34.0f);
     struct SwitchRow {
         int field;
         const wchar_t* label;
@@ -546,21 +608,31 @@ void SettingsTab::drawIntelligence(D2DContext& context, const RectF& content) {
         {FieldRestoreSession, L"启动时恢复上次会话", settings_.restoreSession},
         {FieldConfirmExit, L"未保存文件退出前确认", settings_.confirmExitWithUnsaved},
     };
+    bool anyVisible = false;
     for (const auto& row : rows) {
-        const RectF rowRect = cursor.row(content, kRowHeight);
         if (rowVisible(row.label)) {
-            const int action = ActionSwitchBase + row.field;
-            context.drawText(row.label, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
-                                             kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), row.value,
-                            hoverAction_ == action, focusAction_ == action);
-            addContentHit(rowRect, action);
-        } else {
-            recordContentRow(rowRect);
+            anyVisible = true;
+            break;
         }
+    }
+    if (anyVisible) {
+        const RectF section = cursor.row(content, 28.0f);
+        kit_.drawSectionHeader(context, section, L"智能感知");
+        recordContentRow(section);
+        cursor.advance(34.0f);
+    }
+    for (const auto& row : rows) {
+        if (!rowVisible(row.label)) continue;
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        const int action = ActionSwitchBase + row.field;
+        context.drawText(row.label, fonts_->uiSmall(),
+                         RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                         kRowHeight),
+                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), row.value,
+                        hoverAction_ == action, focusAction_ == action);
+        addContentHit(rowRect, action);
         cursor.advance(kRowHeight);
     }
 }
@@ -568,48 +640,46 @@ void SettingsTab::drawIntelligence(D2DContext& context, const RectF& content) {
 void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
     RowCursor cursor{content.top - scrollOffset_};
-    const RectF section = cursor.row(content, 28.0f);
-    kit_.drawSectionHeader(context, section, L"构建预设");
-    recordContentRow(section);
-    cursor.advance(34.0f);
-    const RectF hintRow = cursor.row(content, 24.0f);
-    context.drawText(L"Debug / Release 默认预设将作用于 F7 单文件编译", fonts_->uiSmall(),
-                     hintRow, theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    recordContentRow(hintRow);
-    cursor.advance(30.0f);
-    // Debug / Release preset buttons: highlight follows the real preset state
-    // and the click goes through Delegate::onBuildPresetChanged.
-    {
-        const RectF debugRect = RectF::FromXYWH(content.left, cursor.y, 150.0f, 32.0f);
-        const RectF releaseRect = RectF::FromXYWH(content.left + 162.0f, cursor.y, 150.0f, 32.0f);
-        if (rowVisible(L"Debug 预设")) {
+    const bool debugVisible = rowVisible(L"Debug 预设");
+    const bool releaseVisible = rowVisible(L"Release 预设");
+    if (debugVisible || releaseVisible) {
+        const RectF section = cursor.row(content, 28.0f);
+        kit_.drawSectionHeader(context, section, L"构建预设");
+        recordContentRow(section);
+        cursor.advance(34.0f);
+        const RectF hintRow = cursor.row(content, 24.0f);
+        context.drawText(L"Debug / Release 默认预设将作用于 F7 单文件编译", fonts_->uiSmall(),
+                         hintRow, theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        recordContentRow(hintRow);
+        cursor.advance(30.0f);
+        if (debugVisible) {
+            const RectF debugRect = RectF::FromXYWH(content.left, cursor.y, 150.0f, 32.0f);
             kit_.drawPillButton(context, debugRect, L"Debug 预设", buildDebugPreset_,
                                 hoverAction_ == ActionBuildDebug,
                                 focusAction_ == ActionBuildDebug);
             addContentHit(debugRect, ActionBuildDebug);
-        } else {
-            recordContentRow(debugRect);
         }
-        if (rowVisible(L"Release 预设")) {
+        if (releaseVisible) {
+            const RectF releaseRect = RectF::FromXYWH(content.left + 162.0f, cursor.y, 150.0f, 32.0f);
             kit_.drawPillButton(context, releaseRect, L"Release 预设", !buildDebugPreset_,
                                 hoverAction_ == ActionBuildRelease,
                                 focusAction_ == ActionBuildRelease);
             addContentHit(releaseRect, ActionBuildRelease);
-        } else {
-            recordContentRow(releaseRect);
         }
+        cursor.advance(48.0f);
     }
-    cursor.advance(48.0f);
-    const RectF toolchainHeader = cursor.row(content, 24.0f);
-    kit_.drawSectionHeader(context, toolchainHeader, L"活动工具链");
-    recordContentRow(toolchainHeader);
-    cursor.advance(30.0f);
-    const RectF noteRow = cursor.row(content, kRowHeight);
-    context.drawText(L"工具链选择与自定义参数请使用“工具 → 工具链管理器”", fonts_->uiSmall(),
-                     noteRow, theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    recordContentRow(noteRow);
+    if (filter_.empty() || rowVisible(L"工具链管理器")) {
+        const RectF toolchainHeader = cursor.row(content, 24.0f);
+        kit_.drawSectionHeader(context, toolchainHeader, L"活动工具链");
+        recordContentRow(toolchainHeader);
+        cursor.advance(30.0f);
+        const RectF noteRow = cursor.row(content, kRowHeight);
+        context.drawText(L"工具链选择与自定义参数请使用“工具 → 工具链管理器”", fonts_->uiSmall(),
+                         noteRow, theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        recordContentRow(noteRow);
+    }
 }
 
 void SettingsTab::drawScrollbar(D2DContext& context) {
@@ -640,10 +710,15 @@ bool SettingsTab::onMouseMove(PointF point) {
     return hoverAction_ != previous;
 }
 
-bool SettingsTab::onMouseDown(PointF point) {
+bool SettingsTab::onMouseDown(PointF point, MouseButton button) {
     hoverPoint_ = point;
     int action = ActionNone;
     const bool hit = hitAt(point, &action);
+    if (button != MouseButton::Left) {
+        // v1.1.2 FUNC-R6-08: a right/middle press only reports the hit; it must
+        // never start the slider drag or change the tab size.
+        return hit;
+    }
     if (hit && action == ActionFontSlider) {
         // UI-R5-01: pressing the slider starts a drag immediately.
         draggingSlider_ = true;

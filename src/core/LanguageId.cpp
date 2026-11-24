@@ -20,7 +20,9 @@ struct ExtensionEntry {
 // Keep this table deterministic: the first matching entry wins.
 constexpr ExtensionEntry kExtensions[] = {
     {"c", LanguageId::C},
-    {"h", LanguageId::C},
+    // Headers are treated as C++ (the project itself and C++ grammar both rely
+    // on this; C headers still highlight with the C++ grammar).
+    {"h", LanguageId::Cpp},
     {"cc", LanguageId::Cpp},
     {"cpp", LanguageId::Cpp},
     {"cxx", LanguageId::Cpp},
@@ -29,12 +31,15 @@ constexpr ExtensionEntry kExtensions[] = {
     {"hxx", LanguageId::Cpp},
     {"hh", LanguageId::Cpp},
     {"h++", LanguageId::Cpp},
+    {"ipp", LanguageId::Cpp},
+    {"inl", LanguageId::Cpp},
     {"ixx", LanguageId::Cpp},
     {"lua", LanguageId::Lua},
     {"json", LanguageId::Json},
     {"jsonc", LanguageId::Jsonc},
     {"md", LanguageId::Markdown},
     {"markdown", LanguageId::Markdown},
+    {"mdx", LanguageId::Markdown},
     {"cmake", LanguageId::CMake},
     {"ps1", LanguageId::PowerShell},
     {"psm1", LanguageId::PowerShell},
@@ -213,12 +218,20 @@ LanguageId LanguageFromExtension(std::string_view extension) {
 
 LanguageId LanguageFromPath(std::string_view path) {
     const std::string_view fileName = FileNameOf(path);
-    if (EqualsIgnoreCaseAscii(fileName, "CMakeLists.txt")) {
+    if (EqualsIgnoreCaseAscii(fileName, "CMakeLists.txt") ||
+        EqualsIgnoreCaseAscii(fileName, "CMakeCache.txt")) {
         return LanguageId::CMake;
     }
-    if (EqualsIgnoreCaseAscii(fileName, ".clang-format") ||
+    // .luarc.json / .luacheckrc are JSON-with-comments configuration files, not
+    // Lua sources (FUNC-R6-04).
+    if (EqualsIgnoreCaseAscii(fileName, ".luarc.json") ||
+        EqualsIgnoreCaseAscii(fileName, ".luacheckrc")) {
+        return LanguageId::Jsonc;
+    }
+    if (EqualsIgnoreCaseAscii(fileName, ".clangd") ||
+        EqualsIgnoreCaseAscii(fileName, ".clang-format") ||
         EqualsIgnoreCaseAscii(fileName, ".clang-tidy")) {
-        return LanguageId::Yaml;
+        return LanguageId::Yaml;  // YAML-ish config files
     }
     const std::size_t dot = fileName.find_last_of('.');
     if (dot == std::string_view::npos || dot == 0) {

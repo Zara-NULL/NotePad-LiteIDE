@@ -104,8 +104,13 @@ void extractSymbols(const std::string& file, const std::string& text, LanguageId
         TsEngine engine;
         TsParseStats stats;
         TsTree tree = engine.parse(text, language, 40.0, &stats);
-        if (!tree.valid()) return;
-        tracker.build(engine, tree, text, language);
+        if (tree.valid()) {
+            tracker.build(engine, tree, text, language);
+        } else {
+            // T1.4: non-Tree-sitter languages still get lexical outline /
+            // breadcrumbs / references instead of silently returning empty.
+            tracker.buildLexical(text, language);
+        }
     }
     const std::string fileKey = file;
     for (const BreadcrumbTracker::Scope& scope : tracker.scopes()) {
@@ -238,7 +243,7 @@ struct WorkspaceSymbolIndex::Impl {
             std::string text;
             if (!readTextFile(path, &text) || looksBinary(text)) return;
             const LanguageId language = LanguageRegistry::fromPath(path::PathToUtf8(path));
-            if (!TsEngine::grammarAvailable(language)) return;
+            if (language == LanguageId::PlainText) return;
             Extraction extraction;
             extractSymbols(path::PathToUtf8(path), text, language, &extraction);
             if (!collectReferences) extraction.references.clear();
@@ -316,7 +321,7 @@ void WorkspaceSymbolIndex::start(const std::filesystem::path& root, bool trusted
                 continue;
             }
             if (!it->is_regular_file(error)) continue;
-            if (!TsEngine::grammarAvailable(LanguageRegistry::fromPath(path::PathToUtf8(it->path())))) continue;
+            if (LanguageRegistry::fromPath(path::PathToUtf8(it->path())) == LanguageId::PlainText) continue;
             files.push_back(it->path());
             if (files.size() >= limits::kMaxIndexedFiles) {
                 truncated = true;
@@ -358,7 +363,7 @@ void WorkspaceSymbolIndex::updateFile(const std::filesystem::path& file, std::st
     std::string textCopy(text);
     if (looksBinary(textCopy)) return;
     if (language == LanguageId::PlainText) language = LanguageRegistry::fromPath(path::PathToUtf8(file));
-    if (!TsEngine::grammarAvailable(language)) return;
+    if (language == LanguageId::PlainText) return;
     const std::string fileKey = path::PathToUtf8(file);
     Extraction extraction;
     extractSymbols(fileKey, textCopy, language, &extraction);

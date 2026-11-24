@@ -168,6 +168,8 @@ enum class Family {
     Markdown,
     PowerShell,
     Batch,
+    Yaml,
+    Toml,
 };
 
 struct LexerTraits {
@@ -181,6 +183,13 @@ struct LexerTraits {
     bool dollarVariables = false;
     bool remComments = false;
     bool jsonKeys = false;
+    bool csharpStrings = false;        // @"..." / """...""" / $"..." / $@"..." / @$"..."
+    bool pythonTripleStrings = false;  // """...""" / '''...'''
+    bool jsTemplateStrings = false;    // `...${...}...`
+    bool rustLifetimes = false;        // 'a / 'static are lifetimes, not char literals
+    bool yamlKeys = false;             // key: / - key:
+    bool tomlKeys = false;             // key = / [section]
+    bool yamlTomlHash = false;         // '#' is only a comment at line start / after space
 };
 
 LexerTraits traitsFor(LanguageId language) {
@@ -196,11 +205,16 @@ LexerTraits traitsFor(LanguageId language) {
             traits.family = Family::CLike;
             traits.lineSlashSlash = true;
             traits.blockCStyle = true;
-            traits.preprocessorHash = language == LanguageId::C || language == LanguageId::Cpp;
+            // C# 预处理指令 (#region/#if/#nullable/#pragma) 与 C/C++ 一样以行首 # 开始。
+            traits.preprocessorHash = language == LanguageId::C || language == LanguageId::Cpp ||
+                                      language == LanguageId::CSharp;
             traits.dollarVariables = language == LanguageId::JavaScript ||
                                      language == LanguageId::TypeScript ||
                                      language == LanguageId::CSharp;
-            traits.jsonKeys = language == LanguageId::CSharp;
+            traits.csharpStrings = language == LanguageId::CSharp;
+            traits.rustLifetimes = language == LanguageId::Rust;
+            traits.jsTemplateStrings =
+                language == LanguageId::JavaScript || language == LanguageId::TypeScript;
             break;
         case LanguageId::Json:
             traits.family = Family::Json;
@@ -231,10 +245,21 @@ LexerTraits traitsFor(LanguageId language) {
             traits.remComments = true;
             break;
         case LanguageId::Python:
-        case LanguageId::Yaml:
-        case LanguageId::Toml:
             traits.family = Family::Hash;
             traits.lineHash = true;
+            traits.pythonTripleStrings = true;
+            break;
+        case LanguageId::Yaml:
+            traits.family = Family::Yaml;
+            traits.lineHash = true;
+            traits.yamlKeys = true;
+            traits.yamlTomlHash = true;
+            break;
+        case LanguageId::Toml:
+            traits.family = Family::Toml;
+            traits.lineHash = true;
+            traits.tomlKeys = true;
+            traits.yamlTomlHash = true;
             break;
         case LanguageId::Markdown:
             traits.family = Family::Markdown;
@@ -246,6 +271,83 @@ LexerTraits traitsFor(LanguageId language) {
             break;
     }
     return traits;
+}
+
+// ---------------------------------------------------------------------------
+// Language specific string literal scanners (T1.1 / T1.2, v1.1.2).
+// ---------------------------------------------------------------------------
+
+// Rust: 'a / 'static / '_ are lifetime parameters, not char literals.
+bool isRustLifetime(std::string_view text, std::size_t quote) {
+    if (quote + 1 >= text.size()) return false;
+    const char next = text[quote + 1];
+    if (!(asciiIsLower(next) || asciiIsUpper(next) || next == '_')) return false;
+    std::size_t end = quote + 2;
+    while (end < text.size() && (asciiIsAlnum(text[end]) || text[end] == '_')) ++end;
+    // A one-character char literal ('a') has its closing quote right after it.
+    return !(end < text.size() && text[end] == '\'' && end == quote + 2);
+}
+
+// C# verbatim string @"..." (and $@"..." body): backslash is literal, "" escapes
+// a quote, newlines are allowed.
+std::size_t scanVerbatimString(std::string_view text, std::size_t quote) {
+    std::size_t end = quote + 1;
+    while (end < text.size()) {
+        if (text[end] == '"') {
+            if (end + 1 < text.size() && text[end + 1] == '"') {
+                end += 2;
+                continue;
+            }
+            return end + 1;
+        }
+        ++end;
+    }
+    return text.size();
+}
+
+// C# raw string literal """...""" (any indentation/content, may span lines).
+std::size_t scanRawString(std::string_view text, std::size_t quote) {
+    const std::size_t close = text.find("\"\"\"", quote + 3);
+    return close == std::string_view::npos ? text.size() : close + 3;
+}
+
+// Generic quoted literal: backslash escapes, optionally allowing newlines
+// (Python triple quotes are handled separately; JS templates too).
+std::size_t scanQuoted(std::string_view text, std::size_t quote, bool allowNewline) {
+    const char delimiter = text[quote];
+    std::size_t end = quote + 1;
+    while (end < text.size()) {
+        const char sc = text[end];
+        if (sc == '\\' && end + 1 < text.size()) {
+            end += 2;
+            continue;
+        }
+        if (sc == delimiter) return end + 1;
+        if (sc == '\n' && !allowNewline) return end;
+        ++end;
+    }
+    return text.size();
+}
+
+// Python triple quoted string ("""...""" / '''...''').
+std::size_t scanTripleQuoted(std::string_view text, std::size_t quote) {
+    const std::size_t close = text.find(std::string(3, text[quote]), quote + 3);
+    return close == std::string_view::npos ? text.size() : close + 3;
+}
+
+// JavaScript / TypeScript template literal `...${expr}...`.
+std::size_t scanTemplateLiteral(std::string_view text, std::size_t backtick) {
+    std::size_t end = backtick + 1;
+    while (end < text.size()) {
+        const char sc = text[end];
+        if (sc == '\\' && end + 1 < text.size()) {
+            end += 2;
+            continue;
+        }
+        if (sc == '`') return end + 1;
+        ++end;
+    }
+    return text.size();
 }
 
 // Emits one styled span; multi-line tokens are split per line so the renderer
@@ -498,8 +600,13 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
             continue;
         }
         if (traits.lineHash && c == '#') {
-            scanLineCommentToEol(i);
-            continue;
+            // YAML / TOML: '#' starts a comment only at line start or after
+            // whitespace (e.g. a URL fragment inside a scalar is not a comment).
+            if (!traits.yamlTomlHash || i == lineStart || i == 0 || text[i - 1] == ' ' ||
+                text[i - 1] == '\t' || text[i - 1] == '\n') {
+                scanLineCommentToEol(i);
+                continue;
+            }
         }
         if (traits.family == Family::Lua && c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
             scanLineCommentToEol(i);
@@ -569,6 +676,88 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
         }
 
         // ---- strings ------------------------------------------------------
+        // C# 逐字/原始/插值字符串（T1.1）以及 Python 三引号、JS/TS 模板串、
+        // Rust 生命周期（T1.2）必须先于通用单/双引号扫描处理。
+        if (traits.csharpStrings) {
+            const auto consume = [&](std::size_t end, StyleId style) {
+                emitSpan(out, text, i, end, line, i - lineStart, style, firstLine, lastLine);
+                for (std::size_t k = i; k < end; ++k) {
+                    if (text[k] == '\n') {
+                        ++line;
+                        lineStart = k + 1;
+                    }
+                }
+                i = end;
+            };
+            if (i + 2 < text.size() && text[i] == '$' && text[i + 1] == '@' && text[i + 2] == '"') {
+                consume(scanVerbatimString(text, i + 2), StyleId::String);
+                continue;
+            }
+            if (i + 2 < text.size() && text[i] == '@' && text[i + 1] == '$' && text[i + 2] == '"') {
+                consume(scanVerbatimString(text, i + 2), StyleId::String);
+                continue;
+            }
+            if (i + 1 < text.size() && text[i] == '@' && text[i + 1] == '"') {
+                consume(scanVerbatimString(text, i + 1), StyleId::String);
+                continue;
+            }
+            if (i + 1 < text.size() && text[i] == '$' && text[i + 1] == '"') {
+                consume(scanQuoted(text, i + 1, false), StyleId::String);
+                continue;
+            }
+            if (i + 3 < text.size() && text[i] == '"' && text[i + 1] == '"' && text[i + 2] == '"') {
+                consume(scanRawString(text, i), StyleId::String);
+                continue;
+            }
+            // $"..." / $@"..." / @$"..." / $"""...""" with multiple '$' sigils.
+            std::size_t dollars = 0;
+            while (i + dollars < text.size() && text[i + dollars] == '$') ++dollars;
+            if (dollars > 0 && i + dollars < text.size()) {
+                const std::size_t afterDollars = i + dollars;
+                if (afterDollars + 2 < text.size() && text[afterDollars] == '@' &&
+                    text[afterDollars + 1] == '"') {
+                    consume(scanVerbatimString(text, afterDollars + 1), StyleId::String);
+                    continue;
+                }
+                if (afterDollars + 2 < text.size() && text[afterDollars] == '"' &&
+                    text[afterDollars + 1] == '"' && text[afterDollars + 2] == '"') {
+                    consume(scanRawString(text, afterDollars), StyleId::String);
+                    continue;
+                }
+            }
+        }
+        if (traits.pythonTripleStrings && (c == '"' || c == '\'') && i + 2 < text.size() &&
+            text[i + 1] == c && text[i + 2] == c) {
+            const std::size_t end = scanTripleQuoted(text, i);
+            emitSpan(out, text, i, end, line, i - lineStart, StyleId::String, firstLine, lastLine);
+            for (std::size_t k = i; k < end; ++k) {
+                if (text[k] == '\n') {
+                    ++line;
+                    lineStart = k + 1;
+                }
+            }
+            i = end;
+            continue;
+        }
+        if (traits.jsTemplateStrings && c == '`') {
+            const std::size_t end = scanTemplateLiteral(text, i);
+            emitSpan(out, text, i, end, line, i - lineStart, StyleId::String, firstLine, lastLine);
+            for (std::size_t k = i; k < end; ++k) {
+                if (text[k] == '\n') {
+                    ++line;
+                    lineStart = k + 1;
+                }
+            }
+            i = end;
+            continue;
+        }
+        if (traits.rustLifetimes && c == '\'' && isRustLifetime(text, i)) {
+            std::size_t end = i + 2;
+            while (end < text.size() && (asciiIsAlnum(text[end]) || text[end] == '_')) ++end;
+            emitSpan(out, text, i, end, line, i - lineStart, StyleId::Type, firstLine, lastLine);
+            i = end;
+            continue;
+        }
         if (c == '"' || c == '\'') {
             const char quote = c;
             std::size_t end = i + 1;
@@ -621,6 +810,57 @@ std::vector<StyledSpan> HighlightMapper::lexicalHighlights(std::string_view text
                 }
                 i = end;
                 continue;
+            }
+        }
+
+        // ---- YAML / TOML keys & sections ---------------------------------
+        if (traits.yamlKeys || traits.tomlKeys) {
+            bool atLineStart = true;
+            for (std::size_t k = lineStart; k < i; ++k) {
+                if (!isSpace(text[k])) {
+                    atLineStart = false;
+                    break;
+                }
+            }
+            if (atLineStart) {
+                const std::size_t lineEndPos = text.find('\n', i);
+                const std::size_t lineEnd = lineEndPos == std::string_view::npos ? text.size() : lineEndPos;
+                if (traits.tomlKeys && c == '[') {
+                    std::size_t close = text.find(']', i);
+                    if (close != std::string_view::npos && close < lineEnd) {
+                        ++close;
+                        if (close < lineEnd && text[close] == ']') ++close;  // [[array]]
+                        emitSpan(out, text, i, close, line, i - lineStart, StyleId::Tag, firstLine, lastLine);
+                        i = close;
+                        continue;
+                    }
+                }
+                std::size_t keyStart = i;
+                if (traits.yamlKeys && c == '-') keyStart = skipSpace(text, i + 1);
+                const char separator = traits.tomlKeys ? '=' : ':';
+                const std::size_t separatorPos = text.find(separator, keyStart);
+                if (keyStart < lineEnd && separatorPos != std::string_view::npos &&
+                    separatorPos < lineEnd) {
+                    std::size_t keyEnd = separatorPos;
+                    while (keyEnd > keyStart && isSpace(text[keyEnd - 1])) --keyEnd;
+                    if (keyEnd > keyStart) {
+                        bool plainKey = true;
+                        for (std::size_t k = keyStart; k < keyEnd; ++k) {
+                            const char kc = text[k];
+                            if (!(asciiIsAlnum(kc) || kc == '_' || kc == '-' || kc == '.' || kc == '"' ||
+                                  kc == '\'' || kc == ' ' || kc == '/')) {
+                                plainKey = false;
+                                break;
+                            }
+                        }
+                        if (plainKey) {
+                            emitSpan(out, text, keyStart, keyEnd, line, keyStart - lineStart,
+                                     StyleId::Property, firstLine, lastLine);
+                            i = keyEnd;
+                            continue;
+                        }
+                    }
+                }
             }
         }
 

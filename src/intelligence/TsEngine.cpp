@@ -23,7 +23,6 @@ TSLanguage* tree_sitter_lua(void);
 TSLanguage* tree_sitter_json(void);
 TSLanguage* tree_sitter_cmake(void);
 TSLanguage* tree_sitter_markdown(void);
-TSLanguage* tree_sitter_markdown_inline(void);
 TSLanguage* tree_sitter_powershell(void);
 TSLanguage* tree_sitter_batch(void);
 }

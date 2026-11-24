@@ -198,7 +198,9 @@ private:
     void bindCommands();
     void updateCommandStates();
     void executeCommand(Command command);
-    void openMenuBarMenu(int index);
+    void openMenuBarMenu(int index,
+                         ThemedPopupMenu::OpenTrigger trigger =
+                             ThemedPopupMenu::OpenTrigger::LeftClick);
     void showCommandPalette();
 
     // ---- panels / view ------------------------------------------------------

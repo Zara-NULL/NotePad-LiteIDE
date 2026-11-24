@@ -243,8 +243,10 @@ TEST_CASE("Language identity from extension and file name", "[core][language]") 
     CHECK(LanguageFromExtension(".CPP") == LanguageId::Cpp);
     CHECK(LanguageFromExtension("C++") == LanguageId::Cpp);
     CHECK(LanguageFromExtension("hpp") == LanguageId::Cpp);
-    CHECK(LanguageFromExtension("h") == LanguageId::C);
-    CHECK(LanguageFromExtension("H") == LanguageId::C);
+    // v1.1.2 T1.3: the single source of truth maps .h/.H to C++ (matches
+    // LanguageRegistry and typical MSVC header usage).
+    CHECK(LanguageFromExtension("h") == LanguageId::Cpp);
+    CHECK(LanguageFromExtension("H") == LanguageId::Cpp);
     CHECK(LanguageFromExtension("c") == LanguageId::C);
     CHECK(LanguageFromExtension("lua") == LanguageId::Lua);
     CHECK(LanguageFromExtension("json") == LanguageId::Json);

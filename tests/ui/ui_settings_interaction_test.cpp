@@ -235,24 +235,27 @@ TEST_CASE("SettingsTab filtered rows keep accurate hit positions",
                         kRowHeight);
     const RectF micaSwitch = UiWidgetKit::switchBox(micaRow);
 
-    // Filter down to the Mica row: filtered-out rows keep their layout slot, so
-    // the remaining row must still be hit at exactly the same coordinates.
+    // v1.1.2 FUNC-R6-09: filtering is COMPACT. No theme card matches "Mica",
+    // so the theme section/grid collapses and the Mica row moves directly under
+    // the "渲染与表面" header (content.top + 30 DIP).
     fixture.tab().setFilterText("Mica");
     fixture.tab().paint(fixture.context(), area);
+    const RectF compactMicaRow = RectF::FromXYWH(content.left, content.top + 30.0f,
+                                                 content.width(), kRowHeight);
     const bool before = fixture.tab().settingsForTest().experimentalMica;
-    CHECK(ClickAt(fixture.tab(), CenterOf(micaSwitch)));
+    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactMicaRow))));
     CHECK(fixture.tab().settingsForTest().experimentalMica != before);
 
-    // The overlay-scrollbar row is filtered out: clicking its slot must NOT
-    // toggle it (no phantom hit through the scroll viewport).
-    fixture.tab().setFilterText("Mica");
-    fixture.tab().paint(fixture.context(), area);
+    // The overlay-scrollbar row is filtered out and occupies no slot: clicking
+    // where it would sit (right below the Mica row) must not toggle anything.
     const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
+    const RectF compactOverlayRow = RectF::FromXYWH(content.left, content.top + 30.0f + kRowHeight,
+                                                    content.width(), kRowHeight);
+    (void)ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactOverlayRow)));
+    CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
     const RectF overlayRow =
         RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 1), content.width(),
                         kRowHeight);
-    (void)ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(overlayRow)));
-    CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
 
     // Clearing the filter restores both rows.
     fixture.tab().setFilterText("");
@@ -276,22 +279,20 @@ TEST_CASE("SettingsTab top bar, filter typing and font slider drag respond",
 
     const RectF area = RectF::FromXYWH(0.0f, 0.0f, 1200.0f, 900.0f);
     fixture.tab().paint(fixture.context(), area);
-    const RectF content = ContentRect(area);
 
-    // ---- "打开 config.json" top-bar button fires its delegate ------------
-    const float openWidth = (std::clamp)(area.width() * 0.24f, 128.0f, 168.0f);
-    const RectF openConfig =
-        RectF::FromXYWH(area.right - openWidth - kPadding, area.top + 10.0f, openWidth, 30.0f);
+    // ---- top bar: use the real hit regions recorded by paint() -----------
+    // v1.1.2: never hard-code chrome geometry - hitRectForTest returns the
+    // production hit-test rectangle recorded for that action.
+    RectF openConfig{};
+    REQUIRE(fixture.tab().hitRectForTest(2 /*ActionOpenConfigJson*/, &openConfig));
+    CHECK_FALSE(openConfig.empty());
     CHECK(ClickAt(fixture.tab(), CenterOf(openConfig)));
     CHECK(openConfigClicks == 1);
 
-    // ---- real filter typing: click the input, type "Mica" ----------------
-    const float filterRight = openConfig.left - 12.0f;
-    const float filterLeftBound = area.left + kPadding + 108.0f;
-    const float filterWidth =
-        (std::min)(260.0f, (std::max)(120.0f, filterRight - filterLeftBound));
-    const RectF filterRect =
-        RectF::FromXYWH(filterRight - filterWidth, area.top + 10.0f, filterWidth, 30.0f);
+    // ---- real filter typing: click the real filter hit rect, type "Mica" --
+    RectF filterRect{};
+    REQUIRE(fixture.tab().hitRectForTest(1 /*ActionFilter*/, &filterRect));
+    CHECK_FALSE(filterRect.empty());
     CHECK(ClickAt(fixture.tab(), CenterOf(filterRect)));
     CHECK(fixture.tab().onChar(L'M'));
     CHECK(fixture.tab().onChar(L'i'));
@@ -302,18 +303,18 @@ TEST_CASE("SettingsTab top bar, filter typing and font slider drag respond",
     CHECK(fixture.tab().onChar(L'a'));
     fixture.tab().paint(fixture.context(), area);
 
-    const std::size_t themeCount = fixture.themeCount();
-    const RectF micaRow =
-        RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 0), content.width(),
-                        kRowHeight);
-    const RectF overlayRow =
-        RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 1), content.width(),
-                        kRowHeight);
+    // v1.1.2 compact filtering: hidden rows no longer keep a layout slot, so
+    // take the real Mica hit rect instead of assuming a y offset. The filtered
+    // overlay row has no hit at all - proof that filtering is compact.
+    RectF compactMicaRow{};
+    REQUIRE(fixture.tab().hitRectForTest(502 /*ActionMica*/, &compactMicaRow));
+    CHECK_FALSE(compactMicaRow.empty());
     const bool micaBefore = fixture.tab().settingsForTest().experimentalMica;
-    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(micaRow))));
+    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactMicaRow))));
     CHECK(fixture.tab().settingsForTest().experimentalMica != micaBefore);
     const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
-    (void)ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(overlayRow)));
+    RectF filteredOverlay{};
+    CHECK_FALSE(fixture.tab().hitRectForTest(403 /*ActionOverlayScrollbars*/, &filteredOverlay));
     CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
 
     // ---- font-size slider: press + drag right updates the setting --------
@@ -323,9 +324,9 @@ TEST_CASE("SettingsTab top bar, filter typing and font slider drag respond",
     REQUIRE(fixture.tab().activePage() == 1);
     fixture.tab().paint(fixture.context(), area);
 
-    const RectF sliderRow =
-        RectF::FromXYWH(content.left + 120.0f, content.top + 34.0f,
-                        (std::max)(80.0f, content.width() - 240.0f), kRowHeight);
+    RectF sliderRow{};
+    REQUIRE(fixture.tab().hitRectForTest(400 /*ActionFontSlider*/, &sliderRow));
+    CHECK_FALSE(sliderRow.empty());
     const RectF track = UiWidgetKit::sliderTrack(sliderRow);
     const float beforeSize = fixture.tab().settingsForTest().editor.fontSize;
     CHECK(fixture.tab().onMouseDown(PointF{track.left + 4.0f, sliderRow.center().y}));

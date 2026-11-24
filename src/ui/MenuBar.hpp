@@ -57,7 +57,9 @@ public:
     bool contains(PointF point) const { return bounds_.contains(point); }
 
     // Opens the popup for `index`; commands are dispatched through the delegate.
-    void openMenu(HWND owner, int index);
+    void openMenu(HWND owner, int index,
+                  ThemedPopupMenu::OpenTrigger trigger =
+                      ThemedPopupMenu::OpenTrigger::LeftClick);
     // SCREENSHOT ONLY (`--menu-capture N`): builds the same item list but shows
     // the popup modelessly (no nested loop, no command dispatch).
     void openMenuForCapture(HWND owner, int index);

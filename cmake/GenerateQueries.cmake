@@ -10,7 +10,6 @@ set(NPIDE_QUERY_GRAMMARS
     "json|tree-sitter-json"
     "cmake|tree-sitter-cmake"
     "markdown|tree-sitter-markdown"
-    "markdown-inline|tree-sitter-markdown-inline"
     "powershell|tree-sitter-powershell"
     "batch|tree-sitter-batch")
 

@@ -585,9 +585,9 @@ void MainWindow::buildMenus() {
     updateCommandStates();
 }
 
-void MainWindow::openMenuBarMenu(int index) {
+void MainWindow::openMenuBarMenu(int index, ThemedPopupMenu::OpenTrigger trigger) {
     if (index < 0) return;
-    menuBar_.openMenu(hwnd_, index);
+    menuBar_.openMenu(hwnd_, index, trigger);
     menuBar_.setHoveredIndex(-1);
     invalidateAll();
 }

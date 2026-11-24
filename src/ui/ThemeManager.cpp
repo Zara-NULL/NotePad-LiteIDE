@@ -292,6 +292,12 @@ Theme ThemeManager::MakeNotepadLightTheme() {
         ColorHex(0xE13B2E),  // Invalid
     };
     for (std::size_t i = 0; i < kStyleCount; ++i) code.syntax[i] = syntax[i];
+    // RAC-37 / UI-R6-01 / SR-13: the raw palette of this built-in theme is
+    // normalised so every syntax token / code foreground is readable on
+    // its own canvas (>= 4.5:1; High Contrast already exceeds 7:1 and is
+    // left untouched by the "only raise" backstop). Keep the call here so
+    // Make*Theme() is the single source of truth for JSON export and tests.
+    ensureThemeContrast(&t);
     return t;
 }
 
@@ -330,6 +336,16 @@ void ThemeManager::ensureThemeContrast(Theme* theme) {
     // Control border must stay visible against its own fill (>= 3.0:1).
     if (ContrastRatio(t.controlBorder, t.controlBackground) < 3.0f) {
         NudgeForegroundForContrast(&t.controlBorder, t.controlBackground, 3.0f);
+    }
+    // UI-R6-01 / SR-13: the code canvas is themed independently from the
+    // window, so an external skin may pair a dark editorBackground with an
+    // inherited light-scheme syntax palette. Keep every syntax token, the
+    // editor foreground and the gutter text >= 4.5:1 against the canvas.
+    constexpr float kCodeText = 4.5f;
+    NudgeForegroundForContrast(&t.code.editorForeground, t.code.editorBackground, kCodeText);
+    NudgeForegroundForContrast(&t.code.gutterForeground, t.code.editorBackground, kCodeText);
+    for (auto& syntaxColor : t.code.syntax) {
+        NudgeForegroundForContrast(&syntaxColor, t.code.editorBackground, kCodeText);
     }
 }
 
@@ -427,6 +443,12 @@ Theme ThemeManager::MakeSoftSlateDarkTheme() {
     code.findMatchBackground = ColorHex(0x5A4A1E);
     code.findCurrentMatchBackground = ColorHex(0x8A6A24);
     code.imeUnderline = ColorHex(0x7CB8F2);
+    // RAC-37 / UI-R6-01 / SR-13: the raw palette of this built-in theme is
+    // normalised so every syntax token / code foreground is readable on
+    // its own canvas (>= 4.5:1; High Contrast already exceeds 7:1 and is
+    // left untouched by the "only raise" backstop). Keep the call here so
+    // Make*Theme() is the single source of truth for JSON export and tests.
+    ensureThemeContrast(&t);
     return t;
 }
 
@@ -526,6 +548,12 @@ Theme ThemeManager::MakeWarmPaperLightTheme() {
     code.findMatchBackground = ColorHex(0xFFE9A8);
     code.findCurrentMatchBackground = ColorHex(0xFFC400);
     code.imeUnderline = ColorHex(0x8A5200);
+    // RAC-37 / UI-R6-01 / SR-13: the raw palette of this built-in theme is
+    // normalised so every syntax token / code foreground is readable on
+    // its own canvas (>= 4.5:1; High Contrast already exceeds 7:1 and is
+    // left untouched by the "only raise" backstop). Keep the call here so
+    // Make*Theme() is the single source of truth for JSON export and tests.
+    ensureThemeContrast(&t);
     return t;
 }
 
@@ -625,6 +653,44 @@ Theme ThemeManager::MakeHighContrastTheme() {
     code.findMatchBackground = ColorHex(0x6B5600);
     code.findCurrentMatchBackground = ColorHex(0xFFD700);
     code.imeUnderline = ColorHex(0xFFD700);
+    // UI-R6-01 / SR-13: the light-scheme syntax palette inherited from
+    // MakeNotepadLightTheme() is nearly invisible on the pure black canvas
+    // (e.g. Operator #1B1B1B is 1.12:1). Every one of the 23 StyleId slots is
+    // therefore restated here with a bright colour whose contrast ratio against
+    // #000000 is >= 7.0:1 (WCAG AAA for large text); operators, punctuation and
+    // plain text are pure white so brackets/semicolons never disappear.
+    const D2D1_COLOR_F highContrastSyntax[kStyleCount] = {
+        ColorHex(0xFFFFFF),  // Plain            21.00:1
+        ColorHex(0xFFD700),  // Keyword          14.97:1
+        ColorHex(0x66D9FF),  // Type             12.93:1
+        ColorHex(0xFFC878),  // Function         13.78:1
+        ColorHex(0x9CFF9C),  // String           17.20:1
+        ColorHex(0xFFA07A),  // Number           10.56:1
+        ColorHex(0xB9B9B9),  // Comment          10.70:1
+        ColorHex(0xFFFFFF),  // Operator         21.00:1
+        ColorHex(0xFFFFFF),  // Punctuation      21.00:1
+        ColorHex(0xFF9ED2),  // Preprocessor     11.07:1
+        ColorHex(0x7FE7FF),  // Constant         14.78:1
+        ColorHex(0xFFE66E),  // Variable         16.80:1
+        ColorHex(0xFFD1A3),  // Parameter        14.90:1
+        ColorHex(0xC8A2FF),  // Property         10.07:1
+        ColorHex(0xFFB3B3),  // Macro            12.35:1
+        ColorHex(0x66FFE0),  // Namespace        16.95:1
+        ColorHex(0xFF9F7F),  // Tag              10.52:1
+        ColorHex(0xFFD700),  // Attribute        14.97:1
+        ColorHex(0xFFFFFF),  // Heading          21.00:1
+        ColorHex(0xFFFF99),  // Emphasis         20.02:1
+        ColorHex(0x80D4FF),  // Link             12.78:1
+        ColorHex(0xFF8080),  // Error             8.65:1
+        ColorHex(0xFF8080),  // Invalid           8.65:1
+    };
+    for (std::size_t i = 0; i < kStyleCount; ++i) code.syntax[i] = highContrastSyntax[i];
+    // RAC-37 / UI-R6-01 / SR-13: the raw palette of this built-in theme is
+    // normalised so every syntax token / code foreground is readable on
+    // its own canvas (>= 4.5:1; High Contrast already exceeds 7:1 and is
+    // left untouched by the "only raise" backstop). Keep the call here so
+    // Make*Theme() is the single source of truth for JSON export and tests.
+    ensureThemeContrast(&t);
     return t;
 }
 
@@ -764,6 +830,12 @@ Theme ThemeManager::MakeIdeDarkTheme() {
         ColorHex(0xF48771),  // Invalid
     };
     for (std::size_t i = 0; i < kStyleCount; ++i) code.syntax[i] = syntax[i];
+    // RAC-37 / UI-R6-01 / SR-13: the raw palette of this built-in theme is
+    // normalised so every syntax token / code foreground is readable on
+    // its own canvas (>= 4.5:1; High Contrast already exceeds 7:1 and is
+    // left untouched by the "only raise" backstop). Keep the call here so
+    // Make*Theme() is the single source of truth for JSON export and tests.
+    ensureThemeContrast(&t);
     return t;
 }
 
@@ -774,6 +846,17 @@ bool ThemeManager::initialize(const std::filesystem::path& themesDirectory, std:
     softSlateDark_ = MakeSoftSlateDarkTheme();
     warmPaperLight_ = MakeWarmPaperLightTheme();
     highContrast_ = MakeHighContrastTheme();
+    // RAC-37 / UI-R6-01 / SR-13: the >= 4.5:1 code-canvas readability backstop
+    // applies to EVERY built-in theme, not only to externally loaded skins.
+    // High Contrast already satisfies its stricter >= 7:1 palette here (the
+    // backstop only raises colours that fall below 4.5:1), while the light/dark
+    // palettes get their sub-threshold tokens (e.g. Notepad Light preprocessor
+    // 3.95:1) brightened automatically.
+    ensureThemeContrast(&light_);
+    ensureThemeContrast(&dark_);
+    ensureThemeContrast(&softSlateDark_);
+    ensureThemeContrast(&warmPaperLight_);
+    ensureThemeContrast(&highContrast_);
     namedTheme_.clear();
     external_.clear();
     std::string osDarkError;

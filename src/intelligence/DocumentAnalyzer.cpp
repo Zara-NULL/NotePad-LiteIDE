@@ -101,12 +101,33 @@ struct BracketScanner {
     std::string_view text;
     LanguageId language = LanguageId::PlainText;
 
+    bool hashCommentLanguage() const {
+        switch (language) {
+            case LanguageId::CMake:
+            case LanguageId::Python:
+            case LanguageId::PowerShell:
+            case LanguageId::Yaml:
+            case LanguageId::Toml:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     bool skipLineComment(char c, std::size_t& i) const {
         const bool slashPair = c == '/' && i + 1 < text.size() && text[i + 1] == '/';
-        const bool hashComment = c == '#' && (language == LanguageId::CMake || language == LanguageId::Python ||
-                                              language == LanguageId::PowerShell || language == LanguageId::Batch);
         const bool luaComment =
             c == '-' && i + 1 < text.size() && text[i + 1] == '-' && language == LanguageId::Lua;
+        bool hashComment = false;
+        if (!slashPair && !luaComment && c == '#' && hashCommentLanguage()) {
+            if (language == LanguageId::Yaml || language == LanguageId::Toml) {
+                // YAML/TOML '#' only starts a comment at line start / after space;
+                // Batch is not a '#' comment language at all (FUNC-R6-03).
+                hashComment = i == 0 || text[i - 1] == '\n' || text[i - 1] == ' ' || text[i - 1] == '\t';
+            } else {
+                hashComment = true;
+            }
+        }
         if (!slashPair && !hashComment && !luaComment) return false;
         const std::size_t eol = text.find('\n', i);
         i = eol == std::string_view::npos ? text.size() : eol;
@@ -129,26 +150,111 @@ struct BracketScanner {
         return false;
     }
 
-    bool skipString(std::size_t& i) const {
-        const char quote = text[i];
-        if (quote != '"' && quote != '\'') return false;
-        std::size_t j = i + 1;
+    // Rust 'a / 'static / '_ are lifetimes; they must not swallow the line.
+    bool isRustLifetime(std::size_t quote) const {
+        if (quote + 1 >= text.size()) return false;
+        const char next = text[quote + 1];
+        if (!((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_')) return false;
+        std::size_t end = quote + 2;
+        while (end < text.size() && ((text[end] >= 'a' && text[end] <= 'z') ||
+                                     (text[end] >= 'A' && text[end] <= 'Z') ||
+                                     (text[end] >= '0' && text[end] <= '9') || text[end] == '_')) {
+            ++end;
+        }
+        return !(end < text.size() && text[end] == '\'' && end == quote + 2);
+    }
+
+    std::size_t scanQuoted(std::size_t quote, bool allowNewline) const {
+        const char delimiter = text[quote];
+        std::size_t j = quote + 1;
         while (j < text.size()) {
             if (text[j] == '\\' && j + 1 < text.size()) {
                 j += 2;
                 continue;
             }
-            if (text[j] == quote) {
-                i = j + 1;
-                return true;
-            }
-            if (text[j] == '\n') {
-                i = j;
-                return true;
+            if (text[j] == delimiter) return j + 1;
+            if (text[j] == '\n' && !allowNewline) return j;
+            ++j;
+        }
+        return text.size();
+    }
+
+    std::size_t scanVerbatim(std::size_t quote) const {
+        std::size_t j = quote + 1;
+        while (j < text.size()) {
+            if (text[j] == '"') {
+                if (j + 1 < text.size() && text[j + 1] == '"') {
+                    j += 2;
+                    continue;
+                }
+                return j + 1;
             }
             ++j;
         }
-        i = text.size();
+        return text.size();
+    }
+
+    bool skipString(std::size_t& i) const {
+        const char quote = text[i];
+        const bool isCSharp = language == LanguageId::CSharp;
+        const bool isPython = language == LanguageId::Python;
+        const bool isTemplate =
+            (language == LanguageId::JavaScript || language == LanguageId::TypeScript) && quote == '`';
+
+        if (isCSharp) {
+            const auto scanFrom = [&](std::size_t quotePos, bool verbatim) -> bool {
+                if (quotePos >= text.size() || text[quotePos] != '"') return false;
+                i = verbatim ? scanVerbatim(quotePos) : scanQuoted(quotePos, false);
+                return true;
+            };
+            if (quote == '@' && i + 1 < text.size() && text[i + 1] == '"') return scanFrom(i + 1, true);
+            if (quote == '$') {
+                std::size_t dollars = 0;
+                while (i + dollars < text.size() && text[i + dollars] == '$') ++dollars;
+                const std::size_t after = i + dollars;
+                if (after + 2 < text.size() && text[after] == '@' && text[after + 1] == '"') {
+                    return scanFrom(after + 1, true);
+                }
+                if (after + 3 < text.size() && text[after] == '"' && text[after + 1] == '"' &&
+                    text[after + 2] == '"') {
+                    const std::size_t close = text.find("\"\"\"", after + 3);
+                    i = close == std::string_view::npos ? text.size() : close + 3;
+                    return true;
+                }
+                if (after < text.size() && text[after] == '"') return scanFrom(after, false);
+                return false;
+            }
+            if (quote == '"' && i + 2 < text.size() && text[i + 1] == '"' && text[i + 2] == '"') {
+                const std::size_t close = text.find("\"\"\"", i + 3);
+                i = close == std::string_view::npos ? text.size() : close + 3;
+                return true;
+            }
+        }
+        if (isPython && (quote == '"' || quote == '\'') && i + 2 < text.size() &&
+            text[i + 1] == quote && text[i + 2] == quote) {
+            const std::size_t close = text.find(std::string(3, quote), i + 3);
+            i = close == std::string_view::npos ? text.size() : close + 3;
+            return true;
+        }
+        if (isTemplate) {
+            std::size_t j = i + 1;
+            while (j < text.size()) {
+                if (text[j] == '\\' && j + 1 < text.size()) {
+                    j += 2;
+                    continue;
+                }
+                if (text[j] == '`') {
+                    i = j + 1;
+                    return true;
+                }
+                ++j;
+            }
+            i = text.size();
+            return true;
+        }
+        if (language == LanguageId::Rust && quote == '\'' && isRustLifetime(i)) return false;
+        if (quote != '"' && quote != '\'') return false;
+        i = scanQuoted(i, false);
         return true;
     }
 };
@@ -561,7 +667,14 @@ struct DocumentAnalyzer::Impl {
             buildJsonTracker(*lastText);
             return true;
         }
-        if (!tree.valid()) return false;
+        if (!tree.valid()) {
+            // Non-Tree-sitter languages (C#/Rust/Go/JS/TS/Python/YAML/TOML):
+            // lexical brace/indent/section fallback keeps breadcrumbs & outline.
+            tracker.buildLexical(*lastText, language, /*includeFolds=*/false);
+            trackerValid = true;
+            scopesBuilt = true;
+            return true;
+        }
         tracker.build(engine, tree, *lastText, language, /*includeFolds=*/false);
         trackerValid = true;
         scopesBuilt = true;
@@ -587,7 +700,17 @@ struct DocumentAnalyzer::Impl {
         if (foldsBuilt) return trackerValid;
         if (!ensureScopes()) return false;
         if (isJsonLanguage()) return true;
-        if (!tree.valid() || !lastText) return false;
+        if (!tree.valid()) {
+            if (!lastText) return false;
+            tracker.buildLexical(*lastText, language, /*includeFolds=*/true);
+            trackerValid = true;
+            scopesBuilt = true;
+            foldsBuilt = true;
+            result.folds = tracker.folds();
+            result.outline = tracker.outline();
+            return true;
+        }
+        if (!lastText) return false;
         tracker.buildFolds(engine, tree, *lastText, language);
         foldsBuilt = true;
         result.folds = tracker.folds();

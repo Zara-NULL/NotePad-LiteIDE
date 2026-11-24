@@ -58,6 +58,11 @@ public:
     // Hand-written JSON / JSONC structure scanner. `text` is not retained.
     void buildJson(std::string_view text, LanguageId language);
 
+    // Lexical fallback for languages without a Tree-sitter grammar (C#, Rust,
+    // Go, JavaScript, TypeScript, Python, YAML, TOML): brace/indent blocks,
+    // class/function declarations, [sections] and top-level keys (T1.4).
+    void buildLexical(std::string_view text, LanguageId language, bool includeFolds = true);
+
     bool built() const;
     bool foldsBuilt() const;
     bool jsonMode() const;

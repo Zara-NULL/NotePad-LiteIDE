@@ -180,3 +180,31 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 | `UI-R5-03`/`BR-30` (P1) | 面包屑段宽漏 `2.0f` 图标间距导致 150%/200% 裁尾字母 | 统一 `kIconGap=2.0f` + 2 DIP 余量纳入 `segmentWidth()` | 面包屑 kIconGap+2 DIP 余量；150%/200% 截图尾字母完整 | ✅ |
 | `UI-R5-04`/`BR-31` (P2) | 文件树长路径 Tooltip 未接入；Tooltip 跨屏 DPI 未刷新 | `updateTooltip()` 增加文件树分支；`TooltipPopup` 复用/尺寸变化时同步 `context_` DPI | updateTooltip 文件树分支 + TooltipPopup 跨 DPI `forceDpi`（代码级） | ✅ |
 | `DOC-R5-01`/`BR-32` (P1) | 截图脚本手写非法 JSON 导致浅色/高对比/最近文件截图失真；ACCEPTANCE 版本与目标数矛盾、虚标 PASS | 改用 `tools/gen_capture_config.py`（`json.dumps`）生成隔离配置；新增 `tools/capture_v111_matrix.sh` 真点击矩阵 + 逐图断言（4 设置页互异、浅色/高对比各自独立、真点击菜单弹窗存在）；ACCEPTANCE 全篇版本/目标数/产物表统一 | `gen_capture_config.py`(json.dumps) + `capture_v111_matrix.sh` 19 图与逐图断言全 PASS；ACCEPTANCE 版本/目标数/产物表统一 | ✅ |
+
+## 10 六次审查整改（`VULN-NPIDE-005` → `v1.1.2`，14 项问题 / 16 项任务）
+
+### 10.0 用户实报“C# 等语言无高亮”的四重因果链
+
+1. **渲染门槛**：`DocumentAnalyzer` 对 8 种无 Tree-sitter 语言已正确生成词法高亮，但 `EditorViewport::drawTextLines()` 以 `analysis->treeSitterAvailable` 为条件整批丢弃 → 屏幕仅剩默认前景色（`FUNC-R6-01`，P0）。
+2. **词法错漏**：解封后暴露 C#（`jsonKeys` 误染、缺 `#region`/`@"..."`/`"""`/现代关键字）、Rust（`'a` 生命周期吞行）、Python/JS/TS（三引号/模板串）、YAML/TOML（键节与 `#` 注释括号）等系统性缺陷（`FUNC-R6-02/03`，P1）。
+3. **识别分裂**：`core/LanguageId` 与 `intelligence/LanguageRegistry` 两套扩展名表冲突（`.h`、`.luarc.json`、`.ipp/.inl/.jsx/.cts` 等）（`FUNC-R6-04`，P1）。
+4. **导航空置**：`WorkspaceSymbolIndex`/`BreadcrumbTracker` 对无 grammar 语言早退，大纲/折叠/符号/引用全空，且 `markdown_inline` 死链冗余（`FUNC-R6-05`，P2）。
+
+### 10.1 逐项整改记录
+
+| 编号 | 问题摘要 | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `FUNC-R6-01`/`BR-33` (P0) | 渲染层以 `treeSitterAvailable` 丢弃 8 种语言词法高亮；切语言不重排 | `EditorViewport` 改为按 `!highlights.empty() && language != PlainText` 应用全部词法高亮（含大文件降级）；状态栏切语言改 `relayoutAndPaint()` | `v112-demo-cs.png` C# 全语法着色（含 #region/@逐字串/raw/插值/现代关键字）；`--smoke`/`--open-settings` exit 0 | ✅ |
+| `FUNC-R6-02`/`BR-34` (P1) | C# 缺 `#region`/逐字/原始/插值串/现代关键字，`jsonKeys` 误染 | `HighlightMapper` 关闭 C# `jsonKeys`、开 `preprocessorHash`、新增 C# 字面量扫描；`LanguageRegistry` 补 18+ 现代关键字 | `tests/unit/intel_lexical.cpp` C# 14 断言 + `tests/ui/ui_language_lexical_test.cpp` 5 用例全过 | ✅ |
+| `FUNC-R6-03`/`BR-35` (P1) | Rust `'a` 吞行、Py 三引号、JS/TS 模板串、YAML/TOML 键节与括号注释缺失 | `HighlightMapper` 生命周期识别/多行串/模板串/`Family::Yaml|Toml` 键节；`BracketScanner` 同步识别 Rust 生命周期并跳过 YAML/TOML `#` 注释 | Rust/Py/TS/YAML/TOML 词法与 BracketScanner 用例全过（intel 77 cases/865 assertions） | ✅ |
+| `FUNC-R6-04`/`BR-36` (P1) | `LanguageId` 与 `LanguageRegistry` 双表分裂，`.luarc.json` 误判 Lua | `LanguageRegistry::fromExtension/fromPath` 全部委托 `core/LanguageId`，`.luarc.json`/`.luacheckrc`→Jsonc，补齐 `.ipp/.inl/.mdx/CMakeCache.txt/.clangd/.clang-tidy` | LanguageId 唯一真源 20 组一致性断言 + `tests/ui/core_language_consistency_test.cpp` 4 用例/163 断言 | ✅ |
+| `FUNC-R6-05`/`BR-37` (P2) | 8 种非 TS 语言导航全空；`markdown_inline` 死链 | `BreadcrumbTracker::buildLexical` 提供大括号/缩进/键节词法面包屑与折叠；`WorkspaceSymbolIndex` 放行非 TS 文件；移除 `markdown_inline` 三处死链 | 词法面包屑/折叠/大纲兜底用例通过；`markdown_inline` 三处死链 grep=0 | ✅ |
+| `FUNC-R6-06`/`BR-38` (P0) | 状态栏 3 选择器缺 `LeftClick` 松手秒关；`MenuBar` 硬编码吞键盘首击；点分隔线/禁用项关菜单 | 状态栏 3 处显式 `OpenTrigger::LeftClick`；`MenuBar::openMenu`/MainWindow 增加触发源参数（鼠标/Keyboard/F10）；`ThemedPopupMenu` 用 `GetKeyState` 校正首次释放并保持分隔线/禁用项不关闭 | 状态栏真实点击菜单持久显示截图 + 3 用例/28 断言（LeftClick/Keyboard/分隔线保持） | ✅ |
+| `FUNC-R6-07`/`BR-39` (P1) | `SettingsTab::paint()` 重复注入 6 个 chrome 命中导致 Tab 死循环 | 删除重复 `addChromeHit`，`hits_` 中 action 唯一 | 设置页 Tab/↓ 全遍历无死循环（a11y 用例） | ✅ |
+| `FUNC-R6-08`/`BR-40` (P1) | 设置页右键/越界拖拽粘连；`WM_SYSKEYDOWN` 吞 `Alt+F4/Alt+Space` | 设置页仅左键转发；onMouseUp 设置页/拖拽态不受 editorRect 限制；`WM_SYSKEYDOWN` 原样 `DefWindowProcW` | 右键无副作用/越界释放/Alt+F4 实测正常退出（真实键事件注入） | ✅ |
+| `FUNC-R6-09`/`BR-41` (P1) | 筛选大小写敏感留黑洞、字体下拉硬切覆盖自定义、色卡无高亮、预设不同步 flags | `rowVisible` 大小写不敏感 + 筛选紧凑收拢；字体列表可扩展且保留自定义；主题色卡回退 `activeThemeName()`；预设回调路由完整预设管线（flags/toolchainDialog/持久化） | 大小写不敏感紧凑筛选/自定义字体保留/色卡高亮/预设联动（a11y 用例 6/125） | ✅ |
+| `UI-R6-01`/`SR-13` (P0) | High Contrast 纯黑底语法色继承浅色，括号/分号对比度 1.12:1 | `MakeHighContrastTheme` 显式重写 23 项 syntax（≥7:1）；`ensureThemeContrast` 对 23 项 syntax + editorForeground/gutterForeground 实施 ≥4.5:1 自动提亮，并在 5 个 `Make*Theme` 工厂内统一调用 | 5 主题 23 项 syntax 最小对比度 4.51–8.65（HC 8.65 ≥7.0）；截图 `v112-demo-cs-contrast.png`；对比度用例 4/679 | ✅ |
+| `UI-R6-02`/`SR-14` (P1) | `ToolchainDialog` 跨屏 DPI 修改主窗口共享字体缩放 | 弹窗自建 `ownedFonts_` 绑定自身 DPI，删除对共享 `fonts_->setDpiScale` 的覆写 | ToolchainDialog 自建字体绑定本窗 DPI；跨屏合成消息后主窗像素 hash 不变（FONT_ISOLATION_PASS） | ✅ |
+| `UI-R6-03`/`BR-42` (P2) | 3 套 v2 主题 JSON 缺 `code`/`syntax` 段 | 新增独立导出器按 `Make*Theme()` 生成 `code`(14 键)+`syntax`(23 键) 并写入全部 5 套 JSON | 5 套 v2 JSON 均含 code(14)+syntax(23)，导出器生成；JSON 完整性用例通过 | ✅ |
+| `UI-R6-04`/`BR-43` (P2) | 欢迎页硬编码 `v1.1.0`、安全日志硬编码 `1.0.0` | MainWindow 注入 `NPIDE_VERSION_STRING` 到 WelcomeView；SanitizedLogger 改用版本宏 | 欢迎页截图 `v112-welcome-dark.png` 显示 v1.1.2；SanitizedLogger 使用版本宏 | ✅ |
+| `DOC-R6-01`/`BR-44` (P2) | ACCEPTANCE 日期/性能/9 目标表/`v110` 引用矛盾；缺多语言/无障碍/交互回归 | ACCEPTANCE 日期与版本、§4 基准、§5 表格补 `npide_test_ui` 行、归档图引用清理；新增 tests/ui 多语言/对比度/弹窗/设置交互用例与 tests/unit 词法/语言识别用例 | ACCEPTANCE 日期/版本/§4 基准/§5 九目标表/归档引用已清洗；新增 tests/ui 5 文件 + tests/unit 1 文件（39 cases/1330 assertions） | ✅ |

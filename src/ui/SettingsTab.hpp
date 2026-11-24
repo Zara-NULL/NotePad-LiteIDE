@@ -10,6 +10,10 @@
 // Debug/Release preset buttons (delegate callback), mouse drag support for the
 // font-size slider and clickable -/+ stepper regions, and a clamped scroll
 // viewport with a thin scrollbar.
+// v1.1.2 fixes (FUNC-R6-07/09): unique chrome hits (no duplicated Tab nodes),
+// case-insensitive compact filtering with hidden empty sections, extensible
+// font-family cycling that preserves custom fonts, and theme-card selection
+// falling back to the active theme name.
 #pragma once
 
 #include <windows.h>
@@ -56,7 +60,10 @@ public:
 
     void paint(D2DContext& context, const RectF& area);
     bool onMouseMove(PointF point);
-    bool onMouseDown(PointF point);
+    // v1.1.2 (FUNC-R6-08/T2.3): `button` lets the host forward right/middle
+    // presses; a non-left press must never start a slider drag or change a
+    // value (it only reports whether a control was hit).
+    bool onMouseDown(PointF point, MouseButton button = MouseButton::Left);
     bool onMouseUp(PointF point);
     bool onMouseWheel(PointF point, float delta);
     bool onKeyDown(WPARAM key);
@@ -69,6 +76,12 @@ public:
     void setFilterText(std::string_view text);
     float scrollOffsetForTest() const { return scrollOffset_; }
     float maxScrollForTest() const { return maxScroll_; }
+    int focusActionForTest() const { return focusAction_; }
+    bool sliderDraggingForTest() const { return draggingSlider_; }
+    int visibleHitCountForTest() const { return static_cast<int>(hits_.size()); }
+    // v1.1.2: action -> last painted hit rectangle (tests click the real rect
+    // after a filtering repaint instead of assuming preserved layout slots).
+    bool hitRectForTest(int action, RectF* out) const;
     // Applies the chrome layout (top bar + navigation) and records the chrome
     // hit rects without needing a Direct2D target. Content-control hits are only
     // produced by a real paint() pass (tests use a hidden window + D2DContext).
@@ -98,6 +111,10 @@ private:
     void setSliderFromPoint(PointF point);
     bool hitAt(PointF point, int* action) const;
     void moveFocus(int delta);
+    // v1.1.2 T2.3: extensible monospace family list that preserves a custom
+    // configured family instead of hard-overwriting it.
+    std::vector<std::string> FontFamilyChoices(const std::string& current) const;
+    void cycleFontFamily();
     void clampScroll();
     void drawScrollbar(D2DContext& context);
     float currentPageContentHeight() const;
@@ -108,6 +125,8 @@ private:
     Delegate delegate_;
     AppSettings settings_;
     std::string themeName_;
+    // Remembered custom family so cycling the dropdown never loses it.
+    std::string customFontFamily_;
     std::wstring filter_;
     bool filterFocused_ = false;
     Page page_ = Page::Appearance;

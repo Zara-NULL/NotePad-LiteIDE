@@ -121,7 +121,7 @@ struct SanitizedLogger::Impl {
     std::ofstream file;
     std::uint64_t fileBytes = 0;
     std::uint64_t sinceFlushBytes = 0;
-    std::string version = "1.0.0";
+    std::string version = NPIDE_VERSION_STRING;  // UI-R6-04 single source
 
     void pushRecord(LogRecord record) {
         if (ringCapacity == 0) return;

@@ -136,14 +136,14 @@ std::vector<ThemedMenuItem> MenuBar::buildMenuItems(int index) const {
     return items;
 }
 
-void MenuBar::openMenu(HWND owner, int index) {
+void MenuBar::openMenu(HWND owner, int index, ThemedPopupMenu::OpenTrigger trigger) {
     if (owner == nullptr || index < 0 || index >= static_cast<int>(menus_.size())) return;
     if (!popup_.initialized()) return;
     std::vector<ThemedMenuItem> items = buildMenuItems(index);
     const POINT anchor = screenAnchor(owner, index);
     openIndex_ = index;
     const UINT selected =
-        popup_.show(owner, std::move(items), anchor, false, ThemedPopupMenu::OpenTrigger::LeftClick);
+        popup_.show(owner, std::move(items), anchor, false, trigger);
     openIndex_ = -1;
     if (selected != 0 && delegate_.onCommand) {
         delegate_.onCommand(static_cast<Command>(selected));

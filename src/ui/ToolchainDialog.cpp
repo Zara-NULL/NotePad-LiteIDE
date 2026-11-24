@@ -124,35 +124,36 @@ bool ToolchainDialog::visible() const {
 
 void ToolchainDialog::initializeVisuals() {
     if (hwnd_ == nullptr) return;
-    // The dialog always owns a Direct2D context for its own HWND - injected
-    // host visuals only replace the font / theme / icon singletons, never the
-    // render target (a target cannot be shared across windows).
+    // The dialog always owns a Direct2D context for its own HWND - a render
+    // target cannot be shared across windows.
     if (!d2d_) d2d_ = std::make_shared<D2DContext>();
     if (!d2d_->valid()) {
         std::string error;
         d2d_->initialize(hwnd_, &error);
     }
-    if (injectedFonts_ != nullptr && injectedTheme_ != nullptr && injectedIcons_ != nullptr) {
-        fonts_ = injectedFonts_;
-        theme_ = injectedTheme_;
-        icons_ = injectedIcons_;
-        return;
-    }
-    if (!fonts_ && d2d_) {
-        ownedFonts_ = std::make_unique<FontManager>();
+    // T2.4 / UI-R6-02 / SR-14: this dialog ALWAYS owns its FontManager bound to
+    // its own DPI. The host FontManager is shared by every MainWindow component
+    // and must never be rescaled from a secondary-monitor dialog (that used to
+    // corrupt the main window's text layout after a cross-screen drag).
+    if (!ownedFonts_) ownedFonts_ = std::make_unique<FontManager>();
+    if (fonts_ != ownedFonts_.get() || ownedFonts_->dpiScale() != scale_) {
         ownedFonts_->initialize(d2d_->dwriteFactory(), EditorSettings{}, scale_);
-        fonts_ = ownedFonts_.get();
     }
-    if (!icons_ && d2d_) {
-        ownedIcons_ = std::make_unique<ImageAssets>();
-        ownedIcons_->initialize(d2d_.get());
-        icons_ = ownedIcons_.get();
-    }
-    if (!theme_) {
+    fonts_ = ownedFonts_.get();
+    if (injectedTheme_ != nullptr) {
+        theme_ = injectedTheme_;
+    } else if (!theme_) {
         ownedTheme_ = std::make_unique<ThemeManager>();
         ownedTheme_->initialize({}, nullptr);
         ownedTheme_->setMode(ThemeMode::System);
         theme_ = ownedTheme_.get();
+    }
+    if (injectedIcons_ != nullptr) {
+        icons_ = injectedIcons_;
+    } else if (!icons_) {
+        ownedIcons_ = std::make_unique<ImageAssets>();
+        ownedIcons_->initialize(d2d_.get());
+        icons_ = ownedIcons_.get();
     }
 }
 
@@ -832,10 +833,9 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             const DpiChangedArgs dpiArgs = ResolveDpiChanged(hwnd, wParam, lParam);
             dpi_ = static_cast<UINT>(dpiArgs.dpi + 0.5f);
             scale_ = dpiArgs.dpi / 96.0f;
+            // Only this dialog's own FontManager follows its monitor DPI; the
+            // host-shared FontManager is never touched (T2.4 / SR-14).
             if (ownedFonts_) ownedFonts_->setDpiScale(scale_);
-            // The injected host font manager is shared with the main window, so
-            // its scale must follow this dialog's monitor DPI as well.
-            if (fonts_ != nullptr && fonts_ != ownedFonts_.get()) fonts_->setDpiScale(scale_);
             if (d2d_ && d2d_->valid()) {
                 d2d_->onDpiChanged(dpiArgs.dpi, dpiArgs.width, dpiArgs.height);
             }

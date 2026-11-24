@@ -80,7 +80,8 @@ private:
     bool visible_ = false;
     std::vector<std::filesystem::path> recent_;
     std::vector<Target> targets_;
-    std::wstring version_ = L"v1.1.0";
+    // UI-R6-04: single version source (compiler definition from CMake).
+    std::wstring version_ = L"v" NPIDE_VERSION_STRING;
     int hoverTarget_ = -1;
     // Layout cache key so a paint never recomputes geometry needlessly.
     float laidOutWidth_ = -1.0f;

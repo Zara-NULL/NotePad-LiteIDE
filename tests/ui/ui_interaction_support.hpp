@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <filesystem>
 #include <mutex>
@@ -97,6 +98,48 @@ inline void DrainThreadMessages() {
     while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != FALSE) {
     }
 }
+
+// Deadlock escape hatch for popup tests: once the popup window has appeared, if
+// the nested show() loop is still running after `timeout`, deliver VK_ESCAPE
+// (and, as a last resort, a thread quit) so a broken popup can never hang CTest.
+// `Disarm()` is called right after the driver injected its input and wakes the
+// watchdog immediately, so healthy cases pay no extra latency.
+class PopupWatchdog {
+public:
+    PopupWatchdog(HWND popup, DWORD mainThreadId,
+                  std::chrono::milliseconds timeout = std::chrono::milliseconds(1500))
+        : popup_(popup), mainThreadId_(mainThreadId) {
+        thread_ = std::thread([this, timeout] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (condition_.wait_for(lock, timeout, [this] { return done_; })) return;
+            lock.unlock();
+            if (popup_ == nullptr || ::IsWindow(popup_) == FALSE) return;
+            ::PostMessageW(popup_, WM_KEYDOWN, VK_ESCAPE, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            if (::IsWindow(popup_) != FALSE) PostThreadQuit(mainThreadId_);
+        });
+    }
+    PopupWatchdog(const PopupWatchdog&) = delete;
+    PopupWatchdog& operator=(const PopupWatchdog&) = delete;
+    ~PopupWatchdog() { Disarm(); }
+
+    void Disarm() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            done_ = true;
+        }
+        condition_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    HWND popup_ = nullptr;
+    DWORD mainThreadId_ = 0;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool done_ = false;
+    std::thread thread_;
+};
 
 // Real DWrite factory + FontManager + ThemeManager fixture (no D2D window is
 // required: the popup creates its own D2D context on the first paint).

@@ -267,6 +267,10 @@ UINT ThemedPopupMenu::show(HWND owner, std::vector<ThemedMenuItem> items, POINT 
     // FUNC-R5-01: ignore only the release that belongs to the opening gesture.
     ignoreLeftRelease_ = trigger == OpenTrigger::LeftClick;
     ignoreRightRelease_ = trigger == OpenTrigger::RightClick;
+    // FUNC-R6-06: trust the physical button state as well (synthetic/replayed
+    // clicks and mixed keyboard+mouse gestures must not close instantly).
+    if ((::GetKeyState(VK_LBUTTON) & 0x8000) != 0) ignoreLeftRelease_ = true;
+    if ((::GetKeyState(VK_RBUTTON) & 0x8000) != 0) ignoreRightRelease_ = true;
     // The host may still own the mouse capture (it opened us from its own mouse
     // handler). Release it first so the popup can take over cleanly.
     if (::GetCapture() != nullptr) ::ReleaseCapture();
@@ -397,7 +401,17 @@ LRESULT ThemedPopupMenu::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
                 return 0;
             }
             const int row = hitRow(point);
-            if (row >= 0 && row == pressedRow_ && items_[static_cast<std::size_t>(row)].enabled) {
+            if (row < 0) {
+                // Separator / icon gutter: keep the menu open (FUNC-R6-06).
+                pressedRow_ = -1;
+                return 0;
+            }
+            if (!items_[static_cast<std::size_t>(row)].enabled) {
+                // Disabled entry: no action, menu stays open.
+                pressedRow_ = -1;
+                return 0;
+            }
+            if (row == pressedRow_) {
                 finish(items_[static_cast<std::size_t>(row)].id);
             } else {
                 finish(0);
