@@ -1603,6 +1603,22 @@ void EditorViewport::refreshSymbolHighlights() {
     // language-aware lexer) so only real code tokens can become occurrences.
     const std::string rawText = document_->buffer().text();
     const std::string text = BlankCommentsAndStrings(rawText, document_->language());
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): the mask fixed the *occurrence* scan, but a
+    // caret sitting inside a comment / string literal still produced a word and
+    // highlighted every real identifier with the same name. Reject the caret token
+    // itself when the lexer blanked out its first byte.
+    const Size caretLine = std::min(caret_.position.line, document_->lineCount() - 1);
+    const std::string caretLineText = lineText(caretLine);
+    Size caretTokenStart = std::min(caret_.position.column, caretLineText.size());
+    while (caretTokenStart > 0 &&
+           IsWordCodePoint(static_cast<unsigned char>(caretLineText[caretTokenStart - 1]))) {
+        --caretTokenStart;
+    }
+    const Size caretTokenOffset = document_->buffer().lineStart(caretLine) + caretTokenStart;
+    if (caretTokenOffset < text.size() && caretTokenOffset < rawText.size() &&
+        text[caretTokenOffset] != rawText[caretTokenOffset]) {
+        return;  // caret is inside a comment or a string literal
+    }
     const Size wordLength = word.size();
     Size lineStart = 0;
     Size line = 0;
@@ -1713,8 +1729,10 @@ void EditorViewport::endSnippetSession() { snippet_ = SnippetSession{}; }
 // Backspace / Delete, paste and undo / redo without per-path bookkeeping.
 void EditorViewport::syncSnippetSlotsForChange(const DocumentChange& change) {
     if (!snippet_.active || document_ == nullptr) return;
-    // undo()/redo() report an opaque change (offset/length 0): the offsets are
-    // re-derived from the before/after text diff in syncSnippetSlotsAfterTextRestore.
+    // v1.4.1 T4.1: undo()/redo() of a normal-size buffer now reports the real
+    // restored range, so the common offset mapper handles restores too. Only an
+    // opaque restore (oversized buffer) is re-derived from the text diff in
+    // syncSnippetSlotsAfterTextRestore().
     if (change.removedLength == 0 && change.insertedLength == 0) return;
     remapSnippetSlotsForChange(change.offset, change.removedLength, change.insertedLength);
 }
@@ -1762,6 +1780,14 @@ void EditorViewport::remapSnippetSlotsForChange(Size editStartBase, Size removed
     } else {
         snippet_.finalCaret = clampPos(editStart + inserted);
     }
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): keep the inserted-block baseline aligned
+    // as well, so a later full undo can be recognised (endSnippetIfInsertionReverted).
+    const long long insertStart = static_cast<long long>(snippet_.insertStart);
+    if (insertStart >= editEnd) {
+        snippet_.insertStart = clampPos(insertStart + delta);
+    } else if (insertStart >= editStart) {
+        snippet_.insertStart = clampPos(editStart + inserted);
+    }
 }
 
 // undo()/redo() replace the buffer contents through an opaque change record, so the
@@ -1787,6 +1813,26 @@ void EditorViewport::syncSnippetSlotsAfterTextRestore(const std::string& beforeT
     const Size inserted = afterText.size() - prefix - suffix;
     if (removed == 0 && inserted == 0) return;
     remapSnippetSlotsForChange(prefix, removed, inserted);
+}
+
+// v1.4.1 T4.1 (UI-R10-01 / BR-90): when an undo/redo restores the buffer to the
+// state before insertCompletion(), every placeholder has collapsed to [pos,pos)
+// and the still-active session made the next Tab jump into that ghost slot.
+// Close the session as soon as the inserted block is gone; a restore that brings
+// the block back (undo of an in-place placeholder edit) keeps the session alive.
+void EditorViewport::endSnippetIfInsertionReverted() {
+    if (!snippet_.active || document_ == nullptr) return;
+    for (const SnippetSlot& slot : snippet_.slots) {
+        if (slot.end > slot.start) return;  // a live placeholder still exists
+    }
+    const Size limit = document_->length();
+    const Size start = std::min(snippet_.insertStart, limit);
+    const Size length = std::min(snippet_.insertedText.size(), limit - start);
+    if (length == snippet_.insertedText.size() &&
+        document_->buffer().textRange(start, length) == snippet_.insertedText) {
+        return;  // the inserted block is present again
+    }
+    endSnippetSession();
 }
 
 // True when the pending deletion still overlaps one of the live placeholders, so
@@ -2084,44 +2130,61 @@ void EditorViewport::compensateFoldsForChange(const DocumentChange& change) {
     const Size newCount = document_->lineCount();
     const long long delta = static_cast<long long>(newCount) -
                             static_cast<long long>(lastKnownLineCount_);
-    if (delta != 0 && !foldedRegions_.empty()) {
-        const std::string snapshot = document_->buffer().text();
-        const Size offset = std::min<Size>(change.offset, snapshot.size());
-        const Size insertedEnd = std::min<Size>(offset + change.insertedLength, snapshot.size());
-        long long insertedLines = 0;
-        for (Size i = offset; i < insertedEnd; ++i) {
-            if (snapshot[i] == '\n') ++insertedLines;
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): undo()/redo() report the real restored
+    // line span + net line delta, so a restore is remapped exactly instead of
+    // being treated as an edit starting on line 0 (which shifted every collapsed
+    // region by the delta and destroyed folds inside the restored range).
+    const bool exactRestore = change.undoRedo && change.restoreRangeValid;
+    const long long shift = exactRestore ? change.lineDelta : delta;
+    if (shift != 0 && !foldedRegions_.empty()) {
+        long long first = 0;
+        long long last = 0;
+        long long editLine = 0;
+        long long lastInserted = 0;
+        if (exactRestore) {
+            // No text scan: the restored range already describes old-line space.
+            editLine = static_cast<long long>(change.firstRestoredLine);
+            first = editLine;
+            last = static_cast<long long>(change.lastRestoredLine);
+            lastInserted = last + shift;
+        } else {
+            const std::string snapshot = document_->buffer().text();
+            const Size offset = std::min<Size>(change.offset, snapshot.size());
+            const Size insertedEnd = std::min<Size>(offset + change.insertedLength, snapshot.size());
+            long long insertedLines = 0;
+            for (Size i = offset; i < insertedEnd; ++i) {
+                if (snapshot[i] == '\n') ++insertedLines;
+            }
+            // removedLines is derived from the net line-count delta: the edit added
+            // `insertedLines` line breaks and removed `removedLines` of them.
+            const long long removedLines = std::max<long long>(0, insertedLines - delta);
+            const Position editPos = document_->buffer().positionAt(offset);
+            editLine = static_cast<long long>(editPos.line);
+            const bool editAtLineStart = editPos.column == 0;
+            // v1.4.0 T0.1 (CORE-R9-01 / BR-70): a delete+insert (e.g. replacing one
+            // selected line with three) must shift every fold below the change by the
+            // NET offset `delta = insertedLines - removedLines`. The v1.3.0 code
+            // branched on `removedLines > 0` first and dropped `+insertedLines`, so
+            // every fold below a multi-line replace drifted up by the insertion count.
+            //
+            // Old document-line L maps to:
+            //   L > last  -> L + shift   (everything below the changed range)
+            //   L < first -> L           (untouched prefix; `first` is the first line
+            //                             the change starts on / the first fully
+            //                             erased line for column>0 edits)
+            //   otherwise -> editLine    (erased line: collapse onto the edit line)
+            first = editAtLineStart ? editLine : editLine + 1;
+            last = editAtLineStart ? editLine + removedLines - 1 : editLine + removedLines;
+            // Last surviving line of the inserted block; a fold end that fell inside
+            // the erased range is re-anchored here instead of disappearing outright.
+            lastInserted =
+                editAtLineStart ? editLine + insertedLines - 1 : editLine + insertedLines;
         }
-        // removedLines is derived from the net line-count delta: the edit added
-        // `insertedLines` line breaks and removed `removedLines` of them.
-        const long long removedLines = std::max<long long>(0, insertedLines - delta);
-        const Position editPos = document_->buffer().positionAt(offset);
-        const long long editLine = static_cast<long long>(editPos.line);
-        const bool editAtLineStart = editPos.column == 0;
-        // v1.4.0 T0.1 (CORE-R9-01 / BR-70): a delete+insert (e.g. replacing one
-        // selected line with three) must shift every fold below the change by the
-        // NET offset `delta = insertedLines - removedLines`. The v1.3.0 code
-        // branched on `removedLines > 0` first and dropped `+insertedLines`, so
-        // every fold below a multi-line replace drifted up by the insertion count.
-        //
-        // Old document-line L maps to:
-        //   L > last  -> L + delta   (everything below the changed range)
-        //   L < first -> L           (untouched prefix; `first` is the first line
-        //                             the change starts on / the first fully
-        //                             erased line for column>0 edits)
-        //   otherwise -> editLine    (erased line: collapse onto the edit line)
-        const long long first = editAtLineStart ? editLine : editLine + 1;
-        const long long last = editAtLineStart ? editLine + removedLines - 1
-                                               : editLine + removedLines;
         const auto mapLine = [&](long long line) -> long long {
-            if (line > last) return line + delta;
+            if (line > last) return line + shift;
             if (line < first) return line;
             return editLine;
         };
-        // Last surviving line of the inserted block; a fold end that fell inside
-        // the erased range is re-anchored here instead of disappearing outright.
-        const long long lastInserted =
-            editAtLineStart ? editLine + insertedLines - 1 : editLine + insertedLines;
         std::map<Size, Size> moved;
         for (const auto& entry : foldedRegions_) {
             const long long oldStart = static_cast<long long>(entry.first);
@@ -2131,7 +2194,7 @@ void EditorViewport::compensateFoldsForChange(const DocumentChange& change) {
             if (oldEnd < first) {
                 end = oldEnd;
             } else if (oldEnd > last) {
-                end = oldEnd + delta;
+                end = oldEnd + shift;
             } else {
                 end = std::max<long long>(start, lastInserted);
             }
@@ -2712,6 +2775,7 @@ void EditorViewport::onDocumentChanged(const DocumentChange& change) {
     lineLayouts_.clear();
     wrapMapDirty_ = true;
     metricsDirty_ = metricsDirty_ || document_->lineCount() != lineCountCache_;
+    lastRestoreRangeValid_ = change.undoRedo && change.restoreRangeValid;
     // v1.3.0 T2.1: keep the user's collapsed regions anchored while lines are
     // inserted / removed, then make sure the caret never sits in a hidden body.
     compensateFoldsForChange(change);
@@ -2719,6 +2783,10 @@ void EditorViewport::onDocumentChanged(const DocumentChange& change) {
     // v1.4.0 T4.7 (HL-R9-01 / BR-78): snippet tabstops follow the same change, so
     // Backspace / Delete / paste / undo / redo can no longer corrupt them.
     syncSnippetSlotsForChange(change);
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): an exact undo/redo restore may have
+    // removed the entire inserted snippet; close the session so the collapsed
+    // [pos, pos) slots can no longer hijack Tab.
+    if (change.undoRedo && change.restoreRangeValid) endSnippetIfInsertionReverted();
     if (analyzer_ != nullptr) analyzer_->notifyChange(change);
     if (document_) {
         const Size count = std::max<Size>(1, document_->lineCount());
@@ -2915,9 +2983,12 @@ void EditorViewport::insertTextAtCaret(std::string_view text) {
 
 void EditorViewport::undo() {
     if (!document_) return;
-    // v1.4.0 T4.7 (HL-R9-01 / BR-78): DocumentChange for undo is opaque, so keep
-    // the pre-undo text to re-derive the replaced range for live snippet slots.
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): undo()/redo() report the real restored
+    // range, and the document-change listener already remapped the collapsed
+    // folds and live snippet slots through it. The pre-restore text is only kept
+    // for the legacy fallback when the restore stays opaque (huge buffer).
     const std::string beforeText = snippet_.active ? document_->buffer().text() : std::string();
+    lastRestoreRangeValid_ = false;
     if (!document_->undo()) return;
     lineLayouts_.clear();
     wrapMapDirty_ = true;
@@ -2927,7 +2998,10 @@ void EditorViewport::undo() {
     }
     if (analyzer_ != nullptr) analyzer_->notifyFullReload();
     if (analyzer_ != nullptr) analyzer_->setDocument(document_);
-    if (!beforeText.empty()) syncSnippetSlotsAfterTextRestore(beforeText);
+    if (!lastRestoreRangeValid_) {
+        if (!beforeText.empty()) syncSnippetSlotsAfterTextRestore(beforeText);
+        endSnippetIfInsertionReverted();
+    }
     ensureCaretVisible();
     resetCaretBlink();
     onCaretMoved(true);
@@ -2937,6 +3011,7 @@ void EditorViewport::undo() {
 void EditorViewport::redo() {
     if (!document_) return;
     const std::string beforeText = snippet_.active ? document_->buffer().text() : std::string();
+    lastRestoreRangeValid_ = false;
     if (!document_->redo()) return;
     lineLayouts_.clear();
     wrapMapDirty_ = true;
@@ -2946,7 +3021,10 @@ void EditorViewport::redo() {
     }
     if (analyzer_ != nullptr) analyzer_->notifyFullReload();
     if (analyzer_ != nullptr) analyzer_->setDocument(document_);
-    if (!beforeText.empty()) syncSnippetSlotsAfterTextRestore(beforeText);
+    if (!lastRestoreRangeValid_) {
+        if (!beforeText.empty()) syncSnippetSlotsAfterTextRestore(beforeText);
+        endSnippetIfInsertionReverted();
+    }
     ensureCaretVisible();
     resetCaretBlink();
     onCaretMoved(true);
@@ -2976,6 +3054,10 @@ void EditorViewport::insertCompletion(std::string_view text) {
     endSnippetSession();
     if (!parsed.slots.empty()) {
         snippet_.active = true;
+        // v1.4.1 T4.1 (UI-R10-01 / BR-90): remember the inserted block so a full
+        // undo can be detected even after every slot collapsed.
+        snippet_.insertStart = insertAt;
+        snippet_.insertedText = insert;
         snippet_.finalCaret = insertAt + std::min(parsed.finalCaret, insert.size());
         snippet_.slots.reserve(parsed.slots.size());
         for (const auto& slot : parsed.slots) {
@@ -3196,7 +3278,19 @@ bool EditorViewport::handleKeyDown(WPARAM wParam, LPARAM lParam) {
             // v1.2.0 T2.5: Tab advances through the remaining snippet tabstops
             // (${1:arg} -> ${2:arg} -> ... -> $0) before falling back to indent.
             if (snippet_.active && document_ != nullptr) {
-                if (snippet_.next < snippet_.slots.size()) {
+                bool haveLiveSlot = false;
+                for (const SnippetSlot& slot : snippet_.slots) {
+                    if (slot.end > slot.start) {
+                        haveLiveSlot = true;
+                        break;
+                    }
+                }
+                // v1.4.1 T4.1 (UI-R10-01 / BR-90): never jump into a degenerate
+                // [pos, pos) ghost slot; a session without a live placeholder is
+                // stale (e.g. the whole insertion was undone).
+                if (!haveLiveSlot) {
+                    endSnippetSession();
+                } else if (snippet_.next < snippet_.slots.size()) {
                     const SnippetSlot& slot = snippet_.slots[snippet_.next];
                     Caret selection;
                     selection.anchor = document_->buffer().positionAt(
@@ -3208,13 +3302,14 @@ bool EditorViewport::handleKeyDown(WPARAM wParam, LPARAM lParam) {
                     ++snippet_.next;
                     resetCaretBlink();
                     return true;
+                } else {
+                    const Size finalCaret =
+                        std::min(snippet_.finalCaret, document_->length());
+                    endSnippetSession();
+                    setCaretOffset(finalCaret, false);
+                    ensureCaretVisible();
+                    return true;
                 }
-                const Size finalCaret =
-                    std::min(snippet_.finalCaret, document_->length());
-                endSnippetSession();
-                setCaretOffset(finalCaret, false);
-                ensureCaretVisible();
-                return true;
             }
             if (caret_.hasSelection() || ctrl) {
                 indentSelection(shift);

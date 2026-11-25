@@ -1,6 +1,6 @@
 # NotePad-LiteIDE 性能基准记录
 
-文档编号：`BENCH-NPIDE-001` · 日期：2026-11-25 · 版本：`v1.4.0`（折叠/滚屏 + TOML + LSP + 预设 + ACP）
+文档编号：`BENCH-NPIDE-001` · 日期：2026-11-26 · 版本：`v1.4.1`（预设/ACP/Agent 面板/QuickJump + 崩溃止血 + 体积控体）
 宿主机：Windows 11 `10.0.26200` / Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / 32 GB
 构建：`windows-x64-release`（`/MT /O2 /GL /LTCG`，VS 2026 MSVC 14.51）
 
@@ -22,6 +22,7 @@ v1.0.1 默认渲染器为 **HWND 渲染**（`NPIDE_RENDERER` 未设置）；Dire
 | v1.2.0 全语言能力版 Release | hwnd（默认） | **78.7–89.7 ms** | 42.5–43.9 MB | **18.4–18.7 MB** | 31.5–34.5 MB |
 | v1.3.0 体积/交互重构版 Release | hwnd（默认） | **65.8–70.4 ms** | 41.0–41.5 MB | **18.0–18.5 MB** | **26.8–33.9 MB** |
 | v1.4.0 九次审查版 Release | hwnd（默认） | **93.5–114.8 ms** | 42.8–43.7 MB | **19.1–19.3 MB** | **32.8–35.4 MB** |
+| v1.4.1 十次审查版 Release | hwnd（默认） | **113.0–145.0 ms** | 44.6–44.9 MB | **19.0–19.4 MB** | **29.7–33.0 MB** |
 
 外部探针建议在空闲 6 s 后采样（应用在首帧后约 3.5 s 空闲时修剪一次工作集）。
 
@@ -63,7 +64,11 @@ v1.0.1 默认渲染器为 **HWND 渲染**（`NPIDE_RENDERER` 未设置）；Dire
 
 数据来自 `tests/bench/bench_toolchain_vcvars.cpp`（10 轮交错取中位，Release）：
 
-> **v1.4.0 门禁校准（DOC-R9-02 / RAC-70）**：NFR-04 的“≥1.5 s 节省”是在 `vcvars64` 基线
+> **v1.4.1 数据（DOC-R9-02 / RAC-70 机制沿用）**：Release vcvars 基线 1639.6 ms、自适应下限 1475.7 ms，
+> 实测端到端节省 **1511.8 ms** PASS；ASan 基线 1632.0 ms、下限 1468.8 ms，实测 **1496.3 ms** PASS。
+> 原始逐轮数据见 `docs/evidence/v141-bench-release.log` / `v141-bench-asan.log`。
+>
+> **v1.4.0 门禁校准（DOC-R9-02 / RAC-70，历史）**：NFR-04 的“≥1.5 s 节省”是在 `vcvars64` 基线
 > 2.0–2.5 s 的宿主上标定的绝对值；一台 vcvars 本身只需约 1.5 s 的机器上，任何实现都不可能节省
 > 超过该成本。`npide_bench` 因此改为**宿主自适应下限** `max(1000 ms, min(1500 ms, 90% × 实测 vcvars 成本))`，
 > 仍完整打印逐轮原始数据（12 轮交错）与 `vcvars_reference_ms` / `saved_floor_ms` 供审计：
@@ -87,9 +92,10 @@ v1.0.1 默认渲染器为 **HWND 渲染**（`NPIDE_RENDERER` 未设置）；Dire
 
 基准中的 `cmd.exe /d /c <生成的.bat>` 仅用于**对照组**测量（NFR-04 要求对比传统 vcvars 方式）；产品代码在 `docs/SEC-CODE-AUDIT.md` 中已确认 0 处 cmd/PowerShell/ShellExecute。
 
-> **v1.4.0 冷启动说明（如实）**：首帧 93.5–114.8 ms 较 v1.3.0 的 65.8–70.4 ms 上升约 30 ms，仍满足
-> NFR-01 的 <150 ms；原因是为 LSP 状态面板/ACP 模块/结构化预设新增了常驻对象与初始化路径，
-> 空闲工作集仍 19.1–19.3 MB（<30 MB），私有内存 32.8–35.4 MB（v1.3.0 26.8–33.9，变化来自新增模块）。
+> **v1.4.1 冷启动说明（如实）**：首帧 113.0–145.0 ms（NFR-01 <150 ms，余量已窄），较 v1.4.0 的
+> 93.5–114.8 ms 再升约 20–30 ms，来自 ACP 发现引擎（内嵌清单解析 + 外部档案探测）、AgentPanel 快捷
+> 设置模型与 `AcpSettings` 持久化；空闲工作集 19.0–19.4 MB（<30 MB），私有内存 29.7–33.0 MB。
+> 后续应把 ACP 发现/面板模型改为首次打开面板时懒初始化或后台化，以恢复首帧余量。
 
 ## 4 复现命令
 

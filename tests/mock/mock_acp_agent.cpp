@@ -16,6 +16,15 @@
 //       sends fs/write_text_file and reports whether the client approved
 //   --scenario terminal-untrusted
 //       sends terminal/create with an escaping cwd and reports the rejection
+//   --scenario permission
+//       sends session/request_permission and reports the host outcome
+//   --scenario terminal-rounds
+//       six create/output/wait_for_exit/release rounds (RAC-75: > 4 rounds must
+//       not exhaust the terminal limit)
+//   --scenario read-window
+//       sends fs/read_text_file with line=2 limit=1 and echoes the window
+//   --scenario exit-now
+//       exits with code 1 immediately (crash-circuit test)
 //
 // `--self-test` runs pure protocol assertions (framing/ids/limits) and exits 0.
 // The agent speaks NDJSON on stdin/stdout and never uses the network.
@@ -32,6 +41,7 @@
 #include <vector>
 
 #include "acp/AcpProtocol.hpp"
+#include "core/Encoding.hpp"
 
 namespace {
 
@@ -82,6 +92,7 @@ struct AgentState {
     std::string workspace;
     std::string path;
     std::string content = "mock agent content";
+    std::string terminalExe;
 };
 
 void SendUpdate(const Json& params) {
@@ -94,7 +105,11 @@ struct ReverseResult {
     bool isError = false;
     int errorCode = 0;
     std::string errorMessage;
-    std::string text;
+    std::string text;        // result.content
+    std::string terminalId;  // result.terminalId
+    std::string output;      // result.output
+    std::string outcome;     // result.outcome.outcome
+    long long exitCode = 0;  // result.exitCode
 };
 
 ReverseResult SendReverseRequest(AgentState& state, std::string_view method, Json params) {
@@ -113,11 +128,34 @@ ReverseResult SendReverseRequest(AgentState& state, std::string_view method, Jso
         result.errorMessage = response->errorMessage;
         return result;
     }
-    if (response->result.is_object() && response->result.contains("content") &&
-        response->result["content"].is_string()) {
+    if (!response->result.is_object()) return result;
+    if (response->result.contains("content") && response->result["content"].is_string()) {
         result.text = response->result["content"].get<std::string>();
     }
+    if (response->result.contains("terminalId") &&
+        response->result["terminalId"].is_string()) {
+        result.terminalId = response->result["terminalId"].get<std::string>();
+    }
+    if (response->result.contains("output") && response->result["output"].is_string()) {
+        result.output = response->result["output"].get<std::string>();
+    }
+    if (response->result.contains("exitCode") &&
+        response->result["exitCode"].is_number_integer()) {
+        result.exitCode = response->result["exitCode"].get<long long>();
+    }
+    if (response->result.contains("outcome") && response->result["outcome"].is_object()) {
+        const Json& outcome = response->result["outcome"];
+        if (outcome.contains("outcome") && outcome["outcome"].is_string()) {
+            result.outcome = outcome["outcome"].get<std::string>();
+        }
+    }
     return result;
+}
+
+void SendUpdateText(const std::string& text) {
+    SendUpdate(Json{{"sessionId", "mock-session-1"},
+                    {"update", Json{{"sessionUpdate", "agent_message_chunk"},
+                                    {"content", Json{{"type", "text"}, {"text", text}}}}}});
 }
 
 void HandlePrompt(AgentState& state) {
@@ -183,24 +221,108 @@ void HandlePrompt(AgentState& state) {
                                         {"content", Json{{"type", "text"}, {"text", summary}}}}}});
         return;
     }
+    if (state.scenario == "permission") {
+        ReverseResult permission = SendReverseRequest(
+            state, "session/request_permission",
+            Json{{"sessionId", "mock-session-1"},
+                 {"toolCall", Json{{"title", "Apply edit"}, {"toolCallId", "tc-1"}}},
+                 {"options", Json::array({Json{{"optionId", "allow_once"},
+                                               {"name", "Allow"},
+                                               {"kind", "allow_once"}},
+                                          Json{{"optionId", "reject_once"},
+                                               {"name", "Reject"},
+                                               {"kind", "reject_once"}}})}});
+        std::string summary = "permission:no-response";
+        if (permission.responseReceived) {
+            if (permission.isError) {
+                summary = "permission:error:" + std::to_string(permission.errorCode);
+            } else {
+                summary = "permission:" +
+                          (permission.outcome.empty() ? std::string("empty")
+                                                      : permission.outcome);
+            }
+        }
+        SendUpdateText(summary);
+        return;
+    }
+    if (state.scenario == "terminal-rounds") {
+        // RAC-75: release must decrement the live count, so six sequential
+        // rounds work even though kAcpMaxTerminals is four.
+        std::string firstOutput;
+        std::string summary = "terminal-rounds:ok:0";
+        int accepted = 0;
+        for (int round = 0; round < 6; ++round) {
+            ReverseResult created = SendReverseRequest(
+                state, "terminal/create",
+                Json{{"command", state.terminalExe.empty()
+                                     ? std::string("npide_mock_acp_agent.exe")
+                                     : state.terminalExe},
+                     {"args", Json::array({"round-" + std::to_string(round)})},
+                     {"cwd", "."}, {"outputByteLimit", 4096},
+                     {"sessionId", "mock-session-1"}});
+            if (!created.responseReceived || created.isError ||
+                created.terminalId.empty()) {
+                summary = "terminal-rounds:create-failed:" + std::to_string(round) + ":" +
+                          std::to_string(created.errorCode);
+                SendUpdateText(summary);
+                return;
+            }
+            const Json idParams = Json{{"terminalId", created.terminalId},
+                                       {"sessionId", "mock-session-1"}};
+            ReverseResult output = SendReverseRequest(state, "terminal/output", idParams);
+            ReverseResult exited = SendReverseRequest(state, "terminal/wait_for_exit", idParams);
+            ReverseResult released = SendReverseRequest(state, "terminal/release", idParams);
+            if (!output.responseReceived || output.isError || !exited.responseReceived ||
+                exited.isError || !released.responseReceived || released.isError) {
+                summary = "terminal-rounds:round-failed:" + std::to_string(round);
+                SendUpdateText(summary);
+                return;
+            }
+            if (round == 0) firstOutput = output.output;
+            ++accepted;
+        }
+        summary = "terminal-rounds:ok:" + std::to_string(accepted) + ":" + firstOutput;
+        SendUpdateText(summary);
+        return;
+    }
+    if (state.scenario == "read-window") {
+        ReverseResult read = SendReverseRequest(
+            state, "fs/read_text_file",
+            Json{{"path", state.path}, {"line", 2}, {"limit", 1},
+                 {"sessionId", "mock-session-1"}});
+        std::string summary = "window:no-response";
+        if (read.responseReceived) {
+            summary = read.isError ? ("window:error:" + std::to_string(read.errorCode))
+                                   : ("window:" + read.text);
+        }
+        SendUpdateText(summary);
+        return;
+    }
     // handshake scenario: no streaming, just the final result.
 }
 
-int RunAgent(int argc, char** argv) {
+int RunAgent(int argc, wchar_t** argv) {
     AgentState state;
     for (int i = 1; i < argc; ++i) {
-        const std::string_view argument = argv[i];
+        // v1.4.1: main() receives the CRT's ANSI conversion and mangles
+        // non-ASCII paths; wmain + WideToUtf8 keeps UTF-8 arguments intact.
+        const std::string argument = npide::WideToUtf8(argv[i]);
         const bool hasNext = i + 1 < argc;
+        const auto nextValue = [argv, &i]() { return npide::WideToUtf8(argv[++i]); };
         if (argument == "--scenario" && hasNext) {
-            state.scenario = argv[++i];
+            state.scenario = nextValue();
         } else if (argument == "--workspace" && hasNext) {
-            state.workspace = argv[++i];
+            state.workspace = nextValue();
         } else if (argument == "--path" && hasNext) {
-            state.path = argv[++i];
+            state.path = nextValue();
         } else if (argument == "--content" && hasNext) {
-            state.content = argv[++i];
+            state.content = nextValue();
+        } else if (argument == "--terminal-exe" && hasNext) {
+            state.terminalExe = nextValue();
         }
     }
+    // Crash-circuit test: die immediately with an abnormal exit code.
+    if (state.scenario == "exit-now") return 1;
     for (;;) {
         const auto message = ReadMessage();
         if (!message.has_value()) break;
@@ -313,6 +435,29 @@ int RunSelfTest() {
     lines.clear();
     std::string oversized(200, 'x');
     check(!framer.feed(oversized, &lines, &error), "over-limit rejected");
+    // v1.4.1 (ACP-R10-03): the tail of the oversized line is discarded up to
+    // '\n' and the very next frame is still parsed.
+    lines.clear();
+    check(framer.feed("tail-of-oversized\n{\"ok\":1}\n", &lines, &error),
+          "recovered after over-limit discard");
+    check(lines.size() == 1 && lines[0] == "{\"ok\":1}", "frame after oversized line");
+
+    // v1.4.1: JSON-RPC `"id": null` is a distinct first-class id, not integer 0.
+    npide::acp::JsonRpcId nullId;
+    nullId.hasValue = true;
+    nullId.isNull = true;
+    const std::string nullLine = npide::acp::encodeResult(nullId, Json{{"ok", true}});
+    check(nullLine.find("\"id\":null") != std::string::npos, "null id encoded as JSON null");
+    const auto nullParsed = npide::acp::parseLine(nullLine, &error);
+    check(nullParsed.has_value() && nullParsed->id.hasValue && nullParsed->id.isNull,
+          "null id round-trips");
+    check(nullParsed.has_value() && nullParsed->id.Key() != "n:0", "null id never collides with 0");
+    const auto nullRequest = npide::acp::parseLine(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"id\":null}", &error);
+    check(nullRequest.has_value() &&
+              nullRequest->kind == npide::acp::MessageKind::Request &&
+              nullRequest->id.isNull,
+          "null id request parsed");
 
     if (failures == 0) {
         std::fprintf(stderr, "mock_acp_agent self-test OK\n");
@@ -322,16 +467,18 @@ int RunSelfTest() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     // Binary stdio: the protocol is byte-exact NDJSON, no CRLF translation.
     (void)::_setmode(::_fileno(stdin), _O_BINARY);
     (void)::_setmode(::_fileno(stdout), _O_BINARY);
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--self-test") == 0) return RunSelfTest();
-        if (std::strcmp(argv[i], "--help") == 0) {
+        const std::wstring argument = argv[i];
+        if (argument == L"--self-test") return RunSelfTest();
+        if (argument == L"--help") {
             std::fprintf(stderr,
                          "npide_mock_acp_agent [--self-test] [--scenario <name>] "
-                         "[--workspace <dir>] [--path <rel>] [--content <text>]\n");
+                         "[--workspace <dir>] [--path <rel>] [--content <text>] "
+                         "[--terminal-exe <abs>]\n");
             return 0;
         }
     }

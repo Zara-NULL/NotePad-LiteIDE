@@ -476,3 +476,53 @@ Compression API；v1.4.0 起语法表负载使用 LZMS 算法）。安全结论�
 ### 18.3 基准与遥测
 
 - `npide_bench` 的宿主自适应下限只影响测试判定，不改变产品行为；仍打印全部原始逐轮数据供审计。
+
+## 19 v1.4.1 安全复核增补（十次审查整改）
+
+### 19.1 ACP 系统级发现（`ACP-R10-01` / `SR-24`）的边界
+
+- **零网络不变**：`AcpDiscovery` 只读取本地文件与枚举本地目录（`config.json`、`%APPDATA%`、`~/.acp`、
+  Zed 配置、PATH 与包管理器安装根），源码不含 socket/WinHTTP/WinInet/URLMON/curl 等导入；单测对
+  `AcpDiscovery.cpp` 做静态字符串断言，`npide_test_acp` 与 `package.ps1` 的 PE 零网络审计覆盖链接
+  `npide_acp` 的全部产物。
+- **发现不等于信任**：每条候选都带 `trustLevel`（L1/L2/L3）与 `needsApproval`；新纳入的
+  WinGet Links / pnpm / bun / volta / fnm / Zed / Claude / OpenCode 等目录只作为 **L2 候选根**，
+  仍逐级走 `ToolchainTrustPolicy` 的 ACL 校验；工作区/TEMP/下载/桌面/UNC/可移动盘（L3）一律不自动执行。
+- **L3 手工审批**：用户手选的 L3 可执行文件在启动前必须经 `ModalCard` 风险确认（默认焦点"取消"），
+  确认后显式 `options.manuallyApproved = true`；浏览对话框过滤器为 `可执行文件 (*.exe;*.cmd;*.bat)`，
+  但仍由信任策略而非扩展名决定是否可执行。
+- **Windows 批处理垫片**：`platform::BatchShimResolver` 静态解析 npm `.cmd`/`.bat`，只接受引号包裹且
+  真实存在的 `.js/.mjs/.cjs` 入口，node 与入口分别过 `PathSanitizer` 与信任策略；**绝不执行**
+  `cmd.exe`/`powershell`/`ShellExecute`（RED-05），解析失败 fail-closed（多义入口、未解析 `%VAR%`、
+  非 Node shim、超 64 KB 均拒绝）。
+- **外部档案容错**：`acp-agents.json`/Zed `settings.json` 为不受信输入，解析器逐条容错（畸形条目跳过、
+  列表/字符串长度有界、不抛出）；档案中的路径不会自动获得高于 L2 的信任。
+
+### 19.2 AgentPanel 输入隔离（`AGENT-R10-02` / `SR-26`）
+
+- 输入/IME 仅在 `AgentPanel::visible() && focused()` 时被面板消费；点击面板外立即 `setFocused(false)`
+  交还焦点，`Ctrl+V`/中文输入不再落入背景源码缓冲（v1.4.0 的 `Ctrl+V` 篡改源码路径已消除）。
+- 面板内单行编辑只操作面板自有 UTF-8 缓冲（Win32 UTF-16 剪贴板转换、代理对完整合成），不触碰
+  `TextDocument`；`session/request_permission` 仍是**写盘唯一闸门**，批准后由宿主以单个 Undo 组应用。
+- 跨线程读取编辑器实时缓冲/应用写入改为 `queueUiTask` + `std::promise` 编排到 UI 线程（30 s 上限），
+  消除 ACP 传输线程直接遍历 `tabs_`/Undo 组的数据竞争。
+
+### 19.3 `--acp-server` 信任门（`ACP-R10-03` / `SR-25`）
+
+- 无头模式不再硬编码 `workspaceTrusted=true`：由 `TrustStore` 判定；非受信工作区 `fs/write_text_file`
+  返回 `-32000` 且无落盘；受信工作区可加载工具链缓存快照与结构化 `BuildPreset`。
+- 写入采用同目录临时文件 + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 原子替换，不产生半写文件；
+  `AcpWorkspace` 放行工作区内 `build/`/`dist/`/`out/`/`target/`（构建产物合法读写），但继续拒绝
+  `.git`/`.ssh`/`.gnupg`/`.aws`/`.env` 等敏感项与 `..`/设备名/逃逸路径。
+- `JsonRpcId(null)` 与 `"id":0` 不再碰撞；超长 NDJSON 帧丢弃到换行且同批后续合法请求继续应答
+  （不会因一条坏帧卡死整个会话）；`kAcpMaxSessionUpdates`/`kAcpCrashCircuitThreshold` 真实接入。
+
+### 19.4 体积与发布卫生（`CORE-R10-01` / `CLEAN-R10-01` / `BR-91`）
+
+- `GrammarTableRuntime::g_lastBlock` 改 `std::atomic<void*>`（release/acquire），两门语法并发首载不再
+  有非原子指针访问（TSan 事实上的数据竞争已消除；ASan 并发用例 0 告警）。
+- 体积工程仅调整代码生成策略（`/O1 /Os /Gy` 用于 UI/ACP/toolchain/security/platform，热点
+  editor/core/intel 仍 `/O2`），不改变任何安全行为；PE 加固（CFG/ASLR/DEP/`/GS`/HighEntropyVA/
+  Guard CF）、静态 CRT、零网络导入审计保持 PASS。
+- 发布卫生：`package.ps1` 打包前整体清空 `dist/`、重新生成 SBOM 并断言无 `MISSING`、打包后校验
+  `dist/**` 零 `userdata/`/日志残留；`audit_security.ps1`/`ui_smoke.ps1` 不再硬编码个人 VS 路径。

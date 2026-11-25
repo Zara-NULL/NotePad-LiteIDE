@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 # Security / privacy evidence collector for AC-13, SV-11, SV-12, SV-14.
 # Captures the host baseline, runs the application in smoke mode, captures the
 # host state again and diffs it. Also audits PE imports for network APIs.
@@ -73,8 +73,34 @@ $lines += "结论：$(if ($allOk) { "PASS — 宿主机环境零污染" } else {
 $lines += ""
 
 # --- PE import audit (SV-12 zero telemetry / RED-11) ----------------------
-$Dumpbin = Get-ChildItem "D:\VS2026\VS2026\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
-    Sort-Object FullName -Descending | Select-Object -First 1
+# v1.4.1 (CLEAN-R10-01): never hard-code a personal Visual Studio path. Resolve
+# dumpbin from the environment: explicit override, PATH, VSINSTALLDIR, the
+# standard installation roots, or vswhere.
+function Resolve-Dumpbin {
+    if ($env:NPIDE_DUMPBIN -and (Test-Path -LiteralPath $env:NPIDE_DUMPBIN)) {
+        return (Get-Item -LiteralPath $env:NPIDE_DUMPBIN)
+    }
+    $onPath = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if ($onPath) { return (Get-Item -LiteralPath $onPath.Source) }
+    $roots = @()
+    if ($env:VSINSTALLDIR) { $roots += $env:VSINSTALLDIR }
+    if (${env:ProgramFiles}) { $roots += (Join-Path ${env:ProgramFiles} "Microsoft Visual Studio") }
+    if (${env:ProgramFiles(x86)}) { $roots += (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio") }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($install) { $roots += $install }
+    }
+    foreach ($root in $roots) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        $found = Get-ChildItem -LiteralPath $root -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+        if ($found) { return $found }
+    }
+    return $null
+}
+$Dumpbin = Resolve-Dumpbin
 $lines += "## 2 网络与遥测静态审计（SV-12 / RED-11）"
 $lines += ""
 if ($Dumpbin) {

@@ -134,6 +134,19 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.openToolchain = true;
             continue;
         }
+        if (argument == "--open-toolchain-presets") {
+            // v1.4.1 (RAC-72): screenshot aid - open the toolchain manager with
+            // the preset dropdown expanded so the overlay z-order can be captured.
+            options.openToolchain = true;
+            options.openToolchainPresets = true;
+            continue;
+        }
+        if (argument == "--open-quickjump") {
+            // v1.4.1 (RAC-83): screenshot aid - show the quick-jump popup with
+            // demo candidates that reproduce the long-path two-column case.
+            options.openQuickJump = true;
+            continue;
+        }
         if (argument == "--open-find") {
             options.openFind = true;
             continue;
@@ -307,6 +320,8 @@ std::string CommandLine::usage() {
         "      --acp-print-caps  --acp-server 能力清单（单行 NDJSON 输出后退出，自检用）\n"
         "      --open-agent-panel  启动后自动打开 ACP Agent 助手面板（调试/截图）\n"
         "      --open-lsp-panel    启动后自动打开 LSP 状态诊断面板（调试/截图）\n"
+        "      --open-toolchain-presets  打开工具链管理器并展开预设下拉（调试/截图）\n"
+        "      --open-quickjump    以演示候选打开快速转跳弹窗（调试/截图）\n"
         "  -h, --help            显示本帮助\n"
         "  -v, --version         显示版本信息（弹窗）\n"
         "      --print-version   把版本信息写到 stdout 后退出（脚本友好）\n"

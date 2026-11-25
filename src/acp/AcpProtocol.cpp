@@ -35,7 +35,9 @@ std::string encodeMessage(const std::string& json) {
 JsonRpcId JsonRpcId::FromJson(const Json& value) {
     JsonRpcId id;
     if (value.is_null()) {
+        // Explicit JSON null: a first-class id, distinct from "no id member".
         id.hasValue = true;
+        id.isNull = true;
         return id;
     }
     if (value.is_number_integer()) {
@@ -59,12 +61,14 @@ JsonRpcId JsonRpcId::FromJson(const Json& value) {
 
 Json JsonRpcId::ToJson() const {
     if (!hasValue) return Json();
+    if (isNull) return Json(nullptr);
     if (isString) return Json(text);
     return Json(number);
 }
 
 std::string JsonRpcId::Key() const {
-    if (!hasValue) return "null";
+    if (!hasValue) return "none:null";
+    if (isNull) return "z:null";
     if (isString) return "s:" + text;
     return "n:" + std::to_string(number);
 }
@@ -149,6 +153,39 @@ std::optional<Json> parseJson(std::string_view text, std::string* error) {
     }
     return parsed;
 }
+
+// ---------------------------------------------------------------- line window
+
+std::string ApplyLineWindow(std::string_view content, std::int64_t line,
+                            std::int64_t limit) {
+    if (line <= 1 && limit <= 0) return std::string(content);
+    std::size_t offset = 0;
+    for (std::int64_t skipped = 1; skipped < line && offset < content.size(); ++skipped) {
+        const std::size_t newline = content.find('\n', offset);
+        if (newline == std::string_view::npos) {
+            offset = content.size();
+            break;
+        }
+        offset = newline + 1;
+    }
+    std::size_t end = content.size();
+    if (limit > 0) {
+        std::size_t cursor = offset;
+        for (std::int64_t consumed = 0; consumed < limit; ++consumed) {
+            const std::size_t newline = content.find('\n', cursor);
+            if (newline == std::string_view::npos) {
+                end = content.size();
+                break;
+            }
+            cursor = newline + 1;
+            end = cursor;
+        }
+    }
+    if (offset >= end) return {};
+    return std::string(content.substr(offset, end - offset));
+}
+
+// ---------------------------------------------------------------- parse
 
 std::optional<JsonRpcMessage> parseLine(std::string_view line, std::string* error) {
     if (error != nullptr) error->clear();
@@ -239,10 +276,22 @@ bool NdjsonFramer::feed(std::string_view bytes, std::vector<std::string>* lines,
                         std::string* error) {
     if (error != nullptr) error->clear();
     if (bytes.empty()) return true;
+    // Over-limit recovery: drop the remainder of the offending line up to (and
+    // including) its '\n' before looking at anything after it, so the tail can
+    // never be parsed as a new frame.
+    if (discarding_) {
+        const std::size_t newline = bytes.find('\n');
+        if (newline == std::string_view::npos) return true;
+        bytes.remove_prefix(newline + 1);
+        discarding_ = false;
+        if (bytes.empty()) return true;
+    }
     // Fail before growing the buffer: a peer that never sends '\n' must not be
     // able to make the process allocate without bound.
     if (buffer_.size() + bytes.size() > maxLineBytes_ &&
         bytes.find('\n') == std::string_view::npos) {
+        buffer_.clear();
+        discarding_ = true;
         if (error != nullptr) {
             *error = "NDJSON line exceeds " + std::to_string(maxLineBytes_) + " bytes";
         }
@@ -251,6 +300,7 @@ bool NdjsonFramer::feed(std::string_view bytes, std::vector<std::string>* lines,
     buffer_.append(bytes.data(), bytes.size());
 
     std::size_t start = 0;
+    bool overLimit = false;
     for (;;) {
         const std::size_t newline = buffer_.find('\n', start);
         if (newline == std::string::npos) break;
@@ -260,20 +310,23 @@ bool NdjsonFramer::feed(std::string_view bytes, std::vector<std::string>* lines,
         // Empty lines (a peer flushing two newlines) are harmless; skip them.
         if (candidate.empty()) continue;
         if (candidate.size() > maxLineBytes_) {
-            if (error != nullptr) {
-                *error = "NDJSON line exceeds " + std::to_string(maxLineBytes_) + " bytes";
-            }
-            buffer_.erase(0, start);
-            return false;
+            // A complete oversized line is skipped as a whole; the following
+            // frames on the same chunk stay parseable.
+            overLimit = true;
+            continue;
         }
         if (lines != nullptr) lines->emplace_back(candidate);
     }
     buffer_.erase(0, start);
     if (buffer_.size() > maxLineBytes_) {
+        buffer_.clear();
+        discarding_ = true;
+        overLimit = true;
+    }
+    if (overLimit) {
         if (error != nullptr) {
             *error = "NDJSON line exceeds " + std::to_string(maxLineBytes_) + " bytes";
         }
-        buffer_.clear();
         return false;
     }
     return true;
@@ -281,17 +334,22 @@ bool NdjsonFramer::feed(std::string_view bytes, std::vector<std::string>* lines,
 
 bool NdjsonFramer::finish(std::string* leftover, std::string* error) {
     if (error != nullptr) error->clear();
-    if (leftover != nullptr) leftover->assign(buffer_);
-    if (buffer_.size() > maxLineBytes_) {
+    if (leftover != nullptr) leftover->assign(discarding_ ? std::string() : buffer_);
+    if (discarding_ || buffer_.size() > maxLineBytes_) {
         if (error != nullptr) {
             *error = "NDJSON line exceeds " + std::to_string(maxLineBytes_) + " bytes";
         }
+        buffer_.clear();
+        discarding_ = false;
         return false;
     }
     buffer_.clear();
     return true;
 }
 
-void NdjsonFramer::reset() { buffer_.clear(); }
+void NdjsonFramer::reset() {
+    buffer_.clear();
+    discarding_ = false;
+}
 
 }  // namespace npide::acp

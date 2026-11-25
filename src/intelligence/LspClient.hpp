@@ -112,7 +112,12 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // LSP-R10-01 / T0.2: the ProcessRunner output/exit callbacks are delivered
+    // asynchronously on the thread pool and may outlive `stop()` or even this
+    // object. A `unique_ptr` let them capture a raw `Impl*` and use-after-free.
+    // The callbacks capture a `std::weak_ptr<Impl>` instead, so a late exit is
+    // either safely observed or dropped once the generation/owner is gone.
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace npide

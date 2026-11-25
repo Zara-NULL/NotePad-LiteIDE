@@ -680,3 +680,139 @@ TEST_CASE("LspManager restarts a crashed server and replays its suspended docume
     fs::remove(file, removeError);
     fs::remove(CrashMarkerPath(), removeError);
 }
+
+// ===========================================================================
+// T0.2 / LSP-R10-01 / RAC-71: destroying an LspClient while its ProcessRunner
+// exit callback is still queued on the thread pool must not use-after-free.
+// The old `impl_` was a unique_ptr and the callbacks captured a raw Impl*, so
+// this loop was an ASan-detected heap-use-after-free. `NPIDE_LSP_LIFECYCLE_ITERS`
+// lets the ASan gate run the full 1000 cycles.
+// ===========================================================================
+TEST_CASE("LspClient start/stop/destroy cycles are use-after-free free (LSP-R10-01)",
+          "[intel][lsp][transport][lifecycle][r10][uaf]") {
+    int iterations = 24;
+    // Read with the Win32 API instead of getenv(): the ASan/RelWithDebInfo gate
+    // builds with warnings-as-errors and CRT deprecates getenv (C4996).
+    wchar_t iterationsText[32] = {};
+    const DWORD iterationsLength =
+        ::GetEnvironmentVariableW(L"NPIDE_LSP_LIFECYCLE_ITERS", iterationsText,
+                                  static_cast<DWORD>(std::size(iterationsText)));
+    if (iterationsLength > 0 && iterationsLength < std::size(iterationsText)) {
+        const int parsed = _wtoi(iterationsText);
+        if (parsed > 0) iterations = parsed;
+    }
+    ThreadPool pool(2, "lsp-lifecycle-test");
+    const LspServerConfig config = MakeMockConfig(MockArguments("[lsp-mock-child]"));
+    for (int i = 0; i < iterations; ++i) {
+        auto client = std::make_unique<LspClient>(pool);
+        std::string error;
+        REQUIRE(client->start(config, &error));
+        if ((i % 4) == 0) {
+            // Every fourth cycle lets the child reach Ready so the queued exit
+            // callback really runs against a fully initialised Impl.
+            (void)WaitUntil([&client]() { return client->state() == LspServerState::Ready; },
+                            20000);
+        }
+        client->stop();
+        // Destructor runs while ProcessRunner's async exit callback may still be
+        // in flight - the exact LSP-R10-01 Use-After-Free window.
+        client.reset();
+    }
+    CHECK(iterations > 0);
+}
+
+// ===========================================================================
+// T0.2 / LSP-R10-01: an exit delivered by a previous child generation after a
+// restart must not reset (Failed/CircuitOpen) or clear the new session.
+// ===========================================================================
+TEST_CASE("a stale exit after restart cannot reset the new LSP generation (LSP-R10-01)",
+          "[intel][lsp][mock][lifecycle][r10]") {
+    ThreadPool pool(2, "lsp-generation-test");
+    LspClient client(pool);
+    const LspServerConfig config = MakeMockConfig(MockArguments("[lsp-mock-child-slow]"));
+    std::string error;
+    REQUIRE(client.start(config, &error));
+    REQUIRE(WaitUntil([&client]() { return client.state() == LspServerState::Ready; }, 30000));
+    // Restart repeatedly while the previous child's exit callback is still being
+    // delivered by the pool: the old generation must be ignored.
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(client.start(config, &error));
+        REQUIRE(WaitUntil([&client]() { return client.state() == LspServerState::Ready; },
+                          30000));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    CHECK(client.state() == LspServerState::Ready);
+    const std::string uri = "file:///D:/npide_lsp_test/generation.cpp";
+    client.didOpen(uri, "cpp", "int generation_wins;\n", 1);
+    CHECK(WaitForStderr(client, "DIDOPEN_COUNT=1", 15000));
+    client.stop();
+    CHECK(client.state() == LspServerState::Stopped);
+}
+
+// ===========================================================================
+// T3.3 / LSP-R10-02 / RAC-81: the crash window must be owned by LspManager so
+// three real crashes inside 120 s reach CircuitOpen even though ensureClient()
+// destroys and recreates the LspClient each time. Only resetCircuit() may clear
+// it; restart() must NOT bypass the latched breaker.
+// ===========================================================================
+TEST_CASE("LspManager latches CircuitOpen across client rebuilds (LSP-R10-02)",
+          "[intel][lsp][mock][manager][r10]") {
+    std::error_code removeError;
+    fs::remove(CrashMarkerPath(), removeError);
+    ThreadPool pool(2, "lsp-manager-breaker-test");
+    auto diagnosticsBus = std::make_shared<DiagnosticBus>();
+    AppPaths paths = AppPaths::resolve(fs::current_path());
+    LspManager manager(pool, paths, diagnosticsBus);
+    manager.addManualServer(LanguageId::Cpp, TestExecutablePath(),
+                            MockArguments("[lsp-mock-child-crash-once]"));
+
+    const fs::path file = fs::current_path() / "npide_lsp_breaker.cpp";
+    std::string error;
+    auto document = TextDocument::fromText(file, "int breaker;\n", TextMetadata{}, &error);
+    REQUIRE(document != nullptr);
+    DependencyContext context;
+    context.projectRoot = fs::current_path();
+    manager.openDocument(document, LanguageId::Cpp, context, false);
+
+    const auto crashed = [&manager]() {
+        const LspServerState state = manager.state(LanguageId::Cpp);
+        return state == LspServerState::Failed || state == LspServerState::CircuitOpen;
+    };
+    REQUIRE(WaitUntil(crashed, 30000));
+    // Two more crashes on freshly created clients (each restart deletes the old
+    // LspClient, which is exactly what used to reset the per-client window).
+    for (int crashIndex = 1; crashIndex < limits::kLspCrashCircuitThreshold; ++crashIndex) {
+        fs::remove(CrashMarkerPath(), removeError);
+        INFO("restart #" << crashIndex);
+        REQUIRE(manager.restart(LanguageId::Cpp));
+        REQUIRE(WaitUntil(crashed, 30000));
+    }
+    REQUIRE(manager.state(LanguageId::Cpp) == LspServerState::CircuitOpen);
+
+    // The panel snapshot exposes the latched breaker and a diagnosable reason.
+    bool rowFound = false;
+    for (const LspServerStatus& row : manager.statusSnapshot()) {
+        if (row.language != LanguageId::Cpp) continue;
+        rowFound = true;
+        CHECK(row.circuitOpen);
+        CHECK(row.state == LspServerState::CircuitOpen);
+        CHECK_FALSE(row.launchError.empty());
+    }
+    CHECK(rowFound);
+
+    // restart() (panel "重启") must not clear the manager breaker.
+    CHECK_FALSE(manager.restart(LanguageId::Cpp));
+    CHECK(manager.state(LanguageId::Cpp) == LspServerState::CircuitOpen);
+
+    // Only the explicit reset clears it; afterwards a restart is allowed again.
+    manager.resetCircuit(LanguageId::Cpp);
+    CHECK(manager.state(LanguageId::Cpp) != LspServerState::CircuitOpen);
+    // The crash-once marker now exists, so the next child exits cleanly.
+    REQUIRE(manager.restart(LanguageId::Cpp));
+    CHECK(WaitUntil(
+        [&manager]() { return manager.state(LanguageId::Cpp) == LspServerState::Ready; }, 30000));
+    manager.closeDocument(file);
+    manager.shutdown();
+    fs::remove(file, removeError);
+    fs::remove(CrashMarkerPath(), removeError);
+}

@@ -14,7 +14,7 @@ void MainWindow::openLspStatusPanel() {
     // (status snapshot, addManualServer, restart, resetCircuit). UiServices is a
     // private MainWindow member, so the binding happens here in a MainWindow
     // member function - no extra accessor on MainWindow.hpp is required.
-    lspPanel_->bindServices(services_);
+    lspPanel_->bindServices(services_, &theme_);
     lspPanel_->show();
     invalidateAll();
 }

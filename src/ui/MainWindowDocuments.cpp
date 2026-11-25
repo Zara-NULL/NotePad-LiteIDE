@@ -277,6 +277,12 @@ void MainWindow::openFolder(const std::filesystem::path& path) {
         projectBuildSystem_ = "Unknown";
     }
     sidebarVisible_ = true;
+    // LSP-R10-02 / T3.3: keep the LSP manager's built-in ToolchainTrustPolicy in
+    // sync with the live workspace root. The policy was built once with an empty
+    // workspaceRoots list, which classified workspace-local servers as L3.
+    if (services_ != nullptr && services_->lsp != nullptr) {
+        services_->lsp->setWorkspaceRoots({workspaceRoot_});
+    }
     const std::filesystem::path deferredRoot = workspaceRoot_;
     queueUiTask([this, deferredRoot]() {
         // R3.3 / BR-08: the workspace tree is materialised only when visible.

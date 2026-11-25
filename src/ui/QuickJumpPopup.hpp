@@ -55,6 +55,9 @@ public:
     Mode mode() const { return mode_; }
     const RectF& bounds() const { return bounds_; }
     const std::string& filter() const { return filter_; }
+    // First candidate index of the visible window (scroll offset). Read-only,
+    // used by the wheel/keyboard scroll regression tests.
+    int firstVisibleIndex() const { return scroll_; }
 
     void paint(D2DContext& context);
     bool handleKeyDown(WPARAM wParam);
@@ -63,6 +66,42 @@ public:
     bool handleMouseMove(PointF point);
     bool handleMouseWheel(PointF point, float delta);
     bool contains(PointF point) const { return visible_ && bounds_.contains(point); }
+
+    // ---- v1.4.1 UI-R10-02 / BR-92 ------------------------------------------
+    // Two-column row budget, extracted as a pure function so the overlap
+    // regression is testable without a real window or D2D device.
+    // `rowTextLeft` is the label column start; `textRightLimit` is the exclusive
+    // right bound text may reach (scrollbar reserve already removed). The label
+    // column keeps at least max(kMinLabelWidthFloor, available*ratio) and the
+    // detail column can never start left of labelRect.right + kColumnGap, so a
+    // 600+ DIP absolute path can no longer overrun the badge / label with a
+    // negative X.
+    struct RowColumns {
+        float labelWidth = 0.0f;
+        // 0 means "no detail column"; detailLeft is only meaningful otherwise.
+        float detailWidth = 0.0f;
+        float detailLeft = 0.0f;
+    };
+    static RowColumns ComputeRowColumns(float rowTextLeft, float textRightLimit,
+                                        float measuredDetailWidth);
+    // Backspace drops one whole UTF-8 code point (never half of a CJK glyph).
+    static std::string EraseLastCodePoint(const std::string& text);
+    // Incremental filter searches both columns (label and detail).
+    static bool ItemMatchesFilter(const PopupItem& item, const std::string& filter);
+    // v1.4.1 T3.4: compact candidate detail for goToDefinition() — the
+    // workspace-relative directory (optional container prefix) with its middle
+    // folded by U+2026 when long, instead of the full absolute path.
+    static std::string CompactDetailPath(const std::string& fileUtf8,
+                                         const std::string& workspaceRootUtf8,
+                                         const std::string& container);
+
+    static constexpr float kColumnGap = 12.0f;
+    static constexpr float kScrollbarReserve = 8.0f;
+    static constexpr float kMinLabelWidthFloor = 140.0f;
+    static constexpr float kMinLabelWidthRatio = 0.42f;
+    static constexpr float kPopupWidthRatio = 0.52f;
+    static constexpr float kPopupMinWidth = 480.0f;
+    static constexpr float kPopupMaxWidth = 680.0f;
 
 private:
     void reflow();

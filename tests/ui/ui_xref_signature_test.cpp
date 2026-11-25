@@ -315,6 +315,82 @@ TEST_CASE("Typing over an auto-closed ')' dismisses the signature card",
     std::filesystem::remove(file, ec);
 }
 
+// ---------------------------------------------------------------------------
+// v1.4.1 T4.1 (UI-R10-01 / BR-90 / RAC-81): refreshSymbolHighlights() blanked
+// comments / literals only for the *occurrence* scan. With the caret inside a
+// comment or a string it still highlighted every same-named identifier in the
+// file. The caret token itself must be checked against the lexical mask first.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Symbol highlights stay off when the caret is inside a comment or string",
+          "[ui][xref][highlight][mask][v141]") {
+    const std::string source =
+        "int count = 0;\n"
+        "// count again count\n"
+        "const char* label = \"count\";\n"
+        "count++;\n";
+    const std::filesystem::path file = MakeFixture("npide-xref-caret-mask.cpp", source);
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+
+    // Caret on the first `count` of the line comment (line 1).
+    const Size commentWord = source.find("// count") + 3;
+    viewport.setCaretOffset(commentWord, false);
+    REQUIRE(viewport.wordAtCaret() == "count");
+    viewport.refreshSymbolHighlights();
+    CHECK(viewport.symbolHighlightWord().empty());
+    CHECK(viewport.symbolHighlightCount() == 0);
+    CHECK_FALSE(viewport.symbolHighlightsActive());
+
+    // Caret inside the "count" string literal (line 2).
+    const Size stringWord = source.find("\"count\"") + 1;
+    viewport.setCaretOffset(stringWord, false);
+    REQUIRE(viewport.wordAtCaret() == "count");
+    viewport.refreshSymbolHighlights();
+    CHECK(viewport.symbolHighlightWord().empty());
+    CHECK(viewport.symbolHighlightCount() == 0);
+
+    // The same word from real code still highlights both code occurrences.
+    viewport.setCaretOffset(4, false);
+    REQUIRE(viewport.wordAtCaret() == "count");
+    viewport.refreshSymbolHighlights();
+    CHECK(viewport.symbolHighlightWord() == "count");
+    CHECK(viewport.symbolHighlightCount() == 2);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+TEST_CASE("Symbol highlights stay off inside a block comment token",
+          "[ui][xref][highlight][mask][block][v141]") {
+    const std::string source =
+        "/* value value\n"
+        "   value */\n"
+        "int value = 1;\n"
+        "value += 2;\n";
+    const std::filesystem::path file = MakeFixture("npide-xref-block-mask.cpp", source);
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+
+    const Size commentWord = source.find("value") + 2;  // middle of the block comment
+    viewport.setCaretOffset(commentWord, false);
+    REQUIRE(viewport.wordAtCaret() == "value");
+    viewport.refreshSymbolHighlights();
+    CHECK(viewport.symbolHighlightCount() == 0);
+    CHECK(viewport.symbolHighlightWord().empty());
+
+    viewport.setCaretOffset(source.find("int value") + 4, false);
+    viewport.refreshSymbolHighlights();
+    CHECK(viewport.symbolHighlightCount() == 2);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
 TEST_CASE("Symbol highlights never pick up comment or string look-alikes",
           "[ui][xref][highlight][mask][v140]") {
     const std::filesystem::path file = MakeFixture(

@@ -154,6 +154,12 @@ public:
     bool enabled() const;
     void setEnabled(bool enabled);
 
+    // LSP-R10-02 / T3.3: refresh the built-in ToolchainTrustPolicy with the live
+    // workspace root(s). Called from MainWindow::openFolder()/folder switch so a
+    // server installed inside the (trusted) workspace is no longer classified L3
+    // by a stale empty-root context. Passing an empty list resets to "no root".
+    void setWorkspaceRoots(const std::vector<std::filesystem::path>& roots);
+
     void openDocument(std::shared_ptr<TextDocument> document, LanguageId language,
                       const DependencyContext& context, bool workspaceTrusted);
     void closeDocument(const std::filesystem::path& file);

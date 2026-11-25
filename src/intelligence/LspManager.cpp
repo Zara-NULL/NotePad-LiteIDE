@@ -45,6 +45,7 @@
 #include "intelligence/LanguageRegistry.hpp"
 #include "intelligence/LspClient.hpp"
 #include "intelligence/LspTypes.hpp"
+#include "platform/BatchShimResolver.hpp"
 #include "security/Limits.hpp"
 #include "security/SanitizedLogger.hpp"
 #include "security/ToolchainTrustPolicy.hpp"
@@ -255,157 +256,23 @@ bool looksLikePeImage(const fs::path& candidate) {
 }
 
 // ---------------------------------------------------------------------------
-// npm batch-shim resolution (T2.6 follow-up / RAC-58).
+// npm batch-shim resolution (T2.6 follow-up / RAC-58 / T2.2 SR-24).
 //
-// RED-05 forbids cmd.exe / ShellExecute and CreateProcessW cannot execute a
-// `.cmd`/`.bat` directly, but npm installs every Node CLI on Windows as a batch
-// shim. The shim text has a stable generated shape; we statically extract the
-// single node entry script and launch `node.exe <entry.js>` directly. The shim
-// itself is never executed and no command inside it is ever interpreted.
+// RED-05: the audited static `.cmd/.bat -> node.exe <entry.js>` extraction now
+// lives in src/platform/BatchShimResolver.{hpp,cpp} so the ACP client reuses the
+// exact same code path (T2.2 / SR-24). LspManager keeps only thin delegations,
+// so the public LspManager::ResolveBatchShim API and the RAC-58 tests stay
+// unchanged; the shim itself is still never executed.
 // ---------------------------------------------------------------------------
 
-constexpr std::size_t kMaxBatchShimBytes = 64 * 1024;
-
-std::vector<fs::path> pathDirectories();  // defined below; used for node.exe lookup
-
-std::string lowerAsciiCopy(std::string_view value) {
-    std::string lowered;
-    lowered.reserve(value.size());
-    for (const char c : value) {
-        lowered.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
-    }
-    return lowered;
-}
+std::vector<fs::path> pathDirectories();  // defined below; keeps legacy call sites
 
 bool isBatchFile(const fs::path& executable) {
-    const std::string extension = lowerAsciiCopy(path::PathToUtf8(executable.extension()));
-    return extension == ".cmd" || extension == ".bat";
+    return BatchShimResolver::IsBatchFile(executable);
 }
 
-bool isNodeEntryExtension(std::string_view loweredExtension) {
-    return loweredExtension == ".js" || loweredExtension == ".mjs" || loweredExtension == ".cjs";
-}
-
-// Best-effort shim decode: valid UTF-8 is used as-is, otherwise GBK (CP936) is
-// tried, and raw bytes are the last resort (the npm shim structure is ASCII).
-std::string decodeBatchShimText(std::string_view bytes) {
-    if (Utf8IsValid(bytes)) return std::string(bytes);
-    if (bytes.empty() || bytes.size() > static_cast<std::size_t>(INT_MAX)) return std::string(bytes);
-    const int length = static_cast<int>(bytes.size());
-    const int wideLength = ::MultiByteToWideChar(936, MB_ERR_INVALID_CHARS, bytes.data(), length, nullptr, 0);
-    if (wideLength > 0) {
-        std::wstring wide(static_cast<std::size_t>(wideLength), L'\0');
-        if (::MultiByteToWideChar(936, 0, bytes.data(), length, wide.data(), wideLength) > 0) {
-            return WideToUtf8(wide);
-        }
-    }
-    return std::string(bytes);
-}
-
-// Path-free (sanitized) diagnostics: shim/entry paths can contain user names.
 void logBatchShimRejection(std::string_view reason) {
     Log::warn("lsp", "npm batch shim rejected (fail-closed): " + std::string(reason));
-}
-
-// Extracts the single existing node entry referenced by the shim text. Handles
-// `%dp0%\..\pkg\index.js`, `%~dp0\..\npm\node_modules\pkg\cli.js`, plain
-// absolute paths and `%_prog%`-style node invocation (node itself is resolved
-// separately). Quoted tokens only; `%*` and batch control flow are ignored.
-std::vector<fs::path> parseShimEntryCandidates(std::string_view text, const fs::path& shimDirectory) {
-    std::vector<fs::path> candidates;
-    std::size_t cursor = 0;
-    while (cursor < text.size()) {
-        const std::size_t open = text.find('"', cursor);
-        if (open == std::string_view::npos) break;
-        const std::size_t close = text.find('"', open + 1);
-        if (close == std::string_view::npos) break;
-        std::string_view quoted = text.substr(open + 1, close - open - 1);
-        cursor = close + 1;
-        while (!quoted.empty() && (quoted.front() == ' ' || quoted.front() == '\t')) quoted.remove_prefix(1);
-        while (!quoted.empty() && (quoted.back() == ' ' || quoted.back() == '\t')) quoted.remove_suffix(1);
-        if (quoted.empty()) continue;
-
-        // Skip REM / :: comment lines: a commented-out example path must not be
-        // mistaken for the real entry.
-        std::size_t lineStart = open;
-        while (lineStart > 0 && text[lineStart - 1] != '\n' && text[lineStart - 1] != '\r') --lineStart;
-        std::string_view linePrefix = text.substr(lineStart, open - lineStart);
-        while (!linePrefix.empty() && (linePrefix.front() == ' ' || linePrefix.front() == '\t')) {
-            linePrefix.remove_prefix(1);
-        }
-        const std::string loweredPrefix = lowerAsciiCopy(linePrefix);
-        if (loweredPrefix.rfind("rem", 0) == 0 || loweredPrefix.rfind("::", 0) == 0 ||
-            loweredPrefix.rfind("@rem", 0) == 0) {
-            continue;
-        }
-
-        const std::string loweredQuoted = lowerAsciiCopy(quoted);
-        const std::size_t dot = loweredQuoted.find_last_of('.');
-        if (dot == std::string::npos) continue;
-        if (!isNodeEntryExtension(std::string_view(loweredQuoted).substr(dot))) continue;
-
-        std::string_view expression = quoted;
-        // Known "directory of the running script" batch variables only:
-        // npm cmd shims use %dp0% / %~dp0, pip/Poetry/cargo launchers commonly
-        // use %basedir%. Any other variable (%_prog%, %~nx0%, ...) is not
-        // statically resolvable and fails closed.
-        const bool dp0Relative = loweredQuoted.rfind("%dp0%", 0) == 0 ||
-                                 loweredQuoted.rfind("%~dp0", 0) == 0;
-        const bool baseDirRelative = loweredQuoted.rfind("%basedir%", 0) == 0;
-        if (dp0Relative) {
-            expression.remove_prefix(5);
-        } else if (baseDirRelative) {
-            expression.remove_prefix(9);  // "%basedir%"
-        } else if (!expression.empty() && (expression.front() == '%' || expression.front() == '!')) {
-            continue;  // another unresolved batch variable: not statically resolvable
-        }
-        while (!expression.empty() && (expression.front() == '\\' || expression.front() == '/')) {
-            expression.remove_prefix(1);
-        }
-        if (expression.empty()) continue;
-
-        fs::path resolved;
-        if (dp0Relative || baseDirRelative || !path::IsAbsolute(quoted)) {
-            if (!dp0Relative && !baseDirRelative &&
-                expression.find_first_of("\\/") == std::string_view::npos) {
-                continue;  // a bare file name cannot be resolved safely
-            }
-            resolved = shimDirectory / path::PathFromUtf8(expression);
-        } else {
-            resolved = path::PathFromUtf8(expression);
-        }
-        resolved = path::AbsolutePath(resolved).lexically_normal();
-        std::error_code error;
-        if (!fs::is_regular_file(resolved, error) || error) continue;
-        bool duplicate = false;
-        for (const fs::path& existing : candidates) {
-            if (path::EqualI(path::PathToUtf8(existing), path::PathToUtf8(resolved))) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate) candidates.push_back(std::move(resolved));
-    }
-    return candidates;
-}
-
-// node.exe must itself be a native binary: a `node.cmd` shim would put us back
-// on the cmd.exe path RED-05 forbids.
-std::optional<fs::path> resolveNodeExecutable(const fs::path& shimDirectory) {
-    const auto acceptable = [](const fs::path& candidate) {
-        if (candidate.empty() || isBatchFile(candidate)) return false;
-        std::error_code error;
-        return fs::is_regular_file(candidate, error) && !error;
-    };
-    if (!shimDirectory.empty()) {
-        const fs::path local = LspManager::probeExecutableIn(shimDirectory, "node");
-        if (acceptable(local)) return local;
-    }
-    for (const fs::path& directory : pathDirectories()) {
-        const fs::path candidate = LspManager::probeExecutableIn(directory, "node");
-        if (acceptable(candidate)) return candidate;
-    }
-    return std::nullopt;
 }
 
 // SB-I05 / VULN-05: settings that make lua-language-server load and execute
@@ -665,18 +532,7 @@ void addManifestServers(std::vector<DiscoveredLspServer>& servers, const AppPath
 }
 
 std::vector<fs::path> pathDirectories() {
-    std::vector<fs::path> directories;
-    if (const std::optional<std::string> pathValue = environmentValue("PATH"); pathValue.has_value()) {
-        std::string_view value(*pathValue);
-        while (!value.empty()) {
-            const std::size_t separator = value.find(';');
-            const std::string_view entry = separator == std::string_view::npos ? value : value.substr(0, separator);
-            if (!entry.empty()) directories.push_back(path::PathFromUtf8(entry));
-            if (separator == std::string_view::npos) break;
-            value.remove_prefix(separator + 1);
-        }
-    }
-    return directories;
+    return BatchShimResolver::PathDirectories();
 }
 
 }  // namespace
@@ -698,12 +554,60 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
 
     Impl(ThreadPool& threadPool, const AppPaths& paths, std::shared_ptr<DiagnosticBus> bus)
         : pool(threadPool), appPaths(paths), diagnosticsBus(std::move(bus)),
-          policy(ToolchainTrustPolicy::buildContext(paths, {})) {}
+          // T3.3 / LSP-R10-02: the policy instance is rebuilt by
+          // setWorkspaceRoots() so a trusted workspace root is refreshed live.
+          policy(std::make_shared<ToolchainTrustPolicy>(
+              ToolchainTrustPolicy::buildContext(paths, {}))) {}
 
     ThreadPool& pool;
     AppPaths appPaths;
     std::shared_ptr<DiagnosticBus> diagnosticsBus;
-    ToolchainTrustPolicy policy;
+    std::shared_ptr<ToolchainTrustPolicy> policy;
+
+    // LSP-R10-02 / T3.3: the crash circuit breaker state lives on the MANAGER and
+    // not on the LspClient. ensureClient() destroys a Failed client and creates a
+    // brand-new one, so a per-client `crashTimes` window was always reset before
+    // it could ever reach kLspCrashCircuitThreshold (3) - the breaker never fired.
+    // The timestamps are now kept per language here, survive client recreation
+    // and are only cleared by the explicit LSP-panel "重置熔断" action.
+    struct LanguageRuntime {
+        std::vector<Clock::time_point> crashTimes;
+        bool circuitOpen = false;
+        // T3.3: last trust decision observed for this language. A document-less
+        // restart must NOT blindly pass workspaceTrusted=true (LSP-R10-02).
+        bool workspaceTrusted = false;
+    };
+    std::map<LanguageId, LanguageRuntime> runtimes;
+    // 120 s rolling window as specified by the R10 review (the per-client window
+    // used the shared 60 s limit::kLspCrashCircuitWindowMs; the manager keeps the
+    // documented 120 s window with the same 3-crash threshold).
+    static constexpr std::uint32_t kManagerCrashWindowMs = 120'000;
+
+    bool circuitOpenFor(LanguageId language) const {
+        const auto found = runtimes.find(language);
+        return found != runtimes.end() && found->second.circuitOpen;
+    }
+
+    // Requires `mutex` to be held. Records one real crash and latches the
+    // breaker once the 120 s window holds 3 crashes.
+    void recordCrashLocked(LanguageId language) {
+        LanguageRuntime& runtime = runtimes[language];
+        const Clock::time_point now = Clock::now();
+        const auto window = std::chrono::milliseconds(kManagerCrashWindowMs);
+        runtime.crashTimes.erase(
+            std::remove_if(runtime.crashTimes.begin(), runtime.crashTimes.end(),
+                           [now, window](const Clock::time_point& at) { return now - at > window; }),
+            runtime.crashTimes.end());
+        runtime.crashTimes.push_back(now);
+        if (runtime.crashTimes.size() >=
+            static_cast<std::size_t>(limits::kLspCrashCircuitThreshold)) {
+            runtime.circuitOpen = true;
+        }
+    }
+
+    static std::string circuitMessage() {
+        return "LSP 已熔断（120 秒内异常退出 3 次），请在 LSP 面板点击“重置熔断”后重试";
+    }
 
     // T2.3: recursive because ensureClient()/restart() hold the manager lock and
     // LspClient::start()/stop() invokes the state callback synchronously on the
@@ -778,6 +682,12 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
         {
             std::lock_guard<std::recursive_mutex> lock(mutex);
             if (state == LspServerState::Failed || state == LspServerState::CircuitOpen) {
+                // T3.3 / LSP-R10-02: record the crash on the manager-side window
+                // BEFORE the Failed client is recreated. Without this a client
+                // rebuild wiped the history and CircuitOpen was unreachable.
+                recordCrashLocked(language);
+                LanguageRuntime& runtime = runtimes[language];
+                if (state == LspServerState::CircuitOpen) runtime.circuitOpen = true;
                 // T2.3: a dead server owns no documents any more. Clearing them
                 // here is what lets the next openDocument / 400 ms warm-up poll
                 // relaunch the server and replay didOpen (crash recovery).
@@ -790,7 +700,9 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
                     }
                 }
                 const std::string safeMessage =
-                    sanitize(message.empty() ? std::string("LSP 进程异常退出") : message);
+                    runtime.circuitOpen ? circuitMessage()
+                                        : sanitize(message.empty() ? std::string("LSP 进程异常退出")
+                                                                   : message);
                 launchErrors[language] = safeMessage;
                 launchError = safeMessage;
                 changed = true;
@@ -844,8 +756,21 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
 
     bool ensureClient(LanguageId language, const DependencyContext& context, bool workspaceTrusted) {
         std::shared_ptr<LspClient> stale;
+        std::shared_ptr<ToolchainTrustPolicy> trustPolicy;
         {
             std::lock_guard<std::recursive_mutex> lock(mutex);
+            // Remember the freshest trust decision for document-less restarts.
+            runtimes[language].workspaceTrusted = workspaceTrusted;
+            // T3.3: snapshot the policy setWorkspaceRoots() may replace.
+            trustPolicy = policy;
+            // LSP-R10-02 / T3.3: the manager-side breaker survives client
+            // recreation and can only be cleared by resetCircuit() (LSP panel
+            // "重置熔断"). A stale/crashed client must never be relaunched past
+            // it - and the per-client breaker alone was never reachable.
+            if (circuitOpenFor(language)) {
+                launchErrors[language] = circuitMessage();
+                return false;
+            }
             const auto existing = clients.find(language);
             if (existing != clients.end()) {
                 if (existing->second->circuitOpen()) {
@@ -898,8 +823,8 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
             }
             server = *selected;
         }
-        TrustVerdict verdict = manualPick ? policy.classifyManuallyApproved(server.executable)
-                                          : policy.classify(server.executable);
+        TrustVerdict verdict = manualPick ? trustPolicy->classifyManuallyApproved(server.executable)
+                                          : trustPolicy->classify(server.executable);
         if (!manualPick && verdict.level == TrustLevel::L2User) {
             if (!workspaceTrusted) {
                 setLaunchError(language,
@@ -931,8 +856,8 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
         // The resolved program (node.exe for a shim) is a second executable and
         // needs its own trust verdict; the shim's verdict does not cover it.
         const TrustVerdict programVerdict =
-            manualPick ? policy.classifyManuallyApproved(launch->program)
-                       : policy.classify(launch->program);
+            manualPick ? trustPolicy->classifyManuallyApproved(launch->program)
+                       : trustPolicy->classify(launch->program);
         if (!programVerdict.executionAllowed) {
             setLaunchError(language, "npm shim 解析到的 node.exe 未获执行信任，已拒绝启动");
             return false;
@@ -1019,7 +944,11 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
         std::vector<OpenDocument> documents;
         std::shared_ptr<LspClient> stale;
         DependencyContext context;
-        bool trusted = true;
+        // LSP-R10-02 / T3.3: never default to trusted=true. With no open document
+        // we fall back to the last trust decision observed for this language
+        // (initial value false), so restarting from the LSP panel cannot launch a
+        // L2 user-level server inside an untrusted workspace (privilege bypass).
+        bool trusted = false;
         {
             std::lock_guard<std::recursive_mutex> lock(mutex);
             for (auto it = suspendedDocuments.begin(); it != suspendedDocuments.end();) {
@@ -1054,7 +983,8 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
             launchErrors.erase(language);
             const auto contextIt = launchContexts.find(language);
             if (contextIt != launchContexts.end()) context = contextIt->second;
-            trusted = documents.empty() ? true : documents.front().workspaceTrusted;
+            trusted = documents.empty() ? runtimes[language].workspaceTrusted
+                                        : documents.front().workspaceTrusted;
         }
         // T2.3 deadlock fix: stop outside the manager lock (see ensureClient).
         if (stale) {
@@ -1062,6 +992,10 @@ struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> 
             stale->stop();
             stale.reset();
         }
+        // LSP-R10-02 / T3.3: `restart()` (panel "重启") deliberately does NOT
+        // clear the manager breaker - only resetCircuit() ("重置熔断") does. With
+        // the breaker latched ensureClient() refuses and the panel keeps showing
+        // CircuitOpen until the user explicitly resets it.
         if (!ensureClient(language, context, trusted)) {
             notifyStatusChanged();
             return false;
@@ -1099,6 +1033,13 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
     std::shared_ptr<Impl> impl = impl_;
     impl->pool.post([impl, callback = std::move(callback)]() {
         std::vector<DiscoveredLspServer> found;
+        // T3.3 / LSP-R10-02: snapshot the trust policy so setWorkspaceRoots()
+        // can rebuild it concurrently without a data race.
+        std::shared_ptr<ToolchainTrustPolicy> policy;
+        {
+            std::lock_guard<std::recursive_mutex> lock(impl->mutex);
+            policy = impl->policy;
+        }
         const std::vector<fs::path> pathDirs = pathDirectories();
         std::vector<fs::path> programFiles;
         if (const std::optional<std::string> value = environmentValue("ProgramFiles"); value.has_value()) {
@@ -1113,8 +1054,8 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
             const fs::path llvmBin = root / "LLVM" / "bin";
             const fs::path llvmClangd = LspManager::probeExecutableIn(llvmBin, "clangd");
             if (!llvmClangd.empty()) {
-                addServerIfTrusted(found, LanguageId::Cpp, llvmClangd, "ProgramFiles", impl->policy);
-                addServerIfTrusted(found, LanguageId::C, llvmClangd, "ProgramFiles", impl->policy);
+                addServerIfTrusted(found, LanguageId::Cpp, llvmClangd, "ProgramFiles", *policy);
+                addServerIfTrusted(found, LanguageId::C, llvmClangd, "ProgramFiles", *policy);
             }
             std::error_code error;
             const fs::path visualStudio = root / "Microsoft Visual Studio";
@@ -1129,8 +1070,8 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
                 for (const fs::path& binDirectory : {it->path() / "x64" / "bin", it->path() / "bin"}) {
                     const fs::path clangd = LspManager::probeExecutableIn(binDirectory, "clangd");
                     if (clangd.empty()) continue;
-                    addServerIfTrusted(found, LanguageId::Cpp, clangd, "VS", impl->policy);
-                    addServerIfTrusted(found, LanguageId::C, clangd, "VS", impl->policy);
+                    addServerIfTrusted(found, LanguageId::Cpp, clangd, "VS", *policy);
+                    addServerIfTrusted(found, LanguageId::C, clangd, "VS", *policy);
                 }
                 it.disable_recursion_pending();
             }
@@ -1149,7 +1090,7 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
                 for (const std::string& executableName : executableNamesFor(language)) {
                     const fs::path executable = LspManager::probeExecutableIn(directory, executableName);
                     if (executable.empty()) continue;
-                    addServerIfTrusted(found, language, executable, "PATH", impl->policy);
+                    addServerIfTrusted(found, language, executable, "PATH", *policy);
                 }
             }
         }
@@ -1158,10 +1099,10 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
         // Python Scripts directories.
         if (const std::optional<std::string> profile = environmentValue("USERPROFILE"); profile.has_value()) {
             const fs::path home(*profile);
-            const auto probeUser = [&found, impl](LanguageId language, const fs::path& directory,
-                                                   std::string_view name, const std::string& source) {
+            const auto probeUser = [&found, policy](LanguageId language, const fs::path& directory,
+                                                    std::string_view name, const std::string& source) {
                 const fs::path executable = LspManager::probeExecutableIn(directory, name);
-                if (!executable.empty()) addServerIfTrusted(found, language, executable, source, impl->policy);
+                if (!executable.empty()) addServerIfTrusted(found, language, executable, source, *policy);
             };
             probeUser(LanguageId::Rust, home / ".cargo" / "bin", "rust-analyzer", "cargo");
             probeUser(LanguageId::Go, home / "go" / "bin", "gopls", "go");
@@ -1179,7 +1120,7 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
                                       std::make_pair(LanguageId::Shell,
                                                      std::string_view("bash-language-server"))}) {
                 const fs::path executable = LspManager::probeExecutableIn(npmDirectory, entry.second);
-                if (!executable.empty()) addServerIfTrusted(found, entry.first, executable, "npm", impl->policy);
+                if (!executable.empty()) addServerIfTrusted(found, entry.first, executable, "npm", *policy);
             }
         }
         if (const std::optional<std::string> localAppData = environmentValue("LOCALAPPDATA");
@@ -1195,7 +1136,7 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
                     for (const std::string_view name : {"pyright-langserver", "pylsp"}) {
                         const fs::path executable = LspManager::probeExecutableIn(scripts, name);
                         if (!executable.empty()) addServerIfTrusted(found, LanguageId::Python, executable, "pip",
-                                                                    impl->policy);
+                                                                    *policy);
                     }
                 }
             }
@@ -1204,13 +1145,13 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
                 for (const std::string& executableName : executableNamesFor(language)) {
                     const fs::path executable = LspManager::probeExecutableIn(windowsApps, executableName);
                     if (executable.empty()) continue;
-                    addServerIfTrusted(found, language, executable, "WindowsApps", impl->policy);
+                    addServerIfTrusted(found, language, executable, "WindowsApps", *policy);
                 }
             }
         }
 
         // User-extensible manifest (resources/lsp/servers.json).
-        addManifestServers(found, impl->appPaths, impl->policy);
+        addManifestServers(found, impl->appPaths, *policy);
         {
             std::lock_guard<std::recursive_mutex> lock(impl->mutex);
             impl->servers = found;
@@ -1296,6 +1237,30 @@ bool LspManager::enabled() const {
 void LspManager::setEnabled(bool enabled) {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     impl_->enabledValue = enabled;
+}
+
+void LspManager::setWorkspaceRoots(const std::vector<std::filesystem::path>& roots) {
+    // T3.3 / LSP-R10-02: the policy was constructed once with an empty
+    // workspaceRoots list (Impl ctor), so a workspace-local LSP server stayed L3
+    // forever and the panel could not explain the refusal. Rebuild the policy on
+    // every folder open/close; discovery keeps its cadence but the next classify
+    // pass sees the real roots.
+    std::vector<std::string> workspaceRoots;
+    workspaceRoots.reserve(roots.size());
+    for (const fs::path& root : roots) {
+        if (root.empty()) continue;
+        const std::string utf8 = path::PathToUtf8(root);
+        if (utf8.empty() || utf8 == "/") continue;
+        if (std::find(workspaceRoots.begin(), workspaceRoots.end(), utf8) == workspaceRoots.end()) {
+            workspaceRoots.push_back(utf8);
+        }
+    }
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    impl_->policy = std::make_shared<ToolchainTrustPolicy>(
+        ToolchainTrustPolicy::buildContext(impl_->appPaths, workspaceRoots));
+    // A trust-context change invalidates the 2 s crash-restart throttle so a
+    // relaunch after switching folders is evaluated immediately.
+    impl_->lastLaunchAttempt.clear();
 }
 
 void LspManager::openDocument(std::shared_ptr<TextDocument> document, LanguageId language,
@@ -1589,6 +1554,9 @@ void LspManager::requestSemanticTokens(const std::filesystem::path& file,
 
 LspServerState LspManager::state(LanguageId language) const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    // T3.3: the manager breaker is authoritative - a recreated (Stopped/Failed)
+    // client must not make a latched language look launchable again.
+    if (impl_->circuitOpenFor(language)) return LspServerState::CircuitOpen;
     std::shared_ptr<LspClient> client = impl_->clientFor(language);
     return client == nullptr ? LspServerState::Stopped : client->state();
 }
@@ -1636,54 +1604,21 @@ std::string LspManager::initializationOptionsJsonFor(const DependencyContext& co
 
 std::optional<LaunchSpec> LspManager::ResolveBatchShim(const std::filesystem::path& shimPath,
                                                        const std::vector<std::string>& arguments) {
-    if (shimPath.empty() || !isBatchFile(shimPath)) {
-        logBatchShimRejection("not a .cmd/.bat file");
-        return std::nullopt;
-    }
-    std::error_code sizeError;
-    const std::uintmax_t shimBytes = fs::file_size(shimPath, sizeError);
-    if (sizeError || shimBytes == 0 || shimBytes > kMaxBatchShimBytes) {
-        logBatchShimRejection("unreadable or oversized shim");
-        return std::nullopt;
-    }
-    std::ifstream stream(shimPath, std::ios::binary);
-    if (!stream) {
-        logBatchShimRejection("unreadable shim");
-        return std::nullopt;
-    }
-    const std::string rawBytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-    if (rawBytes.empty() || rawBytes.size() > kMaxBatchShimBytes) {
-        logBatchShimRejection("unreadable or oversized shim");
-        return std::nullopt;
-    }
-    const std::string text = decodeBatchShimText(rawBytes);
-    const std::vector<fs::path> entries = parseShimEntryCandidates(text, shimPath.parent_path());
-    if (entries.empty()) {
-        logBatchShimRejection("no existing node entry script");
-        return std::nullopt;
-    }
-    if (entries.size() > 1) {
-        // Ambiguous shims are never guessed at: fail closed instead of running
-        // an arbitrary one of the referenced scripts.
-        logBatchShimRejection("ambiguous node entry script");
-        return std::nullopt;
-    }
-    const std::optional<fs::path> node = resolveNodeExecutable(shimPath.parent_path());
-    if (!node.has_value() || isBatchFile(*node)) {
-        logBatchShimRejection("node.exe not found");
+    std::string error;
+    const std::optional<BatchShimLaunch> resolved =
+        BatchShimResolver::ResolveBatchShim(shimPath, arguments, &error);
+    if (!resolved.has_value()) {
+        logBatchShimRejection(error.empty() ? "shim resolution failed" : error);
         return std::nullopt;
     }
     LaunchSpec spec;
-    spec.program = path::AbsolutePath(*node);
+    spec.program = resolved->program;
     if (isBatchFile(spec.program)) {
         logBatchShimRejection("resolved node program is a batch file");
         return std::nullopt;
     }
-    spec.arguments.reserve(entries.size() + arguments.size());
-    spec.arguments.push_back(path::PathToUtf8(entries.front()));
-    spec.arguments.insert(spec.arguments.end(), arguments.begin(), arguments.end());
-    spec.workingDirectory = shimPath.parent_path().empty() ? fs::path()
-                                                           : path::AbsolutePath(shimPath.parent_path());
+    spec.arguments = resolved->arguments;
+    spec.workingDirectory = resolved->workingDirectory;
     return spec;
 }
 
@@ -1695,16 +1630,21 @@ std::optional<LaunchSpec> LspManager::PlanLaunch(const std::filesystem::path& ex
     }
     // RED-05: batch shims never fall back to cmd.exe; they must be statically
     // resolved into a direct node launch or the startup fails closed.
-    if (isBatchFile(executable)) return ResolveBatchShim(executable, arguments);
+    std::string error;
+    const std::optional<BatchShimLaunch> resolved =
+        BatchShimResolver::ResolveLaunch(executable, arguments, &error);
+    if (!resolved.has_value()) {
+        logBatchShimRejection(error.empty() ? "launch plan failed" : error);
+        return std::nullopt;
+    }
     LaunchSpec spec;
-    spec.program = path::AbsolutePath(executable);
+    spec.program = resolved->program;
     if (isBatchFile(spec.program)) {
         logBatchShimRejection("resolved program is a batch file");
         return std::nullopt;
     }
-    spec.arguments = arguments;
-    spec.workingDirectory =
-        executable.parent_path().empty() ? fs::path() : path::AbsolutePath(executable.parent_path());
+    spec.arguments = resolved->arguments;
+    spec.workingDirectory = resolved->workingDirectory;
     return spec;
 }
 
@@ -1750,8 +1690,19 @@ std::vector<LspServerStatus> LspManager::statusSnapshot() const {
             row.circuitOpen = client->circuitOpen();
             row.stderrSummary = client->recentStderr();
         }
+        // LSP-R10-02 / T3.3: the manager-side breaker survives client recreation
+        // and is authoritative for the panel (the per-client flag used to reset).
+        if (impl_->circuitOpenFor(language)) {
+            row.circuitOpen = true;
+            row.state = LspServerState::CircuitOpen;
+            row.statusText = impl_->circuitMessage();
+        }
         const auto launchErrorIt = impl_->launchErrors.find(language);
-        if (launchErrorIt != impl_->launchErrors.end()) row.launchError = launchErrorIt->second;
+        if (launchErrorIt != impl_->launchErrors.end()) {
+            row.launchError = launchErrorIt->second;
+        } else if (row.circuitOpen) {
+            row.launchError = impl_->circuitMessage();
+        }
         rows.push_back(std::move(row));
     }
     return rows;
@@ -1773,6 +1724,11 @@ bool LspManager::restart(LanguageId language) {
 
 void LspManager::resetCircuit(LanguageId language) {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    // LSP-R10-02 / T3.3: this is the ONLY place that clears the manager-side
+    // 120 s crash window / breaker (explicit panel "重置熔断").
+    auto& runtime = impl_->runtimes[language];
+    runtime.circuitOpen = false;
+    runtime.crashTimes.clear();
     if (std::shared_ptr<LspClient> client = impl_->clientFor(language)) {
         client->resetCircuit();
     }

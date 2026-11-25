@@ -887,7 +887,12 @@ void MainWindow::initializeSubsystems() {
         });
     }
     if (options_.openToolchain) {
-        queueUiTask([this]() { openToolchainDialog(); });
+        queueUiTask([this]() {
+            openToolchainDialog();
+            // v1.4.1 (RAC-72): screenshot aid that expands the preset dropdown so
+            // the overlay z-order (menu above the bottom action row) is captured.
+            if (options_.openToolchainPresets) toolchainDialog_.openPresetMenuForCapture();
+        });
     }
     if (options_.openFind) {
         queueUiTask([this]() { showFindBar(true); });
@@ -898,6 +903,36 @@ void MainWindow::initializeSubsystems() {
     }
     if (options_.smokeTest) beginSmoke();
     if (options_.benchmarkMode) ::ShowWindow(hwnd_, SW_SHOWNORMAL);
+    if (options_.openQuickJump) {
+        // v1.4.1 (RAC-83): screenshot aid that reproduces the long-absolute-path
+        // multi-candidate quick-jump case (the v1.4.0 two-column overlap bug).
+        queueUiTask([this]() {
+            std::vector<PopupItem> items;
+            const std::string root = "d:\\DSh workspace\\NotePad-LiteIDE\\third_party\\catch2";
+            const char* files[] = {
+                "third_party\\catch2\\src\\catch_amalgamated.hpp",
+                "third_party\\catch2\\src\\catch_amalgamated.cpp",
+                "third_party\\catch2\\tests\\RandomNumberGeneration.tests.cpp",
+                "src\\editor\\TextDocument.cpp",
+                "src\\ui\\QuickJumpPopup.cpp",
+                "docs\\README.md",
+                "samples\\hello.cpp",
+            };
+            for (int index = 0; index < 7; ++index) {
+                PopupItem item;
+                item.label = std::string("fillBitsFrom:") + std::to_string(120 + index * 37);
+                item.detail = root + "\\" + files[index];
+                item.kind = "function";
+                item.file = npide::path::PathFromUtf8(item.detail);
+                item.position = Position{static_cast<Size>(120 + index * 37), 0};
+                items.push_back(std::move(item));
+            }
+            const PointF anchor{(clientWidthDip_ - 470.0f) * 0.5f, 180.0f};
+            quickJump_.show(QuickJumpPopup::Mode::WorkspaceSymbol, std::move(items), anchor,
+                            RectF::FromXYWH(0.0f, 0.0f, clientWidthDip_, clientHeightDip_));
+            relayoutAndPaint();
+        });
+    }
 }
 
 void MainWindow::shutdown() {
@@ -1328,18 +1363,69 @@ void MainWindow::queueUiTask(std::function<void()> task) {
 void MainWindow::flushUiTasks() { onQueuedTasks(); }
 
 void MainWindow::onImeStartComposition() {
+    // v1.4.1 (AGENT-R10-02 / SR-26): while the ACP agent dock owns the keyboard
+    // focus the IME composition belongs to its prompt field, never to the editor.
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->focused() &&
+        agentPanel_->onImeStartComposition()) {
+        // v1.4.1 (AGENT-R10-02 / SR-26): anchor the IME candidate window at the
+        // panel's focused input caret instead of the top-left of the window.
+        const RectF caret = agentPanel_->imeCaretRect();
+        if (!caret.empty()) {
+            if (const HIMC context = ::ImmGetContext(hwnd_); context != nullptr) {
+                COMPOSITIONFORM form{};
+                form.dwStyle = CFS_POINT;
+                form.ptCurrentPos.x = static_cast<LONG>(std::lround(caret.left * scale()));
+                form.ptCurrentPos.y = static_cast<LONG>(std::lround(caret.top * scale()));
+                ::ImmSetCompositionWindow(context, &form);
+                ::ImmReleaseContext(hwnd_, context);
+            }
+        }
+        invalidateAll();
+        return;
+    }
     imeBridge_.onStartComposition();
     editor_.beginImeComposition();
     invalidateEditor();
 }
 
 void MainWindow::onImeEndComposition() {
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->focused() &&
+        agentPanel_->onImeEndComposition()) {
+        invalidateAll();
+        return;
+    }
     imeBridge_.onEndComposition();
     editor_.endImeComposition();
     invalidateEditor();
 }
 
 void MainWindow::onImeComposition(WPARAM wParam, LPARAM lParam) {
+    const bool panelFocus =
+        agentPanel_ && agentPanel_->visible() && agentPanel_->focused();
+    if (panelFocus) {
+        const HIMC context = ::ImmGetContext(hwnd_);
+        if (context == nullptr) return;
+        if ((lParam & GCS_RESULTSTR) != 0) {
+            const LONG bytes = ::ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
+            if (bytes > 0) {
+                std::wstring text(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
+                ::ImmGetCompositionStringW(context, GCS_RESULTSTR, text.data(), bytes);
+                agentPanel_->onImeComposition(text, true);
+            }
+        }
+        if ((lParam & GCS_COMPSTR) != 0 && (lParam & GCS_RESULTSTR) == 0) {
+            const LONG bytes = ::ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0);
+            std::wstring text;
+            if (bytes > 0) {
+                text.resize(static_cast<std::size_t>(bytes) / sizeof(wchar_t));
+                ::ImmGetCompositionStringW(context, GCS_COMPSTR, text.data(), bytes);
+            }
+            agentPanel_->onImeComposition(text, false);
+        }
+        ::ImmReleaseContext(hwnd_, context);
+        invalidateAll();
+        return;
+    }
     imeBridge_.onComposition(wParam, lParam);
     const HIMC context = ::ImmGetContext(hwnd_);
     if (context == nullptr) return;
@@ -2105,6 +2191,11 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
         invalidateAll();
         return;
     }
+    // v1.4.1 (AGENT-R10-02): a click outside the agent dock hands the keyboard /
+    // IME focus back to the editor (the panel itself grabbed it on click).
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->focused()) {
+        agentPanel_->setFocused(false);
+    }
     // GUI-PNL-04: any click outside the panel body releases its keyboard focus.
     if (buildPanel_.hasKeyboardFocus() &&
         !(buildPanelVisible_ && buildPanelRect_.contains(point))) {
@@ -2306,6 +2397,12 @@ void MainWindow::onMouseUp(PointF point, MouseButton button) {
 }
 
 void MainWindow::onMouseWheel(PointF point, float delta) {
+    // v1.4.1 (UI-R10-02 / BR-92): the quick-jump popup consumes the wheel while
+    // it is visible; v1.4.0 let the wheel scroll the editor behind it.
+    if (quickJump_.visible() && quickJump_.handleMouseWheel(point, delta)) {
+        invalidateAll();
+        return;
+    }
     // v1.4.0: overlay panels own the wheel while visible.
     if (lspPanel_ && lspPanel_->visible() && lspPanel_->onMouseWheel(point, delta)) {
         invalidateAll();
@@ -2443,8 +2540,10 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
 }
 
 void MainWindow::onChar(wchar_t character) {
-    // v1.4.0: the ACP agent dock owns typing while visible.
-    if (agentPanel_ && agentPanel_->visible()) {
+    // v1.4.1 (AGENT-R10-02 / SR-26): only the *focused* agent dock owns typing.
+    // The v1.4.0 code intercepted every character whenever the panel was merely
+    // visible, so clicking back into the editor could not type any more.
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->focused()) {
         // AgentPanel::onChar feeds the prompt/executable fields (void API).
         agentPanel_->onChar(character);
         invalidateAll();

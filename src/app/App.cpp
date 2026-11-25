@@ -430,20 +430,40 @@ int RunAcpServerMode(const std::filesystem::path& exeDir,
         buildManager->setActiveToolchainId(settings.toolchainActiveId);
     }
     buildManager->setWorkspaceTrusted(trust.trusted);
+    // v1.4.1 (ACP-R10-03 / T2.4): load the persisted toolchain snapshot so
+    // `workspace/build` does not fail with "工具链快照尚未就绪" and the structured
+    // BuildPreset below can address a known toolchain id.
+    {
+        std::string cacheError;
+        const std::optional<ToolchainSnapshot> snapshot = toolchainCache.load(&cacheError);
+        if (snapshot.has_value()) {
+            buildManager->setSnapshot(std::make_shared<const ToolchainSnapshot>(*snapshot));
+        } else {
+            Log::warn("app", "acp-server toolchain snapshot unavailable: " +
+                                 SanitizedLogger::sanitize(cacheError));
+        }
+    }
+    // v1.4.1: the active structured BuildPreset is applied to `workspace/build`
+    // requests (toolchainId / flags / subsystem / run options), not just the
+    // legacy debug bool.
+    const BuildPreset activePreset =
+        settings.activePreset() != nullptr ? *settings.activePreset()
+                                           : BuildPreset::MakeDefaultDebug();
 
     npide::acp::AcpServerOptions serverOptions;
     serverOptions.workspaceDirectory = workspaceRoot;
-    // An explicit --acp-workspace is the user's explicit consent for this
-    // process: reads and writes are enabled, but build/run still require the
-    // persisted WorkspaceTrust capabilities (the risky operations stay gated).
-    serverOptions.workspaceTrusted = true;
+    // v1.4.1 (ACP-R10-03 / T2.4): `workspaceTrusted` is the persisted
+    // WorkspaceTrust verdict for this exact root (TrustStore), never a
+    // hard-coded true. Reads are enabled for the explicit --acp-workspace, but
+    // writes still fail closed on an untrusted root (RAC-76).
+    serverOptions.workspaceTrusted = trust.trusted;
     serverOptions.allowBuild = trust.allowBuild;
     serverOptions.allowTerminal = trust.allowAutoRun;
     serverOptions.symbolIndexTimeoutMs = 30'000;
     if (serverOptions.allowBuild) {
-        serverOptions.buildRunner = [buildManager,
-                                     workspaceRoot](const nlohmann::json& params,
-                                                    std::string* buildError) -> nlohmann::json {
+        serverOptions.buildRunner = [buildManager, workspaceRoot,
+                                     activePreset](const nlohmann::json& params,
+                                                   std::string* buildError) -> nlohmann::json {
             std::string requestedSource;
             if (params.is_object() && params.contains("source") &&
                 params["source"].is_string()) {
@@ -460,7 +480,9 @@ int RunAcpServerMode(const std::filesystem::path& exeDir,
                 if (buildError != nullptr) *buildError = "build source does not exist";
                 return nlohmann::json();
             }
-            BuildTarget target;
+            // v1.4.1: the structured active BuildPreset drives toolchain id,
+            // flags and output layout; an agent may still force debug symbols.
+            BuildTarget target = BuildManager::makePresetTarget(sourceFile, activePreset);
             target.sourceFile = sourceFile;
             if (params.is_object() && params.contains("debug") &&
                 params["debug"].is_boolean()) {

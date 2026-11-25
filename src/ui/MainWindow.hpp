@@ -54,6 +54,7 @@ class DocumentAnalyzer;
 class AutoFixEngine;
 class DiagnosticBus;
 class ConfigStore;
+class ToolchainTrustPolicy;
 }  // namespace npide
 
 namespace npide::ui {
@@ -506,6 +507,9 @@ private:
     std::vector<TabState> tabs_;
     int activeTab_ = -1;
     std::filesystem::path workspaceRoot_;
+    // v1.4.1 (ACP-R10-02 / RAC-75): rebuilt from the current workspace root on
+    // every ACP launch so switching folders can never reuse a stale trust policy.
+    std::shared_ptr<npide::ToolchainTrustPolicy> acpTrustPolicy_;
     std::string projectBuildSystem_;
     bool projectScanned_ = false;
 

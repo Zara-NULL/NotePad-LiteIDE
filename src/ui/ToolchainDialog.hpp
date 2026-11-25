@@ -19,6 +19,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -74,6 +75,9 @@ public:
         RunEnvVars,
         RunWorkingDir,
         Subsystem,
+        // v1.4.1 (PRESET-R10-03 / BR-84): per-preset toolchain selection row
+        // (empty = follow the active toolchain), so F5 can honour it.
+        ToolchainId,
         Count
     };
 
@@ -128,6 +132,46 @@ public:
     // this the dialog creates its own D2D/DWrite/theme stack (self-contained).
     void setVisuals(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
 
+    // ---- v1.4.1 (PRESET-R10-01/02) headless test seams ---------------------
+    // Popup-first hit arbitration and the non-destructive edit buffer are pure
+    // geometry/model state. These seams let tests/ui verify them without a live
+    // Direct2D window (the pixel pass is screenshot-gated separately).
+    void layoutForTest(float width, float height);
+    void setPresetMenuOpenForTest(bool open);
+    bool presetMenuOpenForTest() const { return presetMenuOpen_; }
+    const RectF& presetMenuRectForTest() const { return presetMenuRect_; }
+    const std::vector<RectF>& presetMenuRowsForTest() const { return presetMenuRows_; }
+    float presetMenuScrollForTest() const { return presetMenuScroll_; }
+    void scrollPresetMenuForTest(float deltaPixels);
+    bool clickPresetBarForTest(PointF point);
+    void focusPresetFieldForTest(int field);
+    bool typeEditCharacterForTest(wchar_t character);
+    void commitEditForTest();
+    void cancelEditForTest();
+    void beginPresetRenameForTest();
+    int focusFieldForTest() const { return focusField_; }
+    bool editFocusedForTest() const { return flagsFocused_; }
+    std::string editBufferForTest() const { return customFlags_; }
+    std::string presetComboTextForTest() const;
+    const RectF& presetComboRectForTest() const { return presetComboRect_; }
+    const RectF& formRectForTest() const { return formRect_; }
+    float formScrollForTest() const { return formScroll_; }
+    // v1.4.1 hover-mask seam (PRESET-R10-01): the popup must clear every
+    // underlying hover so menu + button can never be highlighted together.
+    void updateHoverForTest(PointF point);
+    int hoverButtonForTest() const { return hoverButton_; }
+    int hoverFieldForTest() const { return hoverField_; }
+    int hoverCardForTest() const { return hoverCard_; }
+    int hoverPresetButtonForTest() const { return hoverPresetButton_; }
+    int hoverPresetMenuForTest() const { return hoverPresetMenu_; }
+    bool hoverPresetComboForTest() const { return hoverPresetCombo_; }
+    bool clipboardActionForTest(int key);
+    bool presetMenuKeyForTest(int key);
+    // v1.4.1 screenshot helper (RAC-72): opens the preset dropdown after the
+    // host has shown the dialog so `--open-toolchain-presets` can capture the
+    // real top-layer overlay without synthesising a click.
+    void openPresetMenuForCapture();
+
     static constexpr wchar_t kWindowClass[] = L"NoteIDE.ToolchainDialog";
 
 private:
@@ -144,6 +188,7 @@ private:
     LRESULT handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void initializeVisuals();
     void layoutControls();
+    void layoutControlsForSize(float width, float height);
     void paint();
     void populateList();  // kept for call-site compatibility (recomputes layout)
     void applyPreset(bool debugPreset);
@@ -153,6 +198,7 @@ private:
     void setFlagsText(std::string flags, bool notify);
     void notifyFlagsChanged();
     void handleClick(PointF point);
+    void updateHoverState(PointF point);
     void selectCard(int index, bool activate);
     void ensureSelectionVisible();
     void finish(int buttonId);
@@ -162,18 +208,45 @@ private:
 
     // ---- v1.4.0 preset helpers ---------------------------------------------
     BuildPreset* mutableActivePreset();
-    void notifyPresetsChanged();
+    // v1.4.1 (PRESET-R10-02): `throttle` coalesces the per-keystroke host
+    // serialisation during live editing; explicit commit points pass false.
+    void notifyPresetsChanged(bool throttle = false);
     void syncLegacyFlagsFromActivePreset();
     // Loads the focused field's stored value into the shared edit buffer.
     void focusPresetField(int field);
     // Writes the shared edit buffer back into the focused field (per keystroke).
     void applyEditBufferToField();
     void drawPresetBar(D2DContext& context);
+    // v1.4.1 (PRESET-R10-01): the dropdown is a real top-layer overlay painted
+    // AFTER the whole dialog (form + action row), never inside drawPresetBar().
+    void drawPresetMenuOverlay(D2DContext& context);
+    void drawPresetComboText(D2DContext& context);
     void drawPresetForm(D2DContext& context);
     bool clickPresetBar(PointF point);
     bool clickPresetForm(PointF point);
     void cyclePresetField(PresetField field, int delta);
     std::string presetFieldDisplay(PresetField field) const;
+    // Headless test seam: recompute geometry with the last layoutForTest() size.
+    void refreshTestLayout();
+    // v1.4.1 (PRESET-R10-02): explicit edit lifecycle. The shared buffer is only
+    // committed on blur / field switch / Enter / preset switch / dialog OK, and
+    // never overwritten per keystroke by syncLegacyFlagsFromActivePreset().
+    void commitActiveEdit();
+    void cancelActiveEdit();
+    void insertEditText(std::string_view utf8);
+    bool handleClipboardShortcut(int key);
+    void notifyLiveEditChanged();
+    // v1.4.1 (PRESET-R10-01): popup scroll + keyboard cursor.
+    void clampPresetMenuScroll();
+    void ensurePresetMenuCursorVisible();
+    void scrollPresetMenu(float deltaPixels);
+    bool handlePresetMenuKey(int key);
+    void beginPresetRename();
+    // v1.4.1 (PRESET-R10-03): toolchainId selector row.
+    std::vector<std::string> toolchainChoiceIds() const;
+    std::string toolchainDisplayName(const std::string& id) const;
+    bool cycleToolchainField(int delta);
+    std::string presetComboDisplayText() const;
 
     static constexpr int kFocusFieldNone = -1;
     static constexpr int kFocusRename = -2;
@@ -238,6 +311,17 @@ private:
     std::string activePresetId_;
     bool presetMenuOpen_ = false;
     int focusField_ = kFocusFieldNone;
+    // v1.4.1 (PRESET-R10-01/02): popup scroll/cursor + form scrolling + the
+    // protected in-progress edit buffer.
+    float presetMenuScroll_ = 0.0f;
+    int presetMenuCursor_ = -1;
+    float formScroll_ = 0.0f;
+    float formContentHeight_ = 0.0f;
+    RectF formTrack_{};
+    std::string editOriginal_;
+    std::chrono::steady_clock::time_point lastPresetNotify_{};
+    float testLayoutWidth_ = 0.0f;
+    float testLayoutHeight_ = 0.0f;
     Delegate delegate_;
 };
 

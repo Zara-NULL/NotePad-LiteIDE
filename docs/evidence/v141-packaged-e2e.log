@@ -1,0 +1,5 @@
+=== packaged standalone E2E (exe copied out of dist, isolated userdata) ===
+NotePad-LiteIDE 1.4.1 (C++20 Win32 / Direct2D / DirectWrite)
+独立洁净室实现，与 Microsoft 无关联。MIT License。
+smoke_exit=0
+docs/screenshots/v141-packaged-demo-cs.png: runs_total=1062 strong_colors=6 strong_hue_buckets=4 degrees=[0, 90, 150, 180] -> PASS

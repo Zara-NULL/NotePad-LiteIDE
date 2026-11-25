@@ -510,6 +510,137 @@ TEST_CASE("SyntaxRuleEngine highlight survives concurrent rule reload (BR-78)",
 }
 
 // ---------------------------------------------------------------------------
+// T0.1 / TOML-R10-01 / RAC-71: malformed `HH:MM` prefixes must not leak
+// `std::string_view::npos` (SIZE_MAX) into `emitSpan()` and read out of bounds.
+// The whole lexical pass is also exercised with a viewport range so the
+// renderer-facing path is covered.
+// ---------------------------------------------------------------------------
+TEST_CASE("malformed TOML temporal prefixes never read out of bounds (RAC-71)",
+          "[intel][toml][lexical][r10][oob]") {
+    const std::string text =
+        "a = 12:xx\n"
+        "b = 07:3\n"
+        "c = 1:\n"
+        "d = 12:34:\n"
+        "valid = 07:32:00\n"
+        "after = 33\n";
+    // Must not crash / must not be flagged by ASan. The malformed tokens stay
+    // unstyled, the valid local time is still a String and the next line parses.
+    const std::vector<StyledSpan> spans = Lexical(text, LanguageId::Toml);
+    CHECK(StyleAt(spans, text, "07:32:00") == StyleId::String);
+    CHECK(StyleAt(spans, text, "after") == StyleId::Property);
+    CHECK(StyleAt(spans, text, "33") == StyleId::Number);
+    for (const StyledSpan& span : spans) {
+        INFO("span line=" << span.line << " [" << span.startColumn << "," << span.endColumn
+                          << ")");
+        CHECK(span.line < LineCount(text));
+    }
+
+    // Input ending exactly on a malformed prefix (end-of-document boundary).
+    const std::string eofText = "x = 12:";
+    const std::vector<StyledSpan> eofSpans = Lexical(eofText, LanguageId::Toml);
+    for (const StyledSpan& span : eofSpans) {
+        CHECK(span.line < LineCount(eofText));
+        CHECK(span.startColumn <= span.endColumn);
+    }
+
+    // The analyzer path (Tree-sitter + lexical fallback) must survive as well.
+    AnalyzerFixture fixture("temporal.toml", text, LanguageId::Toml);
+    const AnalysisResult& result = fixture.analyzer.analyze(true);
+    CHECK(StyleAt(result.highlights, text, "after") == StyleId::Property);
+    for (const StyledSpan& span : result.highlights) {
+        CHECK(span.line < LineCount(text));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T0.1 / TOML-R10-02 / RAC-80: an unterminated single-line string stops at EOL
+// instead of swallowing every following line (both scanners).
+// ---------------------------------------------------------------------------
+TEST_CASE("unterminated TOML single-line strings stop at end of line (RAC-80)",
+          "[intel][toml][lexical][r10][string]") {
+    const std::string literal =
+        "name = 'unterminated\n"
+        "next = 1\n"
+        "third = 2\n";
+    CHECK(StyleAt(Lexical(literal, LanguageId::Toml), literal, "next") == StyleId::Property);
+    CHECK(StyleAt(Lexical(literal, LanguageId::Toml), literal, "1") == StyleId::Number);
+    CHECK(StyleAt(Lexical(literal, LanguageId::Toml), literal, "\n") != StyleId::String);
+
+    const std::string basic =
+        "name = \"unterminated\n"
+        "next = 1\n";
+    CHECK(StyleAt(Lexical(basic, LanguageId::Toml), basic, "next") == StyleId::Property);
+    CHECK(StyleAt(Lexical(basic, LanguageId::Toml), basic, "1") == StyleId::Number);
+
+    // CRLF input: `\r` also terminates a single-line literal.
+    const std::string crlf =
+        "name = 'unterminated\r\n"
+        "next = 1\r\n";
+    CHECK(StyleAt(Lexical(crlf, LanguageId::Toml), crlf, "next") == StyleId::Property);
+
+    // Analyzer masking uses its own scanner: line 2 must stay visible.
+    AnalyzerFixture fixture("unterminated.toml", literal, LanguageId::Toml);
+    const AnalysisResult& result = fixture.analyzer.analyze(true);
+    CHECK(StyleAt(result.highlights, literal, "next") == StyleId::Property);
+    CHECK(StyleAt(result.highlights, literal, "2") == StyleId::Number);
+}
+
+// ---------------------------------------------------------------------------
+// T0.3 / TOML-R10-02 / BR-81 / RAC-80: parent table folds cover child tables,
+// header trailing comments parse, and quoted keys may contain '='.
+// ---------------------------------------------------------------------------
+TEST_CASE("TOML parent folds cover child tables and comment headers (BR-81/RAC-80)",
+          "[intel][toml][fold][breadcrumb][r10]") {
+    const std::string text =
+        "[a]\n"
+        "top = \"v\"\n"
+        "[a.b]\n"
+        "deep = 1\n"
+        "[a.b.c]\n"
+        "deeper = 2\n"
+        "[other] # trailing comment\n"
+        "quoted = 1\n"
+        "\"a=b\" = 2\n"
+        "last = 3\n";
+    AnalyzerFixture fixture("nested.toml", text, LanguageId::Toml);
+    const AnalysisResult& result = fixture.analyzer.analyze(true);
+    const std::size_t lines = LineCount(text);
+    INFO("folds=" << result.folds.size());
+    REQUIRE_FALSE(result.folds.empty());
+    for (const FoldRegion& fold : result.folds) {
+        CHECK(fold.startLine < fold.endLine);
+        CHECK(fold.endLine < lines);
+    }
+    // `[a]` (row 0) collapses together with `[a.b]` / `[a.b.c]` (last row 5).
+    bool aCoversChildren = false;
+    for (const FoldRegion& fold : result.folds) {
+        if (fold.startLine == 0 && fold.endLine >= 5) aCoversChildren = true;
+    }
+    CHECK(aCoversChildren);
+    bool abCoversChild = false;
+    for (const FoldRegion& fold : result.folds) {
+        if (fold.startLine == 2 && fold.endLine >= 5) abCoversChild = true;
+    }
+    CHECK(abCoversChild);
+    // `[other] # trailing comment` must still be a real, foldable section.
+    CHECK(HasFoldStartingAt(result.folds, 6));
+
+    // Quoted key containing '=' is one breadcrumb segment: other > a=b.
+    const std::size_t quotedOffset = text.find("\"a=b\"");
+    REQUIRE(quotedOffset != std::string::npos);
+    const std::vector<BreadcrumbNode> chain = fixture.analyzer.breadcrumbsAt(quotedOffset);
+    bool sawOther = false;
+    bool sawQuotedKey = false;
+    for (const BreadcrumbNode& node : chain) {
+        if (node.label == "other") sawOther = true;
+        if (node.label == "a=b") sawQuotedKey = true;
+    }
+    CHECK(sawOther);
+    CHECK(sawQuotedKey);
+}
+
+// ---------------------------------------------------------------------------
 // T4.7 / BR-78: Shell if/fi folds.
 // ---------------------------------------------------------------------------
 TEST_CASE("Shell if/fi blocks are foldable (BR-78)",

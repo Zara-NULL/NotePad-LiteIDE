@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 # UI smoke acceptance helper (owned by the UI+app module).
 # 1. Compiles the UI object target and (optionally) the full executable.
 # 2. Launches NotePadLiteIDE.exe --smoke <ms> with an optional file/folder.
@@ -18,8 +18,29 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $Root "build/ui"
-$CMake = "D:\VS2026\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
-if (Test-Path $CMake) { $env:PATH = "$CMake;$env:PATH" }
+# v1.4.1 (CLEAN-R10-01): resolve CMake from the environment instead of a
+# hard-coded personal Visual Studio path.
+if ($env:NPIDE_CMAKE_DIR -and (Test-Path -LiteralPath $env:NPIDE_CMAKE_DIR)) {
+    $env:PATH = "$env:NPIDE_CMAKE_DIR;$env:PATH"
+} else {
+    $cmakeOnPath = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    if (-not $cmakeOnPath) {
+        $vsCmake = @()
+        if ($env:VSINSTALLDIR) {
+            $vsCmake += (Join-Path $env:VSINSTALLDIR "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin")
+        }
+        if (${env:ProgramFiles}) {
+            $vsCmake += (Join-Path ${env:ProgramFiles} "Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin")
+            $vsCmake += (Join-Path ${env:ProgramFiles} "Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin")
+        }
+        foreach ($candidate in $vsCmake) {
+            if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate "cmake.exe"))) {
+                $env:PATH = "$candidate;$env:PATH"
+                break
+            }
+        }
+    }
+}
 
 if (-not $SkipBuild) {
     Write-Host "[ui_smoke] configuring build/ui ..."

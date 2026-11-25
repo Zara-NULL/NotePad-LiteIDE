@@ -46,6 +46,13 @@ public:
     static ToolchainTrustContext buildContext(const AppPaths& paths,
                                               const std::vector<std::string>& workspaceRoots);
 
+    // v1.4.1 (ACP-R10-01 / T2.1): trust context for the ACP discovery engine,
+    // which runs before/independent of MainWindow services and therefore has no
+    // AppPaths instance. Identical L1/L2/L3 rules as buildContext() (the exe
+    // directory is deliberately never trusted, SB-C01).
+    static ToolchainTrustContext buildContextForDiscovery(
+        const std::vector<std::string>& workspaceRoots);
+
     // Classifies an executable path (canonicalized through junctions).
     TrustVerdict classify(const std::filesystem::path& candidate) const;
 

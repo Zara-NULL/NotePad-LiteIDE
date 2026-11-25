@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(NotePadLiteIDE
-    VERSION 1.4.0
+    VERSION 1.4.1
     DESCRIPTION "NotePad-LiteIDE - lightweight native IDE for Windows"
     LANGUAGES C CXX RC)
 
@@ -63,11 +63,15 @@ target_link_libraries(npide_core PUBLIC npide_json)
 
 # ------------------------------------------------------------ security layer
 npide_module(npide_security "${NPIDE_SRC}/security")
+npide_mark_size_first_party(npide_security_obj)
+npide_mark_size_first_party(npide_security)
 target_link_libraries(npide_security_obj PUBLIC npide_core PRIVATE advapi32 shell32 ole32)
 target_link_libraries(npide_security PUBLIC npide_core PRIVATE advapi32 shell32 ole32)
 
 # ------------------------------------------------------------ platform layer
 npide_module(npide_platform "${NPIDE_SRC}/platform")
+npide_mark_size_first_party(npide_platform_obj)
+npide_mark_size_first_party(npide_platform)
 target_link_libraries(npide_platform_obj PUBLIC npide_core npide_security
     PRIVATE advapi32 shell32 ole32 user32 imm32 shlwapi)
 target_link_libraries(npide_platform PUBLIC npide_core npide_security
@@ -102,6 +106,8 @@ target_sources(npide_intel_obj PRIVATE "${CMAKE_BINARY_DIR}/generated/npide_gene
 
 # ----------------------------------------------------------- toolchain layer
 npide_module(npide_toolchain "${NPIDE_SRC}/toolchain")
+npide_mark_size_first_party(npide_toolchain_obj)
+npide_mark_size_first_party(npide_toolchain)
 target_link_libraries(npide_toolchain_obj
     PUBLIC npide_core npide_security npide_platform
     PRIVATE npide_json advapi32 ole32 shell32)
@@ -113,13 +119,25 @@ target_link_libraries(npide_toolchain
 # v1.4.0 (SR-22 / ACP-R9-01): Agent Client Protocol (NDJSON over stdio, zero
 # network imports). Non-UI module; registered in cmake/BoundaryCheck.cmake.
 npide_module(npide_acp "${NPIDE_SRC}/acp")
+npide_mark_size_first_party(npide_acp_obj)
+npide_mark_size_first_party(npide_acp)
 target_link_libraries(npide_acp_obj
     PUBLIC npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain)
 target_link_libraries(npide_acp
     PUBLIC npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain)
 
+# v1.4.1 (ACP-R10-01 / BR-85): embed the ACP agent template manifest so the
+# standalone single-exe product discovers known CLI agents without external files.
+include(cmake/GenerateAcpManifest.cmake)
+npide_generate_acp_manifest("${NPIDE_RES}/acp/agents.json" "${CMAKE_BINARY_DIR}/generated")
+target_sources(npide_acp_obj PRIVATE "${CMAKE_BINARY_DIR}/generated/npide_generated_acp_manifest.cpp")
+target_include_directories(npide_acp_obj PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_include_directories(npide_acp PRIVATE "${CMAKE_BINARY_DIR}/generated")
+
 # ------------------------------------------------------------------- UI layer
 npide_module(npide_ui "${NPIDE_SRC}/ui")
+npide_mark_size_first_party(npide_ui_obj)
+npide_mark_size_first_party(npide_ui)
 target_link_libraries(npide_ui_obj
     PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform npide_acp
     PRIVATE d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)

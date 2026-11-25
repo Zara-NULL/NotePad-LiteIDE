@@ -549,15 +549,19 @@ bool IsTomlBooleanValue(std::string_view value) {
     return value == "true" || value == "false";
 }
 
-// Extension-less TOML sniffing (TOML-R9-02 / BR-72 / RAC-63): a `[[table]]`,
-// a known TOML/Cargo section name (`[package]`), or a section followed by a
-// quoted/array/inline-table value means TOML. `[core]` + bare `name=demo`
-// keeps the legacy INI classification.
+// Extension-less TOML sniffing (TOML-R9-02 / BR-72 / RAC-63, tightened by
+// TOML-R10-02 / BR-81): a `[[table]]`, a known TOML/Cargo section name
+// (`[package]`), or a section followed by a quoted/array/inline-table value
+// means TOML. A lone `k = "v"` without any `[section]` is NOT enough: the
+// R10-02 report showed it hijacked extension-less Dockerfile / Makefile / Shell
+// files (`ENV A="1"`, `FLAGS = "x"`, `FOO="bar"`, `[[ -f x ]]`). The caller now
+// also runs this *after* the Dockerfile/Makefile detectors.
 bool PrefixLooksLikeToml(std::string_view prefix) {
     constexpr std::string_view kKnownTomlTables[] = {
         "package", "dependencies", "dev-dependencies", "build-dependencies", "workspace",
         "features", "profile", "tool", "target", "lib", "bin", "patch", "replace"};
     bool sawSection = false;
+    bool sawArrayTable = false;
     bool sawTomlValue = false;
     bool sawKnownTable = false;
     std::size_t lineStart = 0;
@@ -568,13 +572,16 @@ bool PrefixLooksLikeToml(std::string_view prefix) {
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         const std::string_view body = TrimLeadingSpaces(line);
         if (!body.empty() && body.front() != '#') {
-            if (body.size() >= 4 && body.substr(0, 2) == "[[" && body.back() == ']') {
-                return true;  // array-of-tables is uniquely TOML
-            }
+            // Both `[table]` and `[[array-of-table]]` must pass the strict
+            // header validator (balanced quotes/brackets, no command-line
+            // expression such as `[[ -f x ]]`), so shell tests are not TOML.
             if (LooksLikeTomlTableHeader(body)) {
                 sawSection = true;
-                const std::string_view inner = body.substr(
-                    1, body.size() - 2 - ((body.size() >= 4 && body[1] == '[') ? 1 : 0));
+                const bool arrayTable = body.size() >= 4 && body[1] == '[';
+                if (arrayTable) sawArrayTable = true;
+                const std::size_t open = arrayTable ? 2 : 1;
+                const std::size_t close = body.size() - (arrayTable ? 2 : 1);
+                const std::string_view inner = body.substr(open, close - open);
                 const std::size_t dot = inner.find('.');
                 const std::string_view first =
                     inner.substr(0, dot == std::string_view::npos ? inner.size() : dot);
@@ -602,7 +609,12 @@ bool PrefixLooksLikeToml(std::string_view prefix) {
         if (lineEnd >= prefix.size()) break;
         lineStart = lineEnd + 1;
     }
-    return (sawSection && (sawTomlValue || sawKnownTable)) || sawTomlValue;
+    // TOML-R10-02 / BR-81: NO section header means "not TOML" (conservative).
+    // The old `|| sawTomlValue` fallback classified any extension-less text
+    // containing one `key = "value"` line as TOML, shadowing Dockerfile/Makefile
+    // /Shell content that legitimately uses that shape. A strict `[[array]]`
+    // header (validated above) is still uniquely TOML.
+    return sawSection && (sawTomlValue || sawKnownTable || sawArrayTable);
 }
 
 // Dockerfile instructions (case-insensitive) that may start a line.
@@ -697,23 +709,26 @@ LanguageId LanguageFromContent(std::string_view prefix) {
         ContainsIgnoreCase(trimmed.substr(0, 6), "<html")) {
         return LanguageId::Html;
     }
+    // Dockerfile / Makefile are extension-less formats whose content can look
+    // like `key = "value"`; run them BEFORE the TOML sniffer so a conservative
+    // TOML pass can never hijack them (TOML-R10-02 / BR-81). A Dockerfile needs
+    // a valid FROM (optionally preceded by ARG) plus at least one following
+    // instruction line; prose like "FROM the docs" no longer sniffs as
+    // Dockerfile (HL-R9-01 / BR-78).
+    if (PrefixLooksLikeDockerfile(prefix)) return LanguageId::Dockerfile;
+    // Makefile detection looks at the whole 4 KB prefix: only a real rule
+    // (target line) followed by a tab-indented recipe counts. Neither a lone
+    // `key: value` nor a tab-indented first line is enough any more.
+    if (LooksLikeMakefile(prefix)) return LanguageId::Makefile;
     // TOML before INI: `[package]` + `name = "demo"` is a Cargo-style TOML
     // document, while a bare INI section + unquoted values stays INI
-    // (TOML-R9-02 / BR-72 / RAC-63).
+    // (TOML-R9-02 / BR-72 / RAC-63). Requires a real `[section]` now.
     if (PrefixLooksLikeToml(prefix)) {
         return LanguageId::Toml;
     }
     if (LooksLikeIniSection(trimmed)) {
         return LanguageId::Ini;
     }
-    // A Dockerfile needs a valid FROM (optionally preceded by ARG) plus at
-    // least one following instruction line; prose like "FROM the docs" no
-    // longer sniffs as Dockerfile (HL-R9-01 / BR-78).
-    if (PrefixLooksLikeDockerfile(prefix)) return LanguageId::Dockerfile;
-    // Makefile detection looks at the whole 4 KB prefix: only a real rule
-    // (target line) followed by a tab-indented recipe counts. Neither a lone
-    // `key: value` nor a tab-indented first line is enough any more.
-    if (LooksLikeMakefile(prefix)) return LanguageId::Makefile;
     return LanguageId::PlainText;
 }
 

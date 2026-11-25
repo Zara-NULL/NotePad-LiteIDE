@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <compressapi.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +23,10 @@
 namespace {
 
 NpideTableLoadStats g_stats = {};
-void *g_lastBlock = nullptr;
+// v1.4.1 (CORE-R10-01 / BR-91): the diagnostic "last inflated block" is
+// published atomically; concurrent first-use of two different grammars used
+// to race on this plain pointer (data race, UB).
+std::atomic<void *> g_lastBlock{nullptr};
 
 unsigned long long nowMicros() {
     LARGE_INTEGER frequency = {};
@@ -109,7 +113,7 @@ void *npide_grammar_load_tables(const unsigned char *blob, size_t blobSize,
     // the patch is complete.
     if (prepare != nullptr) prepare(block, context);
     *blockSlot = block;
-    g_lastBlock = block;
+    g_lastBlock.store(block, std::memory_order_release);
     setStat(&g_stats.lastMicros, nowMicros() - started);
     setStat(&g_stats.lastBlobBytes, static_cast<unsigned long long>(blobSize));
     setStat(&g_stats.lastPayloadBytes, static_cast<unsigned long long>(payloadBytes));
@@ -117,7 +121,9 @@ void *npide_grammar_load_tables(const unsigned char *blob, size_t blobSize,
     return block;
 }
 
-void *npide_grammar_tables_last_block(void) { return g_lastBlock; }
+void *npide_grammar_tables_last_block(void) {
+    return g_lastBlock.load(std::memory_order_acquire);
+}
 
 void npide_grammar_tables_stats(NpideTableLoadStats *out) {
     if (out == nullptr) return;

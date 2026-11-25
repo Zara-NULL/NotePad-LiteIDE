@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/PathUtil.hpp"
+#include "core/StringUtil.hpp"
 #include "security/PathSanitizer.hpp"
 
 namespace npide::acp {
@@ -36,6 +37,16 @@ std::string CanonicalRoot(const std::filesystem::path& workspaceRoot) {
     return canonical.empty() ? absolute : canonical;
 }
 
+// v1.4.1 (ACP-R10-03 / T2.4 / RAC-76): a build output directory *inside* the
+// trusted workspace is legitimate for an agent (read artifacts, clean dist/) and
+// must not be blocked like a sensitive store. The sensitive blacklist below is
+// intersected with the editor-wide one, minus these four names.
+bool IsBuildOutputComponent(std::string_view name) {
+    const std::string lowered = str::ToLowerAscii(name);
+    return lowered == "build" || lowered == "dist" || lowered == "out" ||
+           lowered == "target";
+}
+
 bool ContainsBlacklistedComponent(std::string_view absolutePath,
                                   const std::string& rootUtf8) {
     std::string_view suffix = absolutePath;
@@ -44,6 +55,11 @@ bool ContainsBlacklistedComponent(std::string_view absolutePath,
         suffix = absolutePath.substr(rootSize);
     }
     for (const std::string& component : SplitComponents(suffix)) {
+        if (IsBuildOutputComponent(component)) continue;
+        const std::string lowered = str::ToLowerAscii(component);
+        // v1.4.1: .aws credential directories and plain .env files are secrets
+        // even though the general editor blacklist does not name them.
+        if (lowered == ".aws" || lowered == ".env") return true;
         if (PathSanitizer::isBlacklistedDirectory(component)) return true;
         if (path::IsReservedDeviceName(component)) return true;
     }

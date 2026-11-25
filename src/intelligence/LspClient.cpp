@@ -189,6 +189,11 @@ struct LspClient::Impl {
 
     std::atomic<bool> stopping{false};
     std::atomic<bool> circuitOpen{false};
+    // LSP-R10-01 / T0.2: bumped on every `start()`. Async ProcessRunner
+    // callbacks carry the generation they were created for; a late exit/output
+    // from a previous child can then never clear or corrupt the documents of the
+    // session started afterwards.
+    std::atomic<std::uint64_t> generation{0};
     mutable std::mutex crashMutex;
     std::vector<Clock::time_point> crashTimes;
 
@@ -583,7 +588,7 @@ struct LspClient::Impl {
     }
 };
 
-LspClient::LspClient(ThreadPool& pool) : impl_(std::make_unique<Impl>(pool)) {}
+LspClient::LspClient(ThreadPool& pool) : impl_(std::make_shared<Impl>(pool)) {}
 
 LspClient::~LspClient() { stop(); }
 
@@ -639,10 +644,30 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
         config.memoryLimitMb == 0 ? limits::kLspMemorySoftLimitMb : static_cast<std::uint32_t>(config.memoryLimitMb);
 
     impl_->setState(LspServerState::Starting, "启动中：" + config.languageToken);
+    // LSP-R10-01 / T0.2: every child gets its own generation. The callbacks
+    // below capture a weak_ptr + this generation instead of a raw Impl*, so
+    // (a) destroying the client is never a use-after-free and (b) an exit that
+    // arrives after a restart can never clear the new session's documents.
+    const std::uint64_t generation =
+        impl_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const std::weak_ptr<Impl> weakImpl = impl_;
     impl_->job = ProcessRunner::start(
         options,
-        [impl = impl_.get()](std::string_view chunk, bool isStderr) { impl->onOutput(chunk, isStderr); },
-        [impl = impl_.get()](const ProcessResult& result) { impl->onExit(result); }, impl_->pool);
+        [weakImpl, generation](std::string_view chunk, bool isStderr) {
+            const std::shared_ptr<Impl> impl = weakImpl.lock();
+            if (!impl) return;
+            if (impl->generation.load(std::memory_order_acquire) != generation) return;
+            impl->onOutput(chunk, isStderr);
+        },
+        [weakImpl, generation](const ProcessResult& result) {
+            const std::shared_ptr<Impl> impl = weakImpl.lock();
+            if (!impl) return;
+            // Late exit from a previous generation: must not touch the current
+            // session's documents, pending requests or breaker state.
+            if (impl->generation.load(std::memory_order_acquire) != generation) return;
+            impl->onExit(result);
+        },
+        impl_->pool);
     if (!impl_->job || !impl_->job->valid()) {
         impl_->job.reset();
         impl_->setState(LspServerState::Failed, "LSP 进程启动失败");

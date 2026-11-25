@@ -355,3 +355,68 @@ IME 自检 `delta={dx:0,dy:0}`（`imeAvailable=true`）；单实例自检 20/20 
 - 截图矩阵 `tools/capture_v140_matrix.sh` 全部通过像素门禁（新增折叠+滚屏、LSP 面板、Agent 面板、TOML、预设、0 键帽证据）。
 - 打包：standalone/portable 双产物 + SHA256 + PE 加固 + 体积/洁净门禁 + 打包后 `--smoke`/像素 E2E
   （数据见 `docs/ACCEPTANCE.md` §5 与 `dist/SIZE-AND-CLEANLINESS-REPORT.txt`）。
+
+## 14 v1.4.1 十次审查整改（17 项问题 / 19 项任务 / `RAC-71`–`RAC-83`）
+
+依据：`VULN-NPIDE-009`（39 漏洞报告单）· `ADV-NPIDE-009`（40 修改意见）· `RTASK-NPIDE-009`（41 修改任务表）·
+`CR-NPIDE-009`（42 修改需求单）。目标版本 `v1.4.1`；宿主与验证口径同 §13（Windows 11 `10.0.26200`、
+MSVC 14.51、三配置 Debug / Release / ASan-RelWithDebInfo）。
+
+### 14.1 问题闭环
+
+| 编号 | 审查项（级别） | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `PRESET-R10-01` / `BR-82` | 预设下拉被底栏按钮遮挡、向下溢出截断、无法二次关闭/点外穿透/双悬停（P0） | `ToolchainDialog::drawPresetMenuOverlay()` 从 `drawPresetBar()` 拆出，在 `paint()` 最末（`endDraw` 前）绘制并加 4 DIP 投影+焦点边框；`layoutControls()` 按可用空间自动向上展开（`top = max(padding, combo.top-2-menuHeight)`）；>8 项启用 `presetMenuScroll_` 滚轮/细滚动条（第 9+ 项可选）；`clickPresetBar()` popup-first：命中项选中关闭、命中 combo 仅关闭并 `return true`、点外关闭且消费点击；`WM_MOUSEMOVE` 菜单遮罩清 `hoverButton_/hoverField_/hoverCard_`；`Esc` 优先收菜单/取消编辑再关窗；支持 Up/Down/Enter | `ui_build_preset_management_test` 新增上翻 9 断言、10 项滚动 15、点击仲裁 15、hover 7 断言；截图 `v141-toolchain-presets-popup.png` 实测菜单完整绘制在表单与动作按钮之上（向上展开） | ✅ |
+| `PRESET-R10-02` / `BR-83` | 表单每键被 `extraCompileFlags` 覆写（第 2 键清空）、重命名盲打、`SettingsTab` 切自定义预设回弹（P0） | 文本编辑期间 `setActivePresetField()` 不再调 `syncLegacyFlagsFromActivePreset()`、不覆写 `customFlags_`/`flagsCaret_`，独立 `editingBuffer_` 保留空格/引号，仅失焦/切栏/Tab/Enter/切预设/关闭时 `commitActiveEdit()` 并节流通知；`kFocusRename` 在 combo 内绘制编辑串/光标/全选底色/IME composition；表单 `pushClip`+纵向滚动条；补 `Ctrl+C/V/X`（UTF-16 剪贴板）、全选 Delete 清空、IME 锚点修正；`SettingsTab::switchActivePreset()` 删除回弹用的 `onBuildPresetChanged` 调用；移除 4 胶囊上限改自动折行 | `ui_build_preset_management_test` 新增 11 字段连续输入 285 断言、重命名 28、剪贴板 8、胶囊折行不回弹 26 断言，全部真实 PASS | ✅ |
+| `PRESET-R10-03` / `BR-84` | F5/Ctrl+F5 忽略 `toolchainId`/运行参数/工作目录/子系统；默认 Debug 传 `_DEBUG` 致 CRT 链接错；`-L`/`/link`/`Oz` 迁移缺陷（P1） | `MainWindowCommands` 新增 `RunExecutableWithActivePreset()`，`RunLastBuild`/构建完成运行改走 `runExecutableWithOptions` 透传 `runArguments/runEnvVars/runWorkingDir/subsystem`；`startBuild` 不再用 `activeToolchainId_` 覆盖预设 `toolchainId`；`BuildPreset::MakeDefaultDebug()` 移除 `_DEBUG`；`AppendLegacyFlag()` 区分小写 `-l`（libraries）与大写 `-L`（libraryDirs）、跳过 `/link` 重复与 `/LIBPATH` 双发；`SplitFlagText()` 只反转义 `\"`（Windows 路径反斜杠保留，往返对称）；`Oz` 在 MSVC 映射 `/O1` | `core_build_preset_test`（默认 Debug 无 `_DEBUG`、`-L/-l//link` 迁移、反斜杠引号往返 13 断言）、`toolchain_build_preset_test`（Oz/`-L` 顺序/无 `_DEBUG`/`/link` 一次/透传）全绿；无 `LNK2001` | ✅ |
+| `ACP-R10-01` / `SR-24` / `BR-85` / `BR-86` | 零系统 ACP Profile 自动嗅探、`AcpClient` 无 Windows `.cmd` 垫片解析、缺 L3 审批/L2 根、打开框隐藏 `.exe/.cmd`（P0） | 新增 `resources/acp/agents.json`（7 条内置模板，紧凑嵌入，`cmake/GenerateAcpManifest.cmake`）+ `AcpDiscovery`（内嵌模板、`%APPDATA%\NotePad-LiteIDE/acp-agents.json`、`~/.acp/agents.json`、Zed `settings.json` `agent_servers`/`external_agents`、PATH 与 npm/pnpm/bun/cargo/scoop/WinGet/Claude/OpenCode 目录；零网络；优先级 saved>user>zed>builtin>env、去重排序、L1/L2/L3+available）；`ToolchainTrustPolicy` 增补 8 类 L2 根；抽出共享 `src/platform/BatchShimResolver.{hpp,cpp}`（从 LspManager 迁移，LspManager 净减 155 行），`AcpClient::start()` 支持裸命令安全解析与 `.cmd/.bat → node.exe` 直启（node 与入口分别 PathSanitizer+TrustPolicy，0 `cmd.exe`）；AgentPanel 对 L3 路径走 ModalCard 二次确认并传 `manuallyApproved`；浏览框过滤器改为 `可执行文件 (*.exe;*.cmd;*.bat)` | `npide_test_acp` 37 用例/559 断言（discovery 4 + client 7 + protocol 4 + server 3 新增）；mock npm `.cmd` Agent 经 node 完成 initialize/prompt 且 Toolhelp32 断言 0 cmd.exe 子进程；真实 `--acp-server` 进程 e2e PASS | ✅（真实 Claude/Gemini/Codex 未安装：mock 覆盖，如实标注） |
+| `ACP-R10-02` / `SR-25` | 13 处非 ASCII 路径窄转换、`session/request_permission` 未接线、`terminal/*` 失效与 4 次锁死、跨线程读 `tabs_`、失败永锁（P0） | `src/acp` 与 App 中实存 8 处 `std::filesystem::path(utf8)` 全部改 `npide::path::PathFromUtf8`（报告“13 处”部分行号漂移，已如实说明）；`handlePermissionRequest` 真实接线（卡片审批 + readOnly 模式）；`terminal/*` 支持 args、有界输出环形缓冲、`output/wait_for_exit/kill`、`release` 递减计数（连续 6 轮通过）；`fs/read` 共享 `ApplyLineWindow` 行窗、`fs/write` 用内存实时缓冲构造 oldContent diff；阻塞反向请求移出唯一接收线程（detached worker 上限 3）；`nextRequestId` 原子化；initialize/newSession 失败清 client 可重试；`~AgentPanel()` 先 StopSession | `npide_test_acp` client/terminal 用例、ASan 下真实 ProcessRunner mock agent 端到端；`--acp-server` 中文路径读写通过 | ✅ |
+| `ACP-R10-03` / `SR-25` | `--acp-server` 硬编码 `workspaceTrusted=true`、缺工具链缓存、`JsonRpcId(null)` 冲突、限流未执行、过度拦截 `build/`、非原子写（P1） | App.cpp 用 `TrustStore` 真实判定 `workspaceTrusted`、加载 `ToolchainCache` 快照与结构化 `BuildPreset`；`AcpProtocol` 修 `JsonRpcId(null)` 三分（null 与 `id:0` 不碰撞）；`NdjsonFramer` 超长帧丢弃到 `\n` 且不丢同批后续帧；接入 `kAcpMaxSessionUpdates`/`kAcpCrashCircuitThreshold`；`AcpWorkspace` 放行工作区内 `build/`/`dist/`/`out/`/`target/`（保留 `.git/.ssh/.gnupg/.aws/.env` 黑名单）；`AcpServer::WriteFile` 同目录临时文件 + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 原子替换 | 真实进程 `--acp-server`：非受信 write → `-32000` 且无落盘；`id:null` 回复仍为 null；4 MiB+ 超长帧 → `-32002` 且后续合法请求仍应答；注入 trust 后 write 落盘、`build/` 子目录可写、行窗正确 | ✅ |
+| `AGENT-R10-01` / `BR-87` | AgentPanel 无快捷设置/Profile 下拉/持久化、`hide()` 强杀进程、`断开` 盖会话 ID、`取消` 按钮被聊天背景擦除、硬编码主题（P0） | `AcpSettings`（`config.json` `"acp"` 节点：activeProfileId/savedProfiles/autoDiscover/confirmWrite/allowTerminal/permissionMode/maxSessionUpdates，含容错读写）；AgentPanel 重构为三层顶栏：Profile 下拉+刷新探测+⚙快捷设置（Ask/ReadOnly/允许终端/清空对话）+保存/删除预设；未连接路径/浏览/启动 + 独立参数行；已连接绿色会话胶囊 + 右侧分离 `[断开][新会话]`；`[取消]/[停止]` 移出 `messagesRect` 独立区域；删除 `MakePalette` 改 `ThemeManager` token（5 主题/High Contrast）；`hide()` 只隐藏不 `StopSession`；`tool_call_update` 补 `Invalidate()`；连接判定 paint/点击一致；失败清 client 可重试；析构先 StopSession | `agent_panel_quick_settings_test` 8 用例 + 既有面板用例：`[agentpanel]` 14 用例/167 断言 PASS；截图 `v141-agent-panel.png` 实测快捷栏/无遮挡/独立取消区 | ✅ |
+| `AGENT-R10-02` / `SR-26` / `BR-88` | 无焦点隔离、无剪贴板/IME，`Ctrl+V`/中文直接注入底层编辑器，代理对损坏、CJK 行高 3× 偏差（P1） | 显式 `hasFocus_`：面板内点击获得、MainWindow 点击面板外 `setFocused(false)`；`onChar`/`onKeyDown` 仅 `visible() && focused()` 时路由；单行编辑模型支持 Left/Right/Home/End/Delete/Backspace/`Ctrl+A/C/V/X`/Tab 全部消费、光标/选区/muted 占位、Win32 UTF-16 剪贴板、UTF-16 代理对一次性合成 UTF-8；IME 三接口 + MainWindow 按焦点路由并 `ImmSetCompositionWindow` 锚定 `imeCaretRect()`；消息折行改 `IDWriteTextLayout` 精确高度 | 模型/UI 用例覆盖（焦点状态、IME 上屏、剪贴板消费、代理对、行高）；GUI 端到端在 T4.4 冒烟中核验（点编辑器可输入、面板输入不改源码由 wiring 跨线程读验证） | ✅（真实 IME 候选窗视觉效果未做像素级自动化） |
+| `UI-R10-02` / `BR-92` | QuickJumpPopup 详情列无上限致左栏 10 DIP、右栏负 X 倒灌压盖、无 `:行号`、滚轮未转发（P0） | `QuickJumpPopup::ComputeRowColumns()` 纯函数：左栏 `max(140, avail*0.42)`、右栏上限 `avail-minLabel-12`、`detailLeft = labelRect.right + 12`（恒正）；paint 用 `pushClip(detailRect)+drawTextEllipsis`（删除旧 `rowRect.right-detailWidth` 负 X 路径）；弹窗宽 `clamp(workarea*0.52, 480, 680)`；`reflow()` 按 `filtered_.size()` 动态缩高；UTF-8 整码点退格 `EraseLastCodePoint`；筛选同时匹配 label/detail；`MainWindow::onMouseWheel` 优先转发 `quickJump_`；`goToDefinition` label 附 `:行号`、detail 用 `CompactDetailPath`（工作区相对目录+容器前缀+U+2026 中段省略） | `quickjump_layout_test` 11 用例/263 断言（600+ DIP 长 detail 的左栏≥42%、detailLeft≥labelRight+12、右界不越弹窗、中文整码点退格、双栏筛选、动态缩高）；截图 `v141-quickjump.png` 实测 `fillBitsFrom:120` 完整、右侧相对路径省略不越界 | ✅ |
+| `TOML-R10-01` / `SR-23` | `scanTomlTemporal()` 对无效时间返回 `SIZE_MAX` 引发越界读崩溃（P0） | 非法时间前缀返回 `0`；调用处三重守卫 `temporalEnd != npos && > i && <= lineEnd`；`emitSpan()` 边界钳制；HighlightMapper/DocumentAnalyzer 单行 `'...'`/`"..."` 遇 `\n`/`\r` 截止 | 新增 `intel_toml_r9_test` r10 用例（`12:xx`/`07:3`/未闭合单引号）91 断言；ASan 下 0 越界（build/lsp-asan）；截图 `v141-toml-edge.png` 像素门禁 PASS（不崩/不空白） | ✅ |
+| `LSP-R10-01` / `SR-23` | `LspClient::start()` 异步 `onExit` 捕获裸 `Impl*`，析构/重启后 UAF（P0） | `impl_` 改 `std::shared_ptr<Impl>`；`onOutput`/`onExit` 用 `std::weak_ptr<Impl>` + `generation` 代次校验（旧代次晚到回调丢弃，不碰新会话）；`ProcessRunner::terminateAfter()` 补 stdout/stderr 队列 `abort()` | 新增 `intel_lsp_transport` r10 用例 52 断言；ASan 下 1000 次启停+析构（`NPIDE_LSP_LIFECYCLE_ITERS=1000`）1001 断言 0 UAF | ✅ |
+| `TOML-R10-02` / `BR-81` | `PrefixLooksLikeToml()` 误劫持无后缀 Dockerfile/Make/Shell；单引号跨行；`[a]` 折叠漏 `[a.b]`（P1） | `PrefixLooksLikeToml()` 无节头时保守化并移到 Dockerfile/Make/Shell 判定之后（`[[ -f x ]]`/`ENV A=1`/`FOO="bar"` 不再误判，`[package]` 仍 Toml）；BreadcrumbTracker TOML 改括号+引号状态机解析节头、剥离尾部 `#` 注释、父表 `[a]` 结束行向上刷新以包含子表 `[a.b]`、引号键 `=` 感知、删除 YAML 死代码 | `core_language_r9_test`（11 用例/251 断言）与 Breadcrumb 用例全绿；截图 TOML 高亮 PASS | ✅ |
+| `LSP-R10-02` / `SR-23` / `BR-90` | 崩溃重建清零 `crashTimes` 致熔断永不触发；`restartLanguage()` 无文档越权 `trusted=true`；空 `workspaceRoots`；`LspPanel` 硬编码配色/`paint()` 内反复刷新（P1） | 崩溃时间戳上提 `LspManager::Impl::LanguageRuntime`（跨 `LspClient` 重建保留；120s 内 3 次真 `CircuitOpen`；仅 `resetCircuit()` 清零；`restart()` 不越过）；无文档 restart 用最后已知信任（初值 false）；新增 `setWorkspaceRoots()` 并在 `openFolder()`/`WorkspaceClose` 调用；`LspPanel` 改读 `ThemeManager`（5 主题/High Contrast 由 token 映射，纯函数可测），删除 `paint()` 内 400ms 强制 refresh/InvalidateRect 改状态回调驱动 | `intel_lsp_transport`（熔断 3 次/重启信任）、`ui_lsp_panel_test`（148 断言/4 用例）全绿；`MainWindowLspWiring` 1 行注入 ThemeManager | ✅ |
+| `UI-R10-01` / `BR-90` | 快捷键热重载不清除已删键位；`Undo/Redo` 破坏折叠；注释/字符串内仍符号高亮；撤销 Snippet 幽灵槽；字体空锚点弹 `(0,0)`（P2） | `applyHotReloadedSettings()` 先 `commands_.restoreDefaultShortcuts()` 再 `installOverrides()`（删除的键位真正回退默认，显式空值解绑仍生效）；`DocumentChange` 新增 `restoreRangeValid/firstRestoredLine/lastRestoredLine/lineDelta`，`TextDocument::undo/redo` 用前后缓冲差分填真实区间，`EditorViewport::compensateFoldsForChange` 对精确恢复走 O(1) 分支（上方折叠保留、区间内聚合/重锚、下方按净行差平移）；`refreshSymbolHighlights()` 用 `BlankCommentsAndStrings` 掩码判定光标 token 在注释/字符串内则清空；Snippet 会话记录插入基线，整段插入被撤销/文档回退时 `endSnippetSession()`，Tab 防御退化空槽；`SettingsTab` 字体行仅在 `!fontDropdownRect_.empty()` 时允许点击 | `ui_fold_model_test` 60 轮×8=480 次 undo/redo 下折叠行号/隐藏数始终正确；`ui_snippet_session_test` 幽灵槽用例；`ui_xref_signature_test` 注释/字符串 0 高亮；字体空锚点 5 断言；全量 `npide_test_ui` 167 用例/7701 断言 PASS | ✅ |
+| `CORE-R10-01` / `BR-91` | `g_lastBlock` 非原子竞态；双包体积距 6,500 KB 门禁仅 45.5 KB（P2） | `g_lastBlock` 改 `std::atomic<void*>`（release store/acquire load，消除数据竞争）；体积工程：为 UI/ACP/toolchain/security/platform 在 Release 应用 `/O1 /Os /Gy`（editor/core/intel 保持 `/O2` 以护性能门禁），配合既有 `/GL /LTCG /OPT:REF,ICF,LBR`，实测 Release EXE 由 6,454.5 KB 降至约 6.1 MB 量级，为新增代码留出余量 | 并发多语种解表 ASan 0 竞态（`npide_test_tables_concurrency`）；双产物体积门禁实测 PASS（见 §14.3） | ✅ |
+| `SBOM-R10-01` / `BR-89` | `gen_sbom.sh` 的 `IFS=` 导致 21 行版本/SHA/许可证全空（P1） | `gen_sbom.sh` 恢复空白分词（`while read -r name hashfield url`）+ `tr -d '\015'` 去 CR；重新生成 `docs/SBOM.md`（21 组件，版本/许可证/16 位 SHA256 全非空、0 `MISSING`）；`package.ps1` 打包前调用生成器并断言 SBOM 无 `MISSING` 且版本匹配，三处拷贝（两包+dist）同源一致 | `grep -c MISSING docs/SBOM.md` = 0；`docs/SBOM.md` 与 `dist/SBOM.md` 同源一致（打包阶段断言） | ✅ |
+| `CLEAN-R10-01` / `BR-91` | 仓根 `_logs`/`debug_fold.obj`/`__pycache__`/废弃采图脚本、脚本硬编码 VS 路径、dist 残留、文档旧值 | 删除 `debug_fold.obj`、`tools/__pycache__/`、废弃 `tools/capture_v130_matrix.sh`；`tools/audit_security.ps1`（dumpbin）与 `tools/ui_smoke.ps1`（cmake）改为环境变量/VSWhere/PATH 自动解析，零私人盘符；`package.ps1` 打包前整体清空 `dist/` 并在临时副本目录跑 E2E，打包后洁净门禁断言 `dist/**` 零 `userdata/`/日志；`ACCEPTANCE.md`/`README.md` 修正 ACP 行上限 4 MB、真实发布哈希、`malloc` 堆块（非 `.bss`）、删除冲突的 v1.3.0 章节引用 | 仓根无 `.obj`/`__pycache__`/废弃脚本；`SIZE-AND-CLEANLINESS-REPORT.txt` PASS；文档自洽性人工核对 | ✅ |
+
+### 14.2 关键新能力：ACP 系统级发现与 `.cmd` 直启
+
+- `AcpDiscovery`（`src/acp/AcpDiscovery.{hpp,cpp}`）是唯一的本地发现入口：只见本地文件系统与 PATH，
+  **零网络**（测试对源码做静态断言）；每条候选带 `origin`（saved/user/zed/builtin/env）、`priority`、
+  `trustLevel`（L1/L2/L3）、`available`、`needsApproval`。合并规则 saved(3) > user(2) > zed(1) >
+  builtin(0) > env(0)，按可执行路径/命令去重，输出确定性排序，`AgentPanel` 顶层下拉直接消费。
+- `platform::BatchShimResolver` 是 LSP 与 ACP 共用的 Windows 垫片解析器：静态提取 npm `.cmd`/`.bat`
+  中的 node 入口并 `node.exe <entry>` 直启，**绝不执行 cmd.exe/ShellExecute**（RED-05）；解析失败
+  fail-closed 并给出可诊断错误。LSP 侧行为不变（既有 shim 测试全绿），ACP 侧新增 mock npm Agent 端到端。
+- 信任链：发现目录全部纳入 `ToolchainTrustPolicy` L2 根并保留 DACL 校验；L3 路径在 AgentPanel
+  启动前必须经 `ModalCard` 二次确认（默认焦点“取消”），确认后显式 `manuallyApproved=true`。
+
+### 14.3 构建、体积与验证
+
+- 语法表负载仍为 LZMS 内嵌（v1.4.0 起）；v1.4.1 通过非热点模块 `/O1 /Os /Gy` 与既有 LTO 将双包
+  稳定压在 `6,500 KB` 门禁内（实测见 `ACCEPTANCE.md` §7 与 `dist/SIZE-AND-CLEANLINESS-REPORT.txt`）。
+- 三配置（Debug / Release / ASan-RelWithDebInfo）全量 `ctest` 目标 100% 通过；`npide_bench` 三配置 PASS
+  （宿主自适应下限机制同 v1.4.0 §13）；ASan 下 TOML 越界、LSP 析构 UAF、并发解表竞态均 0 告警。
+- 截图矩阵升级为 `tools/capture_v141_matrix.sh`：新增预设下拉上翻（`--open-toolchain-presets`）、
+  Agent 快捷设置（`--open-agent-panel`）、QuickJump 双栏（`--open-quickjump`）、TOML 边界样例
+  （`samples/toml_edge.toml`）四类证据，全部通过像素门禁。
+- 打包：`dist/NotePad-LiteIDE-1.4.1-{standalone,portable}` 双产物 + SHA256 + PE 加固 + 体积/洁净门禁 +
+  打包后 E2E（`--print-version`=1.4.1、`--smoke --portable` exit 0、demo.cs 像素门禁 PASS）。
+
+### 14.4 未验证项（如实）
+
+1. 真实 clangd/pyright/gopls/csharp-ls/tsserver 未安装：真实 LSP 长会话未验证（mock 端到端 + ASan
+   生命周期用例覆盖）。
+2. 真实 Claude Code / Gemini CLI / Codex / OpenCode / Goose 等 ACP Agent 未安装：`AcpClient`/`AcpServer`
+   以 `npide_mock_acp_agent` 与真实进程管道验证；真实外部 Agent 联调未做。
+3. `--acp-server` 的 `workspace/build` 真实 MSVC 构建未在隔离包目录执行（信任门/快照加载/预设接线
+   由编译期+单测覆盖）；MinGW 实机链接未执行（`-l` 顺序由 mock 命令断言覆盖）。
+4. AgentPanel 的 IME 候选窗视觉位置、真实鼠标跨面板焦点切换为手工走查项（GUI 冒烟），未做像素级自动化。
+5. >8 MiB 文档的 Undo/Redo 折叠补偿仍走旧的 opaque 路径（不崩溃，`DocumentChange` 精确区间对更大文档
+   未启用，需 PieceTable 暴露 undo group 后 O(1) 化）。
+6. 体积余量随功能继续增长会再次逼近 6,500 KB；本轮已通过 `/O1` 腾出余量，后续新增需继续做共享化/裁剪。

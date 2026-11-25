@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ARCH-NPIDE-001` |
-| 版本 / 日期 | `v1.4.0` · 2026-11-25（§15 九次审查结构增补） |
+| 版本 / 日期 | `v1.4.1` · 2026-11-26（§16 十次审查结构增补） |
 | 对应基线 | `REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001` |
 | 代码规模（审计时） | `src/` 81 个 `.cpp` + 公共头；`third_party/` 全离线 vendor（tree-sitter 0.25.10 + 8 grammars、nlohmann/json、Catch2、PCRE2） |
 | 配套文档 | `docs/SEC-CODE-AUDIT.md`（安全红线静态审计）、`docs/LSP-VERIFICATION.md`（LSP mock 端到端验证）、`docs/SBOM.md`（依赖与许可证）、`docs/ACCEPTANCE.md`（验收矩阵）、`cmake/Dependencies.lock` |
@@ -658,3 +658,79 @@ NFR-04 的“较 vcvars 节省 ≥1.5 s”是在 vcvars 基线 2.0–2.5 s 的�
 约 1.5 s 的机器上该绝对值物理不可达（节省不可能超过 vcvars 成本）。`npide_bench` 因此改为：仍打印原始
 逐轮数据；判定下限 `max(1000 ms, min(1500 ms, 90% × 实测 vcvars 成本))`——主机能给出 1.5 s 时保持严格
 1.5 s 门禁，否则要求“移除至少 90% 的 vcvars 开销且不低于 1 s”，并输出所用下限供审计。
+
+## 16 v1.4.1 结构增补（十次审查整改，2026-11-26）
+
+### 16.1 ACP 系统级发现与 Windows 垫片复用（SR-24 / BR-85 / ACP-R10-01）
+
+v1.4.0 的 ACP 只有"手填路径直启"原型。v1.4.1 增加两个可复用组件：
+
+- `src/acp/AcpDiscovery.{hpp,cpp}`：本地只读、**零网络**的 ACP Profile 发现引擎。数据源与优先级：
+  1. `config.json` `"acp".savedProfiles`（用户手动保存，priority 3）；
+  2. `%APPDATA%\NotePad-LiteIDE\acp-agents.json` 与 `~/.acp/agents.json`（标准用户档案，priority 2）；
+  3. Zed `%APPDATA%\Zed\settings.json` 的 `agent_servers` 与 `%LOCALAPPDATA%\Zed\external_agents`（priority 1）；
+  4. CMake 内嵌的 `resources/acp/agents.json` 内置模板（Claude Code / Gemini CLI / Codex / OpenCode /
+     Goose / Qwen / Kiro，priority 0）；
+  5. PATH 与 npm/pnpm/bun/cargo/scoop/WinGet/Claude/OpenCode 目录的自动探测（priority 0）。
+  每条候选带 `origin`、`priority`、`trustLevel`（L1/L2/L3）、`available`、`needsApproval`，按
+  可执行路径/命令去重后确定性排序；解析器容忍畸形 JSON（逐条跳过，不抛出）。
+- `src/platform/BatchShimResolver.{hpp,cpp}`：从 `LspManager` 抽出的共享 Windows 批处理垫片解析器
+  （`IsBatchFile` / `PathDirectories` / `ResolveBatchShim` / `ResolveLaunch` / `ResolveCommandOnPath`）。
+  npm 安装的 `.cmd`/`.bat` 不会被 `CreateProcessW` 直接执行，也不会经过 `cmd.exe`：解析器静态提取
+  引号包裹的 Node 入口（支持 `%dp0%`/`%~dp0`/`%basedir%`），校验后启动 `node.exe <entry>`；
+  非 Node shim / 未解析变量 / 多义入口一律 fail-closed 并给出可诊断错误（RED-05）。
+- 信任链：新发现目录全部进入 `ToolchainTrustPolicy` 的 L2 根列表并保留 DACL 校验；L3 路径在
+  `AgentPanel` 启动前必须经 `ModalCard` 二次确认（默认焦点"取消"），确认后显式
+  `options.manuallyApproved = true`；浏览对话框过滤器为 `可执行文件 (*.exe;*.cmd;*.bat)`。
+
+### 16.2 AgentPanel 焦点所有权与输入法直投（SR-26 / AGENT-R10-02）
+
+v1.4.0 在面板"可见"时就拦截 `WM_CHAR` 与 IME，导致点回编辑器无法输入、`Ctrl+V`/中文会改写源码。
+v1.4.1 引入显式焦点所有权：
+
+- `AgentPanel::hasFocus_` 只由面板内点击置真；`MainWindow::onMouseDown` 命中面板外时调用
+  `agentPanel_->setFocused(false)`；`onChar`/`onKeyDown`/IME 路由均要求 `visible() && focused()`。
+- 面板内置单行编辑模型（光标/选区/muted 占位/`Ctrl+A/C/V/X`/Delete/Home/End/Left/Right/Tab，
+  Win32 UTF-16 剪贴板、UTF-16 代理对一次性合成 UTF-8）；所有按键在面板内**消费**，不返回 false
+  泄漏给编辑器。
+- `MainWindow::onImeStartComposition/onImeComposition/onImeEndComposition` 在面板聚焦时把
+  `GCS_RESULTSTR`（commit=true）与 `GCS_COMPSTR`（commit=false）整串交给面板，并用
+  `ImmSetCompositionWindow(CFS_POINT)` 把候选窗锚到 `AgentPanel::imeCaretRect()`。
+- 消息折行高度用 `IDWriteTextLayout` 实测（替代旧 `bytes / 6.6f` 的 3× 近似）。
+
+### 16.3 顶层浮层绘制与命中仲裁（PRESET-R10-01 / UI-R10-02）
+
+- `ToolchainDialog::drawPresetMenuOverlay()` 从 `drawPresetBar()` 拆出，在 `paint()` 的最后一步
+  （`endDraw` 之前）绘制，因此预设下拉永远高于表单与底部动作按钮；`layoutControls()` 根据可用高度
+  自动向上翻转并在超过 8 项时启用内部滚动；`clickPresetBar()` 采用 popup-first 仲裁（菜单打开时
+  命中项/命中 combo/点外部三条路径互斥且都消费事件），`WM_MOUSEMOVE` 菜单遮罩清底层 hover，
+  `Esc` 优先关闭浮层。
+- `QuickJumpPopup` 两列预算收敛为纯函数 `ComputeRowColumns()`：左栏保底 `max(140, avail*0.42)`，
+  右栏上限 `avail - minLabel - 12`，`detailLeft = labelRect.right + 12`（恒为正，永不向左倒灌），
+  detail 用 `pushClip` + `drawTextEllipsis`；弹窗宽度随工作区 `clamp(0.52*workarea, 480, 680)`；
+  `reflow()` 用 `filtered_.size()` 动态高度，滚动/选中项钳位；`goToDefinition()` 候选 label 带
+  `:行号`、detail 用 `CompactDetailPath()`（工作区相对目录 + 容器前缀 + U+2026 中段省略）。
+
+### 16.4 持久化与运行链路（BR-83 / BR-84 / BR-87）
+
+- `AppSettings` 新增 `AcpSettings`（`config.json` `"acp"` 节点）：`activeProfileId`、
+  `savedProfiles[]`（id/name/program/arguments/permissionMode）、`autoDiscover`、`confirmWrite`、
+  `allowTerminal`、`permissionMode`、`maxSessionUpdates`；读取容错、写入仅在变化时标脏。
+- `BuildPreset` 修复项：默认 Debug 不再定义 `_DEBUG`（静态 CRT 下避免 `LNK2001 _malloc_dbg`）；
+  `AppendLegacyFlag()` 区分小写 `-l`（库）与大写 `-L`（库目录）、跳过重复 `/link` 与 `/LIBPATH`；
+  `SplitFlagText()` 只反转义 `\"`（Windows 路径反斜杠保留，与 `JoinFlagText` 对称）；MSVC `Oz` 映射
+  `/O1`。F5/Ctrl+F5 经 `RunExecutableWithActivePreset()` 透传预设的 `toolchainId`/`runArguments`/
+  `runEnvVars`/`runWorkingDir`/`subsystem`。
+
+### 16.5 内存生命周期与体积策略（LSP-R10-01 / CORE-R10-01 / BR-91）
+
+- `LspClient::Impl` 改由 `std::shared_ptr` 持有，`ProcessRunner` 的 `onOutput`/`onExit` 用
+  `std::weak_ptr` + generation 代次校验：旧进程晚到的回调被丢弃，不会清空重启后的新会话；
+  `terminateAfter()` 显式中止 stdout/stderr 消费队列。`LspManager::LanguageRuntime` 持久保存崩溃时间
+  戳（120 s / 3 次真实 `CircuitOpen`，仅手动重置清零），`restartLanguage()` 在无文档时使用最后已知
+  信任而不是默认 true，`setWorkspaceRoots()` 随工作区开关刷新信任策略。
+- `GrammarTableRuntime::g_lastBlock` 改为 `std::atomic<void*>`（release/acquire），消除两门语法并发
+  首载时的数据竞争。
+- 体积工程：UI/ACP/toolchain/security/platform 在 Release 使用 `/O1 /Os /Gy`（editor/core/intel 仍
+  `/O2` 以守护 `npide_bench` 与 perf 断言），结合既有 `/GL /LTCG /OPT:REF,ICF,LBR` 与 LZMS 语法制表
+  压缩负载，把双包稳定压回 6,500 KB 门禁内并留出后续余量。

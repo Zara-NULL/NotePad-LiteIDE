@@ -90,3 +90,39 @@ TEST_CASE("ACP permission request defaults its focus to cancel",
     // applied by a stray Enter; the default focused button is "取消".
     CHECK_FALSE(AgentPanel::DefaultPermissionFocusAccepts());
 }
+
+// v1.4.1 (AGENT-R10-01 / BR-87 / RAC-77): the quick-settings model that backs
+// the Profile drop-down / preset persistence / hide-without-disconnect policy.
+TEST_CASE("ACP quick settings drop-down merges presets without duplicates",
+          "[ui][agentpanel][quicksettings][v141]") {
+    npide::AcpSettings settings;
+    npide::AcpProfileSettings preset;
+    preset.id = "saved-1";
+    preset.name = "Claude";
+    preset.program = "C:/agents/claude.cmd";
+    preset.arguments = {"--acp"};
+    preset.permissionMode = "readOnly";
+    settings.savedProfiles.push_back(preset);
+    settings.savedProfiles.push_back(preset);  // malformed duplicate is collapsed
+    settings.savedProfiles.push_back(npide::AcpProfileSettings{});  // empty program skipped
+
+    const std::vector<AgentProfileChoice> choices =
+        AgentPanel::BuildProfileChoices(settings, {});
+    REQUIRE(choices.size() == 1);
+    CHECK(choices[0].saved);
+    CHECK(choices[0].name == "Claude");
+    CHECK(choices[0].trustLevel == "L2");
+    CHECK(choices[0].argumentsText == "--acp");
+}
+
+TEST_CASE("ACP hidden dock keeps the live session (Esc / Ctrl+Shift+A)",
+          "[ui][agentpanel][quicksettings][v141]") {
+    // BR-87: only disconnect / profile switch / destruction stop the agent.
+    CHECK_FALSE(AgentPanel::EventEndsSession(AgentPanel::SessionEvent::Hide));
+    CHECK_FALSE(AgentPanel::EventEndsSession(AgentPanel::SessionEvent::Show));
+    CHECK(AgentPanel::EventEndsSession(AgentPanel::SessionEvent::Disconnect));
+    CHECK(AgentPanel::EventEndsSession(AgentPanel::SessionEvent::SwitchProfile));
+    // Permission modes persisted in config.json "acp" stay valid ids.
+    CHECK(AgentPanel::PermissionModeId(AgentPermissionMode::Ask) == "ask");
+    CHECK(AgentPanel::PermissionModeId(AgentPermissionMode::ReadOnly) == "readOnly");
+}

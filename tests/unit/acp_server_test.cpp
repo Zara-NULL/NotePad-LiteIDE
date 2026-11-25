@@ -66,6 +66,17 @@ struct ServerFixture {
                       "int main() {\n    return 0;\n}\n");
         WriteTextFile(root / "notes.txt", "workspace note\n");
         WriteTextFile(root / ".ssh" / "id_rsa", "SECRET-KEY-MATERIAL\n");
+        fs::create_directories(root / ".git", ec);
+        fs::create_directories(root / "build", ec);
+        fs::create_directories(root / "dist", ec);
+        fs::create_directories(root / "out", ec);
+        fs::create_directories(root / "target", ec);
+        WriteTextFile(root / ".git" / "config", "[core]\n\tbare = false\n");
+        WriteTextFile(root / "build" / "app.exe", "BUILT-ARTIFACT\n");
+        WriteTextFile(root / "dist" / "package.zip", "DIST-ARTIFACT\n");
+        WriteTextFile(root / "out" / "result.bin", "OUT-ARTIFACT\n");
+        WriteTextFile(root / "target" / "debug.log", "TARGET-LOG\n");
+        WriteTextFile(root / ".env", "SECRET=1\n");
         WriteTextFile(base / "outside.txt", "outside workspace\n");
     }
 
@@ -340,5 +351,105 @@ TEST_CASE("ACP server stdio loop answers a scripted session end-to-end",
     const auto readReply = parseLine(lines[1], nullptr);
     REQUIRE(readReply.has_value());
     CHECK(readReply->result["content"].get<std::string>().find("int main") !=
+          std::string::npos);
+}
+
+// ---------------------------------------------------------------- v1.4.1 (T2.4)
+
+TEST_CASE("ACP server allows workspace build output dirs but keeps secrets blocked",
+          "[acp][server][security][v141]") {
+    ServerFixture fixture;
+    AcpServer server(fixture.Options(true));
+    Call(server, "initialize");
+
+    // v1.4.1 (ACP-R10-03): build/dist/out/target inside the workspace are
+    // legitimate agent targets (read artifacts, clean dist).
+    long long id = 10;
+    for (const char* relative :
+         {"build/app.exe", "dist/package.zip", "out/result.bin", "target/debug.log"}) {
+        INFO("build output path: " << relative);
+        const Json response = Call(server, "fs/read_text_file", Json{{"path", relative}}, id++);
+        REQUIRE(response.contains("result"));
+        CHECK_FALSE(response["result"]["content"].get<std::string>().empty());
+    }
+    // ...writable too.
+    const Json buildWrite = Call(server, "fs/write_text_file",
+                                 Json{{"path", "build/generated.cpp"},
+                                      {"content", "// generated\n"}},
+                                 20);
+    REQUIRE(buildWrite.contains("result"));
+    CHECK(ReadTextFile(fixture.root / "build" / "generated.cpp") == "// generated\n");
+
+    // Secrets stay blocked: .git / .ssh / .env / .aws.
+    for (const char* relative : {".git/config", ".ssh/id_rsa", ".env", ".aws/credentials"}) {
+        INFO("sensitive path: " << relative);
+        CHECK(ErrorCode(Call(server, "fs/read_text_file", Json{{"path", relative}}, id++)) ==
+              kWorkspaceViolation);
+        CHECK(ErrorCode(Call(server, "fs/write_text_file",
+                             Json{{"path", relative}, {"content", "pwn"}}, id++)) ==
+              kWorkspaceViolation);
+    }
+}
+
+TEST_CASE("ACP server fs/write_text_file replaces the file atomically",
+          "[acp][server][atomic][v141]") {
+    ServerFixture fixture;
+    AcpServer server(fixture.Options(true));
+    Call(server, "initialize");
+    const fs::path target = fixture.root / "notes.txt";
+    const Json write = Call(server, "fs/write_text_file",
+                            Json{{"path", "notes.txt"}, {"content", "atomic content\n"}}, 2);
+    REQUIRE(write.contains("result"));
+    CHECK(ReadTextFile(target) == "atomic content\n");
+    // No sibling temp file may survive a successful replacement.
+    std::size_t leftovers = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(fixture.root, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->path().filename().string().find(".npide-acp-") != std::string::npos) {
+            ++leftovers;
+        }
+    }
+    CHECK(leftovers == 0);
+}
+
+TEST_CASE("ACP server keeps a JSON null id null and recovers from oversized lines",
+          "[acp][server][protocol][v141]") {
+    ServerFixture fixture;
+    AcpServer server(fixture.Options(true));
+    // A request with "id": null is answered with "id": null (never id 0).
+    JsonRpcId nullId;
+    nullId.hasValue = true;
+    nullId.isNull = true;
+    Json response;
+    std::string error;
+    REQUIRE(server.handleMessage(MakeRequest(nullId, "initialize", Json::object()), &response,
+                                 &error));
+    CHECK(response.contains("id"));
+    CHECK(response["id"].is_null());
+    CHECK(response.contains("result"));
+
+    // runAcpServerLoop: an oversized NDJSON line is answered with a limit error
+    // and the following valid request is still served (no stuck transport).
+    std::istringstream input(std::string(static_cast<std::size_t>(maxLineBytes()) + 16, 'x') +
+                             "\n" +
+                             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"fs/read_text_file\","
+                             "\"params\":{\"path\":\"src/main.cpp\"}}\n");
+    std::ostringstream output;
+    CHECK(runAcpServerLoop(fixture.Options(true), input, output) == 0);
+    std::vector<std::string> lines;
+    std::istringstream reader(output.str());
+    std::string line;
+    while (std::getline(reader, line)) {
+        if (!line.empty()) lines.push_back(line);
+    }
+    REQUIRE(lines.size() == 2);
+    const auto first = parseLine(lines[0], nullptr);
+    REQUIRE(first.has_value());
+    CHECK(first->kind == MessageKind::ErrorResponse);
+    CHECK(first->errorCode == kLimitExceeded);
+    const auto second = parseLine(lines[1], nullptr);
+    REQUIRE(second.has_value());
+    CHECK(second->kind == MessageKind::Response);
+    CHECK(second->result["content"].get<std::string>().find("int main") !=
           std::string::npos);
 }

@@ -78,25 +78,33 @@ LanguageId LanguageFromToken(std::string_view token) {
     return LanguageId::PlainText;
 }
 
-// Self-contained card palette: the panel is an overlay and receives no
-// ThemeManager instance, so it derives light/dark colours from the same system
-// signal the theme manager uses.
-struct PanelPalette {
-    D2D1_COLOR_F scrim = ColorHex(0x000000, 0.28f);
-    D2D1_COLOR_F card = ColorHex(0x20242B);
-    D2D1_COLOR_F cardBorder = ColorHex(0x3A414C);
-    D2D1_COLOR_F foreground = ColorHex(0xE8EAED);
-    D2D1_COLOR_F muted = ColorHex(0x9AA3AF);
-    D2D1_COLOR_F accent = ColorHex(0x4C9AFF);
-    D2D1_COLOR_F button = ColorHex(0x2C323B);
-    D2D1_COLOR_F buttonHover = ColorHex(0x38404B);
-    D2D1_COLOR_F danger = ColorHex(0xF87171);
-    D2D1_COLOR_F warning = ColorHex(0xFBBF24);
-    D2D1_COLOR_F success = ColorHex(0x4ADE80);
-};
+// T3.3 / LSP-R10-02: the overlay palette is derived from the ACTIVE
+// ThemeManager theme so all 5 built-in themes (incl. High Contrast) are honoured.
+// The old implementation guessed light/dark from the OS AppsUseLightTheme signal
+// and therefore ignored the user's theme selection entirely.
+LspPanelPalette BuildPaletteFromTheme(const Theme& theme) {
+    LspPanelPalette palette;
+    palette.card = theme.popupBackground;
+    palette.cardBorder = theme.popupBorder;
+    palette.foreground = theme.popupForeground;
+    palette.muted = theme.popupMutedForeground;
+    palette.accent = theme.accent;
+    palette.accentForeground = theme.accentForeground;
+    palette.button = theme.controlBackground;
+    palette.buttonHover = theme.controlHoverBackground;
+    palette.buttonBorder = theme.controlBorder;
+    palette.danger = theme.error;
+    palette.warning = theme.warning;
+    palette.success = theme.badgeL1;
+    palette.scrim = ColorHex(0x000000, theme.dark ? 0.32f : 0.18f);
+    return palette;
+}
 
-PanelPalette MakePalette() {
-    PanelPalette palette;
+// Legacy fallback used only when no ThemeManager is bound yet (very early
+// startup or a window-free unit test): derives light/dark from the same system
+// signal the theme manager uses.
+LspPanelPalette LspPanelFallbackPalette() {
+    LspPanelPalette palette;
     if (!ThemeManager::systemUsesDarkTheme()) {
         palette.scrim = ColorHex(0x000000, 0.18f);
         palette.card = ColorHex(0xF7F8FA);
@@ -104,8 +112,10 @@ PanelPalette MakePalette() {
         palette.foreground = ColorHex(0x1F2328);
         palette.muted = ColorHex(0x5B6472);
         palette.accent = ColorHex(0x1D6FE8);
+        palette.accentForeground = ColorHex(0xFFFFFF);
         palette.button = ColorHex(0xE9ECF1);
         palette.buttonHover = ColorHex(0xDDE2EA);
+        palette.buttonBorder = ColorHex(0xD5D9E0);
         palette.danger = ColorHex(0xC62828);
         palette.warning = ColorHex(0xA05E00);
         palette.success = ColorHex(0x1B7F3B);
@@ -113,7 +123,7 @@ PanelPalette MakePalette() {
     return palette;
 }
 
-D2D1_COLOR_F RowStateColor(const PanelPalette& palette, const LspPanelRowModel& row) {
+D2D1_COLOR_F RowStateColor(const LspPanelPalette& palette, const LspPanelRowModel& row) {
     if (row.circuitOpen || row.stateText == "已熔断") return palette.danger;
     if (row.stateText == "失败") return palette.danger;
     if (row.stateText == "就绪") return palette.success;
@@ -123,6 +133,13 @@ D2D1_COLOR_F RowStateColor(const PanelPalette& palette, const LspPanelRowModel& 
 }
 
 }  // namespace
+
+// T3.3 / LSP-R10-02: the single public entry point used by paint() and by the
+// window-free palette regression test. Kept outside the anonymous namespace so
+// it has exactly one signature (the duplicated definition caused C2668).
+LspPanelPalette LspPanelPaletteForTheme(const Theme& theme) {
+    return BuildPaletteFromTheme(theme);
+}
 
 // ===========================================================================
 // LspPanelModel - window-free layout / hit-testing
@@ -233,10 +250,12 @@ LspPanelAction LspPanelModel::hitTest(PointF point, int* rowIndex) const {
 // ===========================================================================
 struct LspPanel::Impl {
     UiServices* services = nullptr;
+    // T3.3 / LSP-R10-02: active theme (owned by MainWindow). Never null in the
+    // product; window-free tests may leave it null and get the legacy fallback.
+    ThemeManager* theme = nullptr;
     LspPanelModel model;
     bool hovered = false;
     PointF hoverPoint{};
-    ULONGLONG lastRefreshTick = 0;
 
     // DWrite formats live as long as the D2DContext factory (process lifetime).
     ComPtr<IDWriteTextFormat> titleFormat;
@@ -272,14 +291,16 @@ struct LspPanel::Impl {
         if (monoFormat) monoFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
-    void drawButton(D2DContext& context, const PanelPalette& palette, const RectF& rect,
+    void drawButton(D2DContext& context, const LspPanelPalette& palette, const RectF& rect,
                     std::wstring_view label, bool primary) {
         const bool hoveredButton = hovered && rect.contains(hoverPoint);
         context.fillRoundedRect(rect, 4.0f,
                                 hoveredButton ? palette.buttonHover
                                               : (primary ? palette.accent : palette.button));
+        context.strokeRoundedRect(rect, 4.0f,
+                                  primary ? palette.accent : palette.buttonBorder, 1.0f);
         context.drawTextEllipsis(label, Body(), rect.inset(2.0f, 0.0f),
-                                 primary ? ColorHex(0xFFFFFF) : palette.foreground,
+                                 primary ? palette.accentForeground : palette.foreground,
                                  DWRITE_TEXT_ALIGNMENT_CENTER,
                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
@@ -289,8 +310,11 @@ LspPanel::LspPanel(MainWindow* owner) : impl_(std::make_unique<Impl>()), owner_(
 
 LspPanel::~LspPanel() = default;
 
-void LspPanel::bindServices(UiServices* services) {
+void LspPanel::bindServices(UiServices* services, ThemeManager* theme) {
     impl_->services = services;
+    // T3.3 / LSP-R10-02: the panel follows the active ThemeManager theme (5
+    // built-in themes incl. High Contrast), not the OS dark/light flag.
+    impl_->theme = theme;
     refresh();
 }
 
@@ -310,7 +334,6 @@ void LspPanel::hide() {
 }
 
 void LspPanel::refresh() {
-    impl_->lastRefreshTick = ::GetTickCount64();
     const float previousScroll = impl_->model.scroll();
     std::vector<LspPanelRowModel> rows;
     if (impl_->services != nullptr && impl_->services->lsp != nullptr) {
@@ -359,15 +382,17 @@ const LspPanelModel& LspPanel::model() const { return impl_->model; }
 
 void LspPanel::paint(D2DContext& context, const RectF& bounds) {
     if (!visible_ || bounds.empty()) return;
-    // Throttled live refresh: Ready/Failed transitions arrive from worker
-    // threads, so the visible panel re-pulls the snapshot a few times a second.
-    const ULONGLONG now = ::GetTickCount64();
-    if (now - impl_->lastRefreshTick > 400) refresh();
+    // T3.3 / LSP-R10-02: paint() is a pure render pass now. It used to call
+    // refresh() + InvalidateRect() every 400 ms, which re-triggered WM_PAINT from
+    // inside WM_PAINT (busy repaint loop). Live state changes are pushed by
+    // MainWindow's LspManager status callback -> visible panel refresh().
     impl_->ensureFormats(context);
     impl_->model.layout(bounds);
     const RectF& card = impl_->model.cardRect();
     if (card.empty()) return;
-    const PanelPalette palette = MakePalette();
+    const LspPanelPalette palette =
+        impl_->theme != nullptr ? LspPanelPaletteForTheme(impl_->theme->theme())
+                                : LspPanelFallbackPalette();
 
     context.fillRect(bounds, palette.scrim);
     context.fillRoundedRect(card.offset(0.0f, 2.0f), 8.0f, ColorHex(0x000000, 0.25f));

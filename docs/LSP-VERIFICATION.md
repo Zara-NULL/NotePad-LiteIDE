@@ -319,3 +319,53 @@ stdout 有界背压保证不丢字节，stderr 有界丢弃，进程退出事件
   因此**没有声称**真实多语言长会话验证；协议、时序、ACL、shim、清单与状态机由 mock 与单元测试覆盖。
 - `LspPanel` 的真实鼠标点击/滚轮交互未做 GUI 自动化（仅模型级 + 编译级 + 状态栏入口接线）。
 - standalone 实物的 LSP 清单回退仅在单测中验证（内嵌 `serversJson()`），未在无 VS 环境的干净机器上复验。
+
+## 12 v1.4.1 十次审查 LSP 复核（`LSP-R10-01`/`02`，`SR-23`，`RAC-71`/`RAC-81`）
+
+十次审查确认 v1.4.0 的 LSP 主干（保序泵、id 兼容、Windows 准入）已可用，但生命周期与熔断仍有真实缺陷：
+
+### 12.1 `LspClient` 异步回调 UAF（`LSP-R10-01`）
+
+v1.4.0 的 `LspClient` 以 `std::unique_ptr<Impl>` 持有状态，却把裸 `Impl*` 传给 `ProcessRunner` 的
+异步 `onOutput`/`onExit`；`stop()`/析构后线程池中排队的回调仍会访问已释放对象（关文档、重启 LSP、
+退出 IDE 均可触发 UAF）。v1.4.1 改为：
+
+- `impl_` 由 `std::shared_ptr<Impl>` 持有；
+- 两个回调改为捕获 `std::weak_ptr<Impl>`，回调时 `lock()`，失败即丢弃；
+- `Impl` 增加 `generation` 代次，每次重启递增；旧代次晚到的退出回调只清理自己的句柄，**不会清空**
+  重启后新会话的文档集合；
+- `ProcessRunner::terminateAfter()` 显式中止 stdout/stderr 消费队列，避免停表后仍投递回调。
+
+回归：`intel_lsp_transport` 新增 r10 用例（52 断言）；ASan 配置下 1000 次启停 + 析构
+（`NPIDE_LSP_LIFECYCLE_ITERS=1000`）共 1001 断言 **0 UAF**；滞后 onExit 不误清新会话。
+
+### 12.2 熔断计数持久化与重启信任（`LSP-R10-02`）
+
+- v1.4.0 在 `Failed` 时销毁旧 `LspClient` 再 `make_shared`，崩溃时间戳存在客户端内部，重建即清零，
+  `kLspCrashCircuitThreshold`（3 次）永远达不到。v1.4.1 把 `crashTimes` 上提到
+  `LspManager::Impl::LanguageRuntime`：即使重建客户端也保留历史时间戳，120 s 内 3 次崩溃真正进入
+  `CircuitOpen`；只有用户点“重置熔断”（`resetCircuit`）才清零，`restart` 不越过熔断。
+- `restartLanguage()` 在无打开文档时不再默认 `workspaceTrusted=true`，改用最后已知信任（初值 false）；
+  新增 `LspManager::setWorkspaceRoots()`，在 `openFolder()`/关闭工作区时实时刷新内置
+  `ToolchainTrustPolicy`，避免切换目录后继续使用旧根。
+- `LspPanel` 不再硬编码深浅两套色板，改由 `ThemeManager` 的 `Theme` 令牌映射（支持 5 套主题与
+  High Contrast，纯函数 `LspPanelPaletteForTheme(const Theme&)` 可单测）；删除 `paint()` 内每 400 ms
+  主动 `refresh()`/`InvalidateRect` 的自激循环，改由 LSP 状态回调驱动。
+
+### 12.3 共享垫片解析器（与 ACP 共用）
+
+`.cmd/.bat → node.exe <entry>` 的静态解析已从 `LspManager.cpp` 迁移到
+`src/platform/BatchShimResolver.{hpp,cpp}`（LspManager 净减 155 行），成为 LSP 与 ACP 的唯一实现：
+
+- `LspManager::ResolveBatchShim` 保持原公共 API 与行为，`intel_lsp_shim` 既有 8 用例/104 断言不变；
+- ACP 侧复用同一实现启动 npm 安装的 Agent，**严格不经过 cmd.exe**（Toolhelp32 断言 0 cmd.exe 子进程），
+  失败 fail-closed；
+- 该迁移同时减少了两处重复实现与 `.text` 体积。
+
+### 12.4 回归与未覆盖
+
+- Debug/Release/ASan-RelWithDebInfo 三配置 `npide_test_intel` 全绿（165 用例，1 SKIP 为本机未安装
+  real lua-language-server）；ASan 下 TOML 越界与 LSP 生命周期用例 0 告警。
+- 本机仍未安装 clangd/pyright/gopls/csharp-ls/tsserver/bash-language-server，**真实 LSP 长会话未验证**；
+  `LspPanel` 的真实鼠标交互仍为手工走查项。`manager` 熔断把 `ProcessRunner::start` 失败也计为一次崩溃
+  （3 次/120 s 锁存，可手动重置），如需“仅进程异常退出计数”可后续微调。

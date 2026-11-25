@@ -189,7 +189,12 @@ void SettingsTab::switchActivePreset(const std::string& presetId) {
     if (!settings_.setActivePreset(presetId)) return;
     buildDebugPreset_ = preset->debugSymbols;
     if (delegate_.onActivePresetChanged) delegate_.onActivePresetChanged(presetId);
-    if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(buildDebugPreset_);
+    // v1.4.1 (PRESET-R10-02 / BR-83): the removed v1.4.0 call
+    // `onBuildPresetChanged(buildDebugPreset_)` made MainWindow execute
+    // BuildDebugPreset/BuildReleasePreset, which force-selected the built-in
+    // Debug/Release preset and instantly overwrote the user's custom choice.
+    // MainWindow::onActivePresetChanged already synchronises the legacy mirror,
+    // SettingsTab and persistence, so a second callback here is pure rebound.
     notifyChanged();
 }
 
@@ -737,40 +742,46 @@ void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             recordContentRow(hintRow);
             cursor.advance(26.0f);
-            // Pills: up to four presets + "管理预设…" (opens ToolchainDialog).
-            const RectF pillRow = cursor.row(content, kRowHeight);
-            float pillX = content.left;
+            // Pills (v1.4.1 PRESET-R10-02 / BR-83): ALL presets are shown; the
+            // v1.4.0 `maxPills = 4` cap silently hid the 5th+ custom preset.
+            // They wrap onto extra rows and "管理预设…" follows the last row.
+            const float pillsTop = cursor.y + 7.0f;
+            const float pillHeight = 30.0f;
+            const float pillRowStep = 38.0f;
             const int presetCount = static_cast<int>(settings_.presets.size());
-            const int maxPills = 4;
             const std::string activeId = settings_.effectiveActivePresetId();
-            for (int index = 0; index < presetCount && index < maxPills; ++index) {
+            float pillX = content.left;
+            float pillY = pillsTop;
+            const auto wrapPill = [&](float width) {
+                if (pillX > content.left && pillX + width > content.right) {
+                    pillX = content.left;
+                    pillY += pillRowStep;
+                }
+            };
+            for (int index = 0; index < presetCount; ++index) {
                 const BuildPreset& preset = settings_.presets[static_cast<std::size_t>(index)];
                 const std::wstring label = ToWide(preset.name);
                 const float pillWidth = std::clamp(
                     fonts_->measureWidth(label, fonts_->uiSmall()) + 30.0f, 76.0f, 168.0f);
-                const RectF pill =
-                    RectF::FromXYWH(pillX, cursor.y + 7.0f, pillWidth, 30.0f);
+                wrapPill(pillWidth);
+                const RectF pill = RectF::FromXYWH(pillX, pillY, pillWidth, pillHeight);
                 const int action = ActionPresetBase + index;
                 kit_.drawPillButton(context, pill, label, preset.id == activeId,
                                     hoverAction_ == action, focusAction_ == action);
                 addContentHit(pill, action);
                 pillX += pillWidth + 8.0f;
             }
-            if (presetCount > maxPills) {
-                const RectF more = RectF::FromXYWH(pillX, cursor.y + 7.0f, 62.0f, 30.0f);
-                context.drawText("+" + std::to_string(presetCount - maxPills), fonts_->uiSmall(),
-                                 more, theme.panelMutedForeground,
-                                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-                pillX += 70.0f;
-            }
-            const RectF manage = RectF::FromXYWH(pillX, cursor.y + 7.0f, 96.0f, 30.0f);
+            const float manageWidth = 96.0f;
+            wrapPill(manageWidth);
+            const RectF manage = RectF::FromXYWH(pillX, pillY, manageWidth, pillHeight);
             kit_.drawPillButton(context, manage, L"管理预设…", false,
                                 hoverAction_ == ActionManagePresets,
                                 focusAction_ == ActionManagePresets);
             addContentHit(manage, ActionManagePresets);
-            cursor.advance(48.0f);
-            (void)pillRow;
+            recordContentRow(RectF::FromXYWH(content.left, pillsTop, content.width(),
+                                             (pillY - pillsTop) + pillHeight));
+            // Advance past every wrapped row (a single row keeps the v1.4.0 gap).
+            cursor.advance((pillY + pillHeight + 11.0f) - cursor.y);
             // Read-only summary of the active preset (all 17 structured fields).
             if (const BuildPreset* active = settings_.activePreset(); active != nullptr) {
                 const auto infoRow = [&](const std::string& text) {
@@ -890,6 +901,10 @@ bool SettingsTab::onMouseDown(PointF point, MouseButton button) {
         pressedAction_ = 0;
         focusAction_ = ActionFontDropdown;
         filterFocused_ = false;
+        // v1.4.1 (UI-R10-01 / T4.1): when the row is only a 1-7 DIP sliver at
+        // the viewport edge the clipped anchor can be an EMPTY rectangle. Opening
+        // the popup against it made the host show the menu at window (0,0).
+        if (fontDropdownRect_.empty()) return true;
         if (delegate_.onRequestFontDropdown) {
             delegate_.onRequestFontDropdown(fontDropdownRect_,
                                             FontFamilyChoices(settings_.editor.fontFamily),

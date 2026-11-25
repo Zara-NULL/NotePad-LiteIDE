@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "core/Encoding.hpp"
+#include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
@@ -16,7 +17,6 @@
 namespace npide::ui {
 namespace {
 
-constexpr float kPopupWidth = 470.0f;
 constexpr float kMaxVisibleRows = 10.0f;
 constexpr float kScrollbarWidth = 4.0f;
 
@@ -69,6 +69,24 @@ const char* ModeLabel(QuickJumpPopup::Mode mode) {
     }
 }
 
+// v1.4.1 (BR-92): keeps at most `maxCodePoints` scalars and folds the middle
+// with U+2026, always cutting on UTF-8 code point boundaries so CJK path parts
+// never become mojibake.
+std::string MiddleEllipsisUtf8(const std::string& text, std::size_t maxCodePoints) {
+    if (npide::Utf8CodePointCount(text) <= maxCodePoints) return text;
+    const std::size_t headCount = maxCodePoints / 2;
+    const std::size_t tailCount = maxCodePoints - headCount - 1;
+    std::size_t headEnd = 0;
+    for (std::size_t i = 0; i < headCount && headEnd < text.size(); ++i) {
+        headEnd = npide::Utf8NextCodePoint(text, headEnd);
+    }
+    std::size_t tailBegin = text.size();
+    for (std::size_t i = 0; i < tailCount && tailBegin > 0; ++i) {
+        tailBegin = npide::Utf8PrevCodePoint(text, tailBegin);
+    }
+    return text.substr(0, headEnd) + "\xE2\x80\xA6" + text.substr(tailBegin);
+}
+
 }  // namespace
 
 void QuickJumpPopup::initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons) {
@@ -94,7 +112,8 @@ void QuickJumpPopup::show(Mode mode, std::vector<PopupItem> items, PointF anchor
     hoverPill_ = -1;
     draggingThumb_ = false;
     visible_ = true;
-    reflow();
+    // refilter() ends with reflow(), and reflow() sizes the popup from
+    // filtered_ (UI-R10-02): filtering first avoids a wrong initial height.
     refilter();
 }
 
@@ -107,11 +126,17 @@ void QuickJumpPopup::hide() {
 }
 
 void QuickJumpPopup::reflow() {
-    visibleRows_ = std::max(1, std::min(static_cast<int>(kMaxVisibleRows),
-                                       static_cast<int>(items_.size())));
+    // UI-R10-02: the popup grows/shrinks with the *filtered* candidate count.
+    const std::size_t visible = std::min<std::size_t>(
+        static_cast<std::size_t>(kMaxVisibleRows), std::max<std::size_t>(1, filtered_.size()));
+    visibleRows_ = static_cast<int>(visible);
     const float height = modeRowHeight() + filterHeight() +
                          static_cast<float>(visibleRows_) * rowHeight() + footerHeight();
-    const float width = std::min(kPopupWidth, std::max(220.0f, windowBounds_.width() - 24.0f));
+    // UI-R10-02 / BR-92: adapt the popup width to the window on wide displays,
+    // but never exceed the work area on a narrow one.
+    const float targetWidth =
+        std::clamp(windowBounds_.width() * kPopupWidthRatio, kPopupMinWidth, kPopupMaxWidth);
+    const float width = std::min(targetWidth, std::max(220.0f, windowBounds_.width() - 24.0f));
     float left = anchor_.x;
     float top = anchor_.y + 2.0f;
     if (left + width > windowBounds_.right - 8.0f) left = windowBounds_.right - width - 8.0f;
@@ -126,21 +151,88 @@ void QuickJumpPopup::reflow() {
     bounds_ = RectF::FromXYWH(left, top, width, height);
 }
 
+QuickJumpPopup::RowColumns QuickJumpPopup::ComputeRowColumns(float rowTextLeft,
+                                                             float textRightLimit,
+                                                             float measuredDetailWidth) {
+    RowColumns columns;
+    const float available = std::max(0.0f, textRightLimit - rowTextLeft);
+    if (available <= 0.0f || measuredDetailWidth <= 0.0f) {
+        // Without a detail column the label owns the whole row.
+        columns.labelWidth = available;
+        columns.detailLeft = rowTextLeft + available;
+        return columns;
+    }
+    // Left column keeps a floor so the file name stays readable...
+    const float minLabelWidth = std::max(kMinLabelWidthFloor, available * kMinLabelWidthRatio);
+    // ...so the right column may never consume more than the leftover budget.
+    // Both terms are clamped at 0, which makes a negative X impossible.
+    const float maxDetailWidth = std::max(0.0f, available - minLabelWidth - kColumnGap);
+    columns.detailWidth = std::min(measuredDetailWidth, maxDetailWidth);
+    const float gap = columns.detailWidth > 0.0f ? kColumnGap : 0.0f;
+    columns.labelWidth = std::max(0.0f, available - columns.detailWidth - gap);
+    columns.detailLeft = rowTextLeft + columns.labelWidth + gap;
+    return columns;
+}
+
+std::string QuickJumpPopup::EraseLastCodePoint(const std::string& text) {
+    if (text.empty()) return text;
+    // Walk back a whole UTF-8 sequence (1-4 bytes); never split a CJK glyph.
+    const std::size_t start = Utf8PrevCodePoint(text, text.size());
+    std::string trimmed = text;
+    trimmed.erase(start);
+    return trimmed;
+}
+
+bool QuickJumpPopup::ItemMatchesFilter(const PopupItem& item, const std::string& filter) {
+    if (filter.empty()) return true;
+    return str::FuzzyMatch(item.label, filter, false) >= 0 ||
+           str::FuzzyMatch(item.detail, filter, false) >= 0;
+}
+
+std::string QuickJumpPopup::CompactDetailPath(const std::string& fileUtf8,
+                                              const std::string& workspaceRootUtf8,
+                                              const std::string& container) {
+    constexpr std::size_t kMaxDetailCodePoints = 48;
+    std::string directory;
+    if (!fileUtf8.empty() && !workspaceRootUtf8.empty() &&
+        npide::path::IsUnder(fileUtf8, workspaceRootUtf8)) {
+        const std::string root = npide::path::Normalize(workspaceRootUtf8);
+        const std::string file = npide::path::Normalize(fileUtf8);
+        if (file.size() > root.size()) {
+            std::string relative = file.substr(root.size());
+            while (!relative.empty() &&
+                   (relative.front() == '\\' || relative.front() == '/')) {
+                relative.erase(relative.begin());
+            }
+            directory = npide::path::Parent(relative);
+            if (directory == ".") directory.clear();
+        }
+        if (directory.empty()) directory = npide::path::FileName(root);
+    }
+    // Outside the workspace (or unknown root): fall back to the absolute dir.
+    if (directory.empty()) directory = npide::path::Parent(fileUtf8);
+    std::string detail = MiddleEllipsisUtf8(directory, kMaxDetailCodePoints);
+    if (!container.empty()) {
+        detail = detail.empty() ? container : container + " \xC2\xB7 " + detail;
+    }
+    return detail;
+}
+
 void QuickJumpPopup::refilter() {
     filtered_.clear();
     for (std::size_t i = 0; i < items_.size(); ++i) {
-        if (filter_.empty()) {
-            filtered_.push_back(i);
-            continue;
-        }
-        const int score = str::FuzzyMatch(items_[i].label, filter_, false);
-        if (score >= 0) filtered_.push_back(i);
+        if (ItemMatchesFilter(items_[i], filter_)) filtered_.push_back(i);
     }
-    if (selected_ >= static_cast<int>(filtered_.size())) {
-        selected_ = std::max(0, static_cast<int>(filtered_.size()) - 1);
+    if (filtered_.empty()) {
+        selected_ = 0;
+    } else if (selected_ >= static_cast<int>(filtered_.size())) {
+        selected_ = static_cast<int>(filtered_.size()) - 1;
     }
-    scroll_ = std::clamp(scroll_, 0, std::max(0, static_cast<int>(filtered_.size()) - visibleRows_));
+    // reflow() refreshes visibleRows_ from filtered_; only then clamp scroll_ so
+    // it can never point past the new list (no negative / out-of-range index).
     reflow();
+    scroll_ = std::clamp(scroll_, 0,
+                         std::max(0, static_cast<int>(filtered_.size()) - visibleRows_));
 }
 
 const PopupItem* QuickJumpPopup::selectedItem() const {
@@ -319,15 +411,20 @@ void QuickJumpPopup::paint(D2DContext& context) {
     const float listTop = bounds_.top + modeRowHeight() + filterHeight() - 2.0f;
     const float listBottom = bounds_.bottom - footerHeight();
     if (filtered_.empty()) {
+        // The popup now shrinks to one row when nothing matches (UI-R10-02), so
+        // keep the placeholder inside that single row instead of a 2-row box.
         context.drawText("没有匹配项", fonts_->uiSmall(),
-                         RectF::FromXYWH(bounds_.left, listTop, bounds_.width(), rowH * 2.0f),
+                         RectF::FromXYWH(bounds_.left, listTop, bounds_.width(), rowH),
                          theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_CENTER,
                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
     }
     context.pushClip(RectF{bounds_.left + 1.0f, listTop, bounds_.right - 1.0f, listBottom});
+    // UI-R10-02: when the list scrolls, keep an 8 DIP safety gutter on the right
+    // so long detail paths never run under the thumb / outside the frame.
+    const bool scrollbarVisible = static_cast<int>(filtered_.size()) > visibleRows_;
     for (int i = 0; i < visibleRows_; ++i) {
         const int index = scroll_ + i;
-        if (index >= static_cast<int>(filtered_.size())) break;
+        if (index < 0 || index >= static_cast<int>(filtered_.size())) break;
         const PopupItem& item = items_[filtered_[static_cast<std::size_t>(index)]];
         const float rowTop = listTop + static_cast<float>(i) * rowH;
         const RectF rowRect{bounds_.left + 2.0f, rowTop, bounds_.right - 2.0f, rowTop + rowH};
@@ -345,11 +442,14 @@ void QuickJumpPopup::paint(D2DContext& context) {
             drawSymbolBadge(context, badge, item);
         }
         const float rowTextLeft = iconLeft + 20.0f;
-        const float detailWidth = item.detail.empty()
-                                      ? 0.0f
-                                      : fonts_->measureWidth(item.detail, fonts_->uiSmall()) + 16.0f;
-        const float labelWidth = std::max(10.0f, rowRect.right - rowTextLeft - detailWidth - 8.0f);
-        const RectF labelRect = RectF::FromXYWH(rowTextLeft, rowTop, labelWidth, rowH);
+        // UI-R10-02: budget both columns before drawing. The detail width is
+        // clamped by the leftover after the 42% label floor, so the old
+        // `rowRect.right - detailWidth` (negative X) path is gone for good.
+        const float measuredDetailWidth =
+            item.detail.empty() ? 0.0f : fonts_->measureWidth(item.detail, fonts_->uiSmall());
+        const RowColumns columns = ComputeRowColumns(
+            rowTextLeft, rowRect.right - kScrollbarReserve, measuredDetailWidth);
+        const RectF labelRect = RectF::FromXYWH(rowTextLeft, rowTop, columns.labelWidth, rowH);
         context.pushClip(labelRect);
         float x = rowTextLeft;
         const D2D1_COLOR_F baseColor = index == selected_ ? theme.popupSelectionForeground
@@ -372,18 +472,22 @@ void QuickJumpPopup::paint(D2DContext& context) {
             if (x > labelRect.right) break;
         }
         context.popClip();
-        if (!item.detail.empty()) {
-            context.drawText(item.detail, fonts_->uiSmall(),
-                             RectF::FromXYWH(rowRect.right - detailWidth, rowTop, detailWidth - 10.0f,
-                                             rowH),
-                             theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        if (!item.detail.empty() && columns.detailWidth > 0.5f) {
+            const RectF detailRect =
+                RectF::FromXYWH(columns.detailLeft, rowTop, columns.detailWidth, rowH);
+            // Strict clipping + trailing ellipsis: the detail text can never
+            // bleed leftwards over the badge/label or outside the popup.
+            context.pushClip(detailRect);
+            context.drawTextEllipsis(item.detail, fonts_->uiSmall(), detailRect,
+                                     theme.popupMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            context.popClip();
         }
     }
     context.popClip();
 
     // ---- thin scrollbar ----------------------------------------------------
-    if (static_cast<int>(filtered_.size()) > visibleRows_) {
+    if (scrollbarVisible) {
         const RectF track = scrollbarTrackRect();
         const float total = static_cast<float>(filtered_.size());
         const float visible = static_cast<float>(visibleRows_);
@@ -415,7 +519,8 @@ bool QuickJumpPopup::handleKeyDown(WPARAM wParam) {
             selected_ = std::max(0, selected_ - page);
             break;
         case VK_NEXT:
-            selected_ = std::min(static_cast<int>(filtered_.size()) - 1, selected_ + page);
+            selected_ = std::min(std::max(0, static_cast<int>(filtered_.size()) - 1),
+                                 selected_ + page);
             break;
         case VK_RETURN:
             acceptSelected();
@@ -427,8 +532,12 @@ bool QuickJumpPopup::handleKeyDown(WPARAM wParam) {
         default:
             return false;
     }
+    // Keep the highlighted row visible (also guards against a stale scroll_ when
+    // the filtered list shrank below the viewport).
     if (selected_ < scroll_) scroll_ = selected_;
     if (selected_ >= scroll_ + visibleRows_) scroll_ = selected_ - visibleRows_ + 1;
+    scroll_ = std::max(0, std::min(scroll_, std::max(0, static_cast<int>(filtered_.size()) -
+                                                            visibleRows_)));
     return true;
 }
 
@@ -436,7 +545,8 @@ bool QuickJumpPopup::handleChar(wchar_t character) {
     if (!visible_) return false;
     if (character == 0x08) {
         if (!filter_.empty()) {
-            filter_.pop_back();
+            // UI-R10-02: drop one whole code point (UTF-8), not one byte.
+            filter_ = EraseLastCodePoint(filter_);
             refilter();
         }
         return true;

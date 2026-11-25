@@ -21,6 +21,7 @@
 #include "core/Log.hpp"
 #include "core/PathUtil.hpp"
 #include "core/ThreadPool.hpp"
+#include "platform/BatchShimResolver.hpp"
 #include "platform/ProcessRunner.hpp"
 #include "security/PathSanitizer.hpp"
 #include "security/SanitizedLogger.hpp"
@@ -58,7 +59,7 @@ std::optional<std::string> ReadFileBounded(const std::filesystem::path& path,
 
 }  // namespace
 
-struct AcpClient::Impl {
+struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
     struct Pending {
         std::mutex mutex;
         std::condition_variable cv;
@@ -82,7 +83,30 @@ struct AcpClient::Impl {
     // Request/response correlation.
     mutable std::mutex pendingMutex;
     std::unordered_map<std::string, std::shared_ptr<Pending>> pending;
-    long long nextRequestId = 1;
+    std::atomic<long long> nextRequestId{1};
+
+    // T2.3: bounded output ring buffer per live terminal.
+    struct TerminalState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::string output;
+        std::size_t outputLimit = 0;
+        bool exited = false;
+        bool truncated = false;
+        int exitCode = 0;
+    };
+    mutable std::mutex terminalsMutex;
+    std::unordered_map<std::string, std::shared_ptr<TerminalState>> terminals;
+    int nextTerminalId = 0;
+    std::atomic<int> reverseInFlight{0};
+
+    // T2.4: session/update stream bound from security/Limits.hpp.
+    std::atomic<std::size_t> sessionUpdates{0};
+    std::atomic<bool> sessionUpdateLimitReported{false};
+
+    // T2.4: crash circuit (kAcpCrashCircuitThreshold within the window).
+    mutable std::mutex crashMutex;
+    std::vector<std::chrono::steady_clock::time_point> crashTimes;
 
     mutable std::mutex stateMutex;
     bool initialized = false;
@@ -138,10 +162,9 @@ struct AcpClient::Impl {
         }
         std::vector<std::string> lines;
         std::string error;
-        if (!framer.feed(chunk, &lines, &error)) {
-            AddProtocolError(error);
-            return;
-        }
+        const bool framerOk = framer.feed(chunk, &lines, &error);
+        if (!framerOk) AddProtocolError(error);
+        // T2.4: complete frames after an over-limit one must still be handled.
         for (std::string& line : lines) HandleLine(std::move(line));
     }
 
@@ -194,6 +217,14 @@ struct AcpClient::Impl {
 
     void HandleNotification(const JsonRpcMessage& message) {
         if (message.method == "session/update") {
+            // T2.4: kAcpMaxSessionUpdates bounds an unbounded stream; the first
+            // overflow is surfaced as a protocol error, further chunks drop fast.
+            if (sessionUpdates.fetch_add(1) + 1 > limits::kAcpMaxSessionUpdates) {
+                if (!sessionUpdateLimitReported.exchange(true)) {
+                    AddProtocolError("session/update stream exceeded kAcpMaxSessionUpdates");
+                }
+                return;
+            }
             AcpClientCallbacks current = CopyCallbacks();
             if (current.onSessionUpdate) current.onSessionUpdate(message.params);
             return;
@@ -202,22 +233,64 @@ struct AcpClient::Impl {
         Log::info("acp", "ignored notification: " + Sanitize(message.method));
     }
 
+    // T2.3: reverse requests that may block on the user (approval card), on
+    // ProcessRunner (terminal) or on the host document lock are dispatched to a
+    // short-lived worker so the single NDJSON receive thread keeps streaming
+    // session/update notifications and can still answer session/cancel.
     void HandleReverseRequest(const JsonRpcMessage& message) {
+        const bool blocking = message.method == "fs/write_text_file" ||
+                              message.method == "session/request_permission" ||
+                              message.method == "terminal/create" ||
+                              message.method == "terminal/wait_for_exit";
+        if (!blocking) {
+            HandleReverseRequestNow(message);
+            return;
+        }
+        // Bounded fan-out: a hostile agent cannot spawn unbounded blocked hosts.
+        if (reverseInFlight.fetch_add(1) >= 3) {
+            reverseInFlight.fetch_sub(1);
+            SendError(message.id, kLimitExceeded, "too many concurrent ACP reverse requests");
+            return;
+        }
+        std::shared_ptr<Impl> self = shared_from_this();
+        std::thread([self, message]() {
+            self->HandleReverseRequestNow(message);
+            self->reverseInFlight.fetch_sub(1);
+        }).detach();
+    }
+
+    bool ReadOnlyMode() const { return options.permissionMode == "readOnly"; }
+
+    void HandleReverseRequestNow(const JsonRpcMessage& message) {
         if (message.method == "fs/read_text_file") {
             HandleReadTextFile(message);
         } else if (message.method == "fs/write_text_file") {
+            if (ReadOnlyMode()) {
+                SendError(message.id, kPermissionDenied,
+                          "the session permission mode only allows read-only analysis");
+                return;
+            }
             HandleWriteTextFile(message);
         } else if (message.method == "terminal/create") {
+            if (ReadOnlyMode()) {
+                SendError(message.id, kPermissionDenied,
+                          "the session permission mode only allows read-only analysis");
+                return;
+            }
             HandleTerminalCreate(message);
         } else if (message.method == "terminal/output") {
-            SendResult(message.id, Json{{"output", ""}, {"truncated", false}});
+            HandleTerminalOutput(message);
+        } else if (message.method == "terminal/wait_for_exit") {
+            HandleTerminalWaitForExit(message);
+        } else if (message.method == "terminal/kill") {
+            HandleTerminalKill(message);
         } else if (message.method == "terminal/release") {
-            SendResult(message.id, Json::object());
+            HandleTerminalRelease(message);
         } else if (message.method == "session/request_permission") {
             AcpClientCallbacks current = CopyCallbacks();
             if (!current.handlePermissionRequest) {
-                SendResult(message.id,
-                           Json{{"outcome", Json{{"outcome", "cancelled"}}}});
+                // Unwired host: explicit cancellation (never a silent approval).
+                SendResult(message.id, Json{{"outcome", Json{{"outcome", "cancelled"}}}});
                 return;
             }
             Json outcome = current.handlePermissionRequest(message.params);
@@ -227,6 +300,81 @@ struct AcpClient::Impl {
                       "method not supported by the NotePad-LiteIDE ACP client: " +
                           message.method);
         }
+    }
+
+    std::string TerminalId(const JsonRpcMessage& message) const {
+        if (!message.params.contains("terminalId") ||
+            !message.params["terminalId"].is_string()) {
+            return {};
+        }
+        return message.params["terminalId"].get<std::string>();
+    }
+
+    std::shared_ptr<TerminalState> FindTerminal(const std::string& id) const {
+        std::lock_guard<std::mutex> lock(terminalsMutex);
+        const auto found = terminals.find(id);
+        return found == terminals.end() ? nullptr : found->second;
+    }
+
+    void HandleTerminalOutput(const JsonRpcMessage& message) {
+        const std::string id = TerminalId(message);
+        const std::shared_ptr<TerminalState> state = FindTerminal(id);
+        if (!state) {
+            SendError(message.id, kInvalidParams, "unknown ACP terminal id");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        SendResult(message.id,
+                   Json{{"output", state->output}, {"truncated", state->truncated}});
+    }
+
+    void HandleTerminalWaitForExit(const JsonRpcMessage& message) {
+        const std::string id = TerminalId(message);
+        const std::shared_ptr<TerminalState> state = FindTerminal(id);
+        if (!state) {
+            SendError(message.id, kInvalidParams, "unknown ACP terminal id");
+            return;
+        }
+        std::unique_lock<std::mutex> lock(state->mutex);
+        // Bounded wait: the receive thread never blocks here (worker thread).
+        state->cv.wait_for(lock, std::chrono::milliseconds(options.requestTimeoutMs),
+                           [&state]() { return state->exited; });
+        if (!state->exited) {
+            SendError(message.id, kLimitExceeded, "terminal is still running");
+            return;
+        }
+        SendResult(message.id, Json{{"exitCode", state->exitCode}});
+    }
+
+    void HandleTerminalKill(const JsonRpcMessage& message) {
+        const std::string id = TerminalId(message);
+        const std::shared_ptr<TerminalState> state = FindTerminal(id);
+        if (!state) {
+            SendError(message.id, kInvalidParams, "unknown ACP terminal id");
+            return;
+        }
+        AcpClientCallbacks current = CopyCallbacks();
+        if (current.killTerminal && !current.killTerminal(id)) {
+            SendError(message.id, kPermissionDenied, "the host could not kill the terminal");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->exited = true;
+            state->cv.notify_all();
+        }
+        SendResult(message.id, Json::object());
+    }
+
+    void HandleTerminalRelease(const JsonRpcMessage& message) {
+        const std::string id = TerminalId(message);
+        {
+            std::lock_guard<std::mutex> lock(terminalsMutex);
+            terminals.erase(id);
+        }
+        // T2.3 / RAC-75: releasing always frees a terminal slot, so more than
+        // kAcpMaxTerminals sequential create/release rounds never lock up.
+        SendResult(message.id, Json::object());
     }
 
     std::string WorkspaceRoot() const {
@@ -240,7 +388,8 @@ struct AcpClient::Impl {
                 : std::string();
         std::filesystem::path resolved;
         std::string error;
-        if (!ResolveWorkspacePath(WorkspaceRoot(), requested, &resolved, &error)) {
+        if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRoot()), requested, &resolved,
+                                  &error)) {
             SendError(message.id, kWorkspaceViolation, error);
             return;
         }
@@ -261,7 +410,18 @@ struct AcpClient::Impl {
             SendError(message.id, kLimitExceeded, "file exceeds the ACP transfer limit");
             return;
         }
-        SendResult(message.id, Json{{"content", *content}});
+        // v1.4.1 (T2.3): optional ACP `line` (1-based) / `limit` window, shared
+        // with AcpServer through the single pure helper.
+        std::int64_t lineStart = 0;
+        std::int64_t lineLimit = 0;
+        if (message.params.contains("line") && message.params["line"].is_number_integer()) {
+            lineStart = message.params["line"].get<std::int64_t>();
+        }
+        if (message.params.contains("limit") && message.params["limit"].is_number_integer()) {
+            lineLimit = message.params["limit"].get<std::int64_t>();
+        }
+        SendResult(message.id,
+                   Json{{"content", ApplyLineWindow(*content, lineStart, lineLimit)}});
     }
 
     void HandleWriteTextFile(const JsonRpcMessage& message) {
@@ -279,27 +439,40 @@ struct AcpClient::Impl {
         }
         std::filesystem::path resolved;
         std::string error;
-        if (!ResolveWorkspacePath(WorkspaceRoot(), requested, &resolved, &error)) {
+        if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRoot()), requested, &resolved,
+                                  &error)) {
             SendError(message.id, kWorkspaceViolation, error);
             return;
         }
+        AcpClientCallbacks current = CopyCallbacks();
         AcpWriteRequest request;
         request.path = path::PathToUtf8(resolved);
         request.content = content;
         std::error_code ec;
         request.fileExists = std::filesystem::is_regular_file(resolved, ec) && !ec;
         if (request.fileExists) {
-            std::string readError;
-            const std::optional<std::string> existing =
-                ReadFileBounded(resolved, limits::kAcpMaxFileBytes, &readError);
-            if (!existing.has_value()) {
-                SendError(message.id, kLimitExceeded,
-                          readError.empty() ? "existing file is too large" : readError);
-                return;
+            // v1.4.1 (T2.3): the permission card must diff against the editor's
+            // live buffer (unsaved edits included), not the stale disk copy.
+            if (current.readTextFile) {
+                std::string liveError;
+                const std::optional<std::string> live =
+                    current.readTextFile(request.path, &liveError);
+                if (live.has_value() && live->size() <= limits::kAcpMaxFileBytes) {
+                    request.oldContent = *live;
+                }
             }
-            request.oldContent = *existing;
+            if (request.oldContent.empty()) {
+                std::string readError;
+                const std::optional<std::string> existing =
+                    ReadFileBounded(resolved, limits::kAcpMaxFileBytes, &readError);
+                if (!existing.has_value()) {
+                    SendError(message.id, kLimitExceeded,
+                              readError.empty() ? "existing file is too large" : readError);
+                    return;
+                }
+                request.oldContent = *existing;
+            }
         }
-        AcpClientCallbacks current = CopyCallbacks();
         if (!current.requestWritePermission) {
             // SR-22: a missing permission UI is a hard deny, never an implicit
             // write (RED-10: no silent modification without user confirmation).
@@ -317,7 +490,12 @@ struct AcpClient::Impl {
     }
 
     void HandleTerminalCreate(const JsonRpcMessage& message) {
-        if (terminalCount.load() >= limits::kAcpMaxTerminals) {
+        std::size_t liveCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(terminalsMutex);
+            liveCount = terminals.size();
+        }
+        if (liveCount >= static_cast<std::size_t>(limits::kAcpMaxTerminals)) {
             SendError(message.id, kLimitExceeded, "too many live ACP terminals");
             return;
         }
@@ -338,6 +516,12 @@ struct AcpClient::Impl {
                 }
             }
         }
+        // v1.4.1 (T2.3): ACP `args` array must be forwarded, not ignored.
+        if (message.params.contains("args") && message.params["args"].is_array()) {
+            for (const Json& part : message.params["args"]) {
+                if (part.is_string()) request.arguments.push_back(part.get<std::string>());
+            }
+        }
         if (request.command.empty()) {
             SendError(message.id, kInvalidParams, "terminal/create requires a command");
             return;
@@ -348,7 +532,8 @@ struct AcpClient::Impl {
                 : options.workingDirectory;
         std::filesystem::path resolvedCwd;
         std::string error;
-        if (!ResolveWorkspacePath(WorkspaceRoot(), cwd, &resolvedCwd, &error)) {
+        if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRoot()), cwd, &resolvedCwd,
+                                  &error)) {
             SendError(message.id, kWorkspaceViolation, error);
             return;
         }
@@ -358,21 +543,52 @@ struct AcpClient::Impl {
             return;
         }
         request.cwd = path::PathToUtf8(resolvedCwd);
+        // Bounded output ring buffer: 256 KiB default, clamped to 1 MiB.
+        std::size_t outputLimit = 256u * 1024u;
+        if (message.params.contains("outputByteLimit") &&
+            message.params["outputByteLimit"].is_number_unsigned()) {
+            outputLimit = static_cast<std::size_t>(
+                message.params["outputByteLimit"].get<std::uint64_t>());
+            outputLimit = std::clamp<std::size_t>(outputLimit, 1024u, 1024u * 1024u);
+        }
+        request.outputByteLimit = outputLimit;
+        {
+            std::lock_guard<std::mutex> lock(terminalsMutex);
+            request.terminalId =
+                "acp-terminal-" + std::to_string(++nextTerminalId);
+        }
         AcpClientCallbacks current = CopyCallbacks();
         if (!current.createTerminal) {
             SendError(message.id, kPermissionDenied,
                       "terminal/create requires a trusted ProcessRunner callback");
             return;
         }
+        auto state = std::make_shared<TerminalState>();
+        state->outputLimit = outputLimit;
         std::string runError;
         if (!current.createTerminal(request, &runError)) {
             SendError(message.id, kPermissionDenied,
                       runError.empty() ? "terminal launch refused" : runError);
             return;
         }
-        const int terminal = ++terminalCount;
-        SendResult(message.id,
-                   Json{{"terminalId", "acp-terminal-" + std::to_string(terminal)}});
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->output.assign(request.output);
+            if (state->output.size() > state->outputLimit) {
+                state->output.erase(0, state->output.size() - state->outputLimit);
+                state->truncated = true;
+            }
+            // The host contract is synchronous ProcessRunner execution: once
+            // createTerminal returned true the command has finished.
+            state->exited = true;
+            state->exitCode = request.exitCode;
+        }
+        {
+            std::lock_guard<std::mutex> lock(terminalsMutex);
+            terminals.emplace(request.terminalId, state);
+        }
+        ++terminalCount;
+        SendResult(message.id, Json{{"terminalId", request.terminalId}});
     }
 
     // ---- outbound requests ----------------------------------------------
@@ -394,7 +610,7 @@ struct AcpClient::Impl {
         JsonRpcId id;
         id.hasValue = true;
         id.isString = false;
-        id.number = nextRequestId++;
+        id.number = nextRequestId.fetch_add(1);
         const std::shared_ptr<Pending> waiting = RegisterPending(id);
         if (!SendFrame(encodeRequest(id, method, params))) {
             ForgetPending(id);
@@ -434,6 +650,12 @@ struct AcpClient::Impl {
     void OnExit(const ProcessResult& result) {
         running.store(false);
         ready.store(false);
+        // T2.4: abnormal exits feed the crash circuit; a user cancel or a clean
+        // exit (0) must not block the next launch.
+        if (!result.cancelled && result.exitCode != 0) {
+            std::lock_guard<std::mutex> lock(crashMutex);
+            crashTimes.push_back(std::chrono::steady_clock::now());
+        }
         // Wake every waiter so a protocol wait cannot outlive the child.
         {
             std::vector<std::shared_ptr<Pending>> waiters;
@@ -473,10 +695,62 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
         if (error != nullptr) *error = "no agent executable configured";
         return false;
     }
-    if (!path::IsAbsolute(options.program)) {
-        if (error != nullptr) *error = "the agent executable must be an absolute path";
-        return false;
+    // T2.4 crash circuit: refuse to relaunch an agent that keeps dying inside
+    // kAcpCrashCircuitWindowMs (persisted per AcpClient instance).
+    {
+        std::lock_guard<std::mutex> lock(impl.crashMutex);
+        const auto now = std::chrono::steady_clock::now();
+        const auto window = std::chrono::milliseconds(limits::kAcpCrashCircuitWindowMs);
+        impl.crashTimes.erase(
+            std::remove_if(impl.crashTimes.begin(), impl.crashTimes.end(),
+                           [&now, window](const std::chrono::steady_clock::time_point& t) {
+                               return now - t > window;
+                           }),
+            impl.crashTimes.end());
+        if (impl.crashTimes.size() >=
+            static_cast<std::size_t>(limits::kAcpCrashCircuitThreshold)) {
+            if (error != nullptr) {
+                *error = "ACP agent crash circuit is open: repeated abnormal exits; "
+                         "wait for the cooldown or check the agent installation";
+            }
+            return false;
+        }
     }
+    // T2.2 / SR-24: a bare command name is resolved on the trusted PATH only
+    // (never the current directory / workspace / TEMP), then a `.cmd`/`.bat`
+    // npm shim is statically converted to `node.exe <entry.js>` (RED-05: the
+    // shim is never executed and cmd.exe/ShellExecute is never used).
+    std::string programUtf8 = options.program;
+    if (!path::IsAbsolute(programUtf8)) {
+        std::filesystem::path resolvedCommand;
+        std::string resolveError;
+        if (!BatchShimResolver::ResolveCommandOnPath(programUtf8, &resolvedCommand,
+                                                     &resolveError)) {
+            if (error != nullptr) {
+                *error = resolveError.empty() ? "the agent program is not on PATH"
+                                              : resolveError;
+            }
+            return false;
+        }
+        programUtf8 = path::PathToUtf8(resolvedCommand);
+    }
+    std::string entryUtf8;
+    if (BatchShimResolver::IsBatchFile(path::PathFromUtf8(programUtf8))) {
+        std::string shimError;
+        const std::optional<BatchShimLaunch> launch = BatchShimResolver::ResolveBatchShim(
+            path::PathFromUtf8(programUtf8), options.arguments, &shimError);
+        if (!launch.has_value()) {
+            if (error != nullptr) {
+                *error = "the agent batch shim cannot be launched safely: " +
+                         (shimError.empty() ? std::string("unresolved node entry") : shimError);
+            }
+            return false;
+        }
+        programUtf8 = path::PathToUtf8(launch->program);
+        entryUtf8 = path::PathToUtf8(launch->entryScript);
+        options.arguments = launch->arguments;
+    }
+    options.program = programUtf8;
     const PathValidation programValidation = PathSanitizer::validateOpenPath(options.program);
     if (!programValidation.valid) {
         if (error != nullptr) *error = "invalid agent executable path: " + programValidation.reason;
@@ -489,6 +763,25 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
         fileError) {
         if (error != nullptr) *error = "the agent executable does not exist";
         return false;
+    }
+    // RED-04: the statically extracted Node entry script is a second launch
+    // component; it must pass PathSanitizer on its own.
+    if (!entryUtf8.empty()) {
+        const PathValidation entryValidation = PathSanitizer::validateOpenPath(entryUtf8);
+        if (!entryValidation.valid) {
+            if (error != nullptr) {
+                *error = "invalid agent entry script: " + entryValidation.reason;
+            }
+            return false;
+        }
+        std::error_code entryError;
+        if (!std::filesystem::is_regular_file(
+                std::filesystem::path(npide::path::PathFromUtf8(entryValidation.normalized)),
+                entryError) ||
+            entryError) {
+            if (error != nullptr) *error = "the agent entry script does not exist";
+            return false;
+        }
     }
     if (options.workingDirectory.empty()) {
         if (error != nullptr) *error = "no trusted working directory configured";
@@ -509,7 +802,7 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
         if (error != nullptr) *error = "the agent working directory does not exist";
         return false;
     }
-    if (!IsInsideWorkspace(std::filesystem::path(options.workspaceRoot),
+    if (!IsInsideWorkspace(std::filesystem::path(npide::path::PathFromUtf8(options.workspaceRoot)),
                            std::filesystem::path(npide::path::PathFromUtf8(
                                workDirValidation.normalized)))) {
         if (error != nullptr) {
@@ -524,10 +817,12 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
         if (error != nullptr) *error = "a ToolchainTrustPolicy verdict is required to launch an ACP agent";
         return false;
     }
-    const TrustVerdict verdict =
-        options.manuallyApproved
-            ? options.trustPolicy->classifyManuallyApproved(options.program)
-            : options.trustPolicy->classify(options.program);
+    const auto classifyPath = [&options](const std::string& candidate) {
+        return options.manuallyApproved
+                   ? options.trustPolicy->classifyManuallyApproved(candidate)
+                   : options.trustPolicy->classify(candidate);
+    };
+    const TrustVerdict verdict = classifyPath(options.program);
     if (!verdict.executionAllowed) {
         if (error != nullptr) {
             *error = std::string("agent executable rejected by the trust policy (") +
@@ -535,13 +830,33 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
         }
         return false;
     }
+    // v1.4.1 (T2.2): the Node entry script is launched by node.exe just like an
+    // executable, so it is trust-classified separately.
+    if (!entryUtf8.empty()) {
+        const TrustVerdict entryVerdict = classifyPath(entryUtf8);
+        if (!entryVerdict.executionAllowed) {
+            if (error != nullptr) {
+                *error = std::string("agent entry script rejected by the trust policy (") +
+                         npide::ToString(entryVerdict.level) + "): " +
+                         Sanitize(entryVerdict.reason);
+            }
+            return false;
+        }
+    }
 
     impl.options = options;
     impl.initialized = false;
     impl.sessionId.clear();
     impl.capabilities = AcpCapabilities{};
-    impl.nextRequestId = 1;
+    impl.nextRequestId.store(1);
     impl.terminalCount.store(0);
+    impl.sessionUpdates.store(0);
+    impl.sessionUpdateLimitReported.store(false);
+    impl.reverseInFlight.store(0);
+    {
+        std::lock_guard<std::mutex> lock(impl.terminalsMutex);
+        impl.terminals.clear();
+    }
     impl.framer.reset();
     {
         std::lock_guard<std::mutex> lock(impl.errorsMutex);
@@ -616,6 +931,11 @@ void AcpClient::stop() {
     }
     impl.running.store(false);
     impl.ready.store(false);
+    {
+        std::lock_guard<std::mutex> lock(impl.terminalsMutex);
+        impl.terminals.clear();
+    }
+    impl.terminalCount.store(0);
 }
 
 bool AcpClient::running() const { return impl_ && impl_->running.load(); }
@@ -766,6 +1086,20 @@ std::vector<std::string> AcpClient::recentProtocolErrors() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lock(impl_->errorsMutex);
     return impl_->protocolErrors;
+}
+
+std::size_t AcpClient::crashCount() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lock(impl_->crashMutex);
+    const auto now = std::chrono::steady_clock::now();
+    const auto window = std::chrono::milliseconds(limits::kAcpCrashCircuitWindowMs);
+    impl_->crashTimes.erase(
+        std::remove_if(impl_->crashTimes.begin(), impl_->crashTimes.end(),
+                       [&now, window](const std::chrono::steady_clock::time_point& t) {
+                           return now - t > window;
+                       }),
+        impl_->crashTimes.end());
+    return impl_->crashTimes.size();
 }
 
 }  // namespace npide::acp

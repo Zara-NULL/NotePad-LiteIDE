@@ -48,17 +48,23 @@ std::string encodeMessage(const std::string& json);
 struct JsonRpcId {
     bool hasValue = false;
     bool isString = false;
+    // v1.4.1 (ACP-R10-03 / T2.4): JSON-RPC explicitly allows `"id": null`.
+    // Without this flag FromJson(null) was encoded back as integer 0 and shared
+    // the map key "n:0" with a real id 0, corrupting request correlation.
+    bool isNull = false;
     long long number = 0;
     std::string text;
 
     static JsonRpcId FromJson(const Json& value);
     Json ToJson() const;
-    // Stable map key: "n:<number>" / "s:<text>" / "null".
+    // Stable map key: "n:<number>" / "s:<text>" / "z:null" (JSON null) /
+    // "none:null" (no id member at all).
     std::string Key() const;
 
     friend bool operator==(const JsonRpcId& left, const JsonRpcId& right) {
         return left.hasValue == right.hasValue && left.isString == right.isString &&
-               left.number == right.number && left.text == right.text;
+               left.isNull == right.isNull && left.number == right.number &&
+               left.text == right.text;
     }
 };
 
@@ -130,6 +136,13 @@ std::optional<JsonRpcMessage> parseLine(std::string_view line, std::string* erro
 // Parses arbitrary JSON text into an object (empty optional on failure).
 std::optional<Json> parseJson(std::string_view text, std::string* error);
 
+// v1.4.1 (ACP-R10-02 / T2.3): shared ACP `fs/read_text_file` optional line
+// window. `line` is 1-based (<= 0 means "from the first line"); `limit` <= 0
+// means "to the end". Returned text keeps the original line terminators. Shared
+// by AcpClient and AcpServer so both expose identical windowing semantics.
+std::string ApplyLineWindow(std::string_view content, std::int64_t line,
+                            std::int64_t limit);
+
 // ---------------------------------------------------------------- NDJSON framer
 
 // Streaming NDJSON framer. Feed it the arbitrary byte chunks that
@@ -158,6 +171,10 @@ public:
 private:
     std::string buffer_;
     std::size_t maxLineBytes_ = 0;
+    // v1.4.1 (ACP-R10-03 / T2.4): after an over-limit line is refused the rest
+    // of that line is dropped up to the next '\n' so it can never be mistaken
+    // for the first bytes of the next frame.
+    bool discarding_ = false;
 };
 
 }  // namespace npide::acp

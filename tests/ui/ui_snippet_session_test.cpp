@@ -275,6 +275,79 @@ TEST_CASE("Undo and redo keep snippet placeholder offsets in sync",
     std::filesystem::remove(file, ec);
 }
 
+// ---------------------------------------------------------------------------
+// v1.4.1 T4.1 (UI-R10-01 / BR-90 / RAC-81): undoing the whole snippet insertion
+// used to keep snippet_.active == true with every slot collapsed to [pos, pos),
+// so the next Tab jumped into that degenerate ghost slot instead of indenting.
+// The session must end (slots cleared) as soon as the inserted block is gone.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Undoing the whole snippet insertion closes the ghost session",
+          "[ui][snippet][undo][v141]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-ghost.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("add(${1:left}, ${2:right})$0");
+    REQUIRE(viewport.snippetSessionActive());
+    REQUIRE(viewport.snippetSlotCount() == 2);
+    REQUIRE(viewport.document()->buffer().text() == "add(left, right)\n");
+
+    // One undo removes the complete insertion (it is a single undo transaction).
+    viewport.undo();
+    CHECK(viewport.document()->buffer().text() == "\n");
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.snippetSlotCount() == 0);
+
+    // Redo restores the text but the stale session must stay closed.
+    viewport.redo();
+    CHECK(viewport.document()->buffer().text() == "add(left, right)\n");
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.snippetSlotCount() == 0);
+    viewport.undo();
+    CHECK(viewport.document()->buffer().text() == "\n");
+
+    // Tab must indent, not jump into the [pos, pos) ghost placeholder.
+    const Size before = viewport.document()->length();
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.document()->length() > before);
+    CHECK(viewport.caretOffset() > 0);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+TEST_CASE("Undoing a snippet inserted into an empty document closes it",
+          "[ui][snippet][undo][empty][v141]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-ghost-empty.cpp", "");
+    auto document = LoadDocument(file);
+    REQUIRE(document->length() == 0);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("main(${1:arg})$0");
+    REQUIRE(viewport.snippetSessionActive());
+    REQUIRE(viewport.document()->length() > 0);
+
+    // The document falls back to the empty pre-insertion buffer.
+    viewport.undo();
+    CHECK(document->length() == 0);
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.snippetSlotCount() == 0);
+    // Tab in an empty document still inserts indentation.
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK(viewport.document()->length() > 0);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
 TEST_CASE("Replacement edits route through the snippet offset mapper",
           "[ui][snippet][paste][v140]") {
     const std::filesystem::path file = MakeFixture("npide-snippet-paste.cpp", "\n");

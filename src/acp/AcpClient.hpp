@@ -54,6 +54,11 @@ struct AcpClientOptions {
     const npide::ToolchainTrustPolicy* trustPolicy = nullptr;
     // L3 escape hatch: the user explicitly picked this executable in the UI.
     bool manuallyApproved = false;
+    // v1.4.1 (ACP-R10-02 / T2.3): quick-setting permission policy.
+    //   "ask"      - reverse requests go through the host callbacks (default)
+    //   "readOnly" - fs/write_text_file and terminal/create are refused here
+    //   "allow"    - writes still require the host callback (no silent writes)
+    std::string permissionMode = "ask";
     std::uint32_t initializeTimeoutMs = limits::kAcpInitializeTimeoutMs;
     std::uint32_t requestTimeoutMs = limits::kAcpRequestTimeoutMs;
     std::uint32_t promptTimeoutMs = limits::kAcpPromptTimeoutMs;
@@ -80,6 +85,17 @@ struct AcpTerminalRequest {
     std::string command;
     std::vector<std::string> arguments;
     std::string cwd;
+    // v1.4.1 (ACP-R10-02 / T2.3): the client assigns a terminal id before the
+    // host callback runs and records the bounded output ring buffer for
+    // terminal/output, terminal/wait_for_exit and terminal/release.
+    std::string terminalId;
+    std::size_t outputByteLimit = 0;   // 0 -> client default
+    // Filled by the trusted host runner (ProcessRunner, no shell). An empty
+    // `output` is legal; `exited` may stay false when the host is asynchronous.
+    std::string output;                // bounded stdout+stderr tail
+    int exitCode = 0;
+    bool exited = false;
+    bool timedOut = false;
 };
 
 struct AcpClientCallbacks {
@@ -91,8 +107,14 @@ struct AcpClientCallbacks {
     std::function<AcpPermissionDecision(const AcpWriteRequest& request)>
         requestWritePermission;
     // Runs the command through ProcessRunner (no shell) inside the workspace.
-    std::function<bool(const AcpTerminalRequest& request, std::string* error)>
+    // v1.4.1 (T2.3): non-const request so the host can report the captured
+    // bounded output / exit status back to the client for terminal/output and
+    // terminal/wait_for_exit. Existing `const AcpTerminalRequest&` lambdas keep
+    // compiling (a non-const lvalue binds to a const reference).
+    std::function<bool(AcpTerminalRequest& request, std::string* error)>
         createTerminal;
+    // Optional hard kill for a live terminal created above (terminal/kill).
+    std::function<bool(const std::string& terminalId)> killTerminal;
     // session/request_permission from the agent (tool-call approval). The host
     // returns the JSON outcome; unset -> "cancelled".
     std::function<nlohmann::json(const nlohmann::json& request)> handlePermissionRequest;
@@ -142,6 +164,11 @@ public:
 
     // Sanitized protocol errors observed so far (diagnostics/tests).
     std::vector<std::string> recentProtocolErrors() const;
+
+    // v1.4.1 (ACP-R10-03 / T2.4): abnormal exits observed inside the
+    // kAcpCrashCircuitWindowMs window. start() refuses a new launch once
+    // kAcpCrashCircuitThreshold is reached until the window drains.
+    std::size_t crashCount() const;
 
 private:
     struct Impl;

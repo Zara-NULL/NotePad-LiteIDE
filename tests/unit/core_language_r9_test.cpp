@@ -40,8 +40,9 @@ TEST_CASE("extension-less TOML fragments are detected as Toml (RAC-63)",
         {"[package]\n", LanguageId::Toml},
         {"[dependencies]\nserde = \"1.0\"\n", LanguageId::Toml},
         {"[[features]]\nname = \"highlighting\"\n", LanguageId::Toml},
+        // A strictly validated array-of-tables header is uniquely TOML.
+        {"[[features]]\n", LanguageId::Toml},
         {"[compiler.msvc]\npath = \"C:/VS\"\n", LanguageId::Toml},
-        {"title = \"demo\"\n", LanguageId::Toml},
         {"[tool.black]\nline-length = 100\n", LanguageId::Toml},
     };
     CHECK_CASES(tomlCases);
@@ -87,4 +88,47 @@ TEST_CASE("Dockerfile sniffing requires a real FROM plus an instruction (BR-78)"
         {"RUN echo hi\nFROM alpine\n", LanguageId::PlainText},  // FROM must be first
     };
     CHECK_CASES(proseCases);
+}
+
+// ---------------------------------------------------------------------------
+// TOML-R10-02 / BR-81 / RAC-80: a lone `key = "value"` without a `[section]`
+// must not hijack extension-less Dockerfile / Makefile / Shell content.
+// ---------------------------------------------------------------------------
+TEST_CASE("a section-less key = value line never hijacks Dockerfile/Make/Shell (BR-81)",
+          "[core][language][content][toml][r10]") {
+    // Conservative: no `[section]` => not TOML. `title = "demo"` used to be
+    // classified as TOML by the old `|| sawTomlValue` fallback.
+    const ContentCase plainCases[] = {
+        {"title = \"demo\"\n", LanguageId::PlainText},
+        {"ENV A=\"1\"\n", LanguageId::PlainText},           // Dockerfile ENV shape
+        {"ENV A=\"1\"\nRUN echo hi\n", LanguageId::PlainText},  // still no FROM
+        {"FLAGS = \"x\"\n", LanguageId::PlainText},          // Makefile variable shape
+        {"FOO=\"bar\"\n", LanguageId::PlainText},            // Shell assignment shape
+        {"[[ -f x ]]\n", LanguageId::PlainText},             // shell test, not a header
+        {"if [ -f x ]; then\n  FOO=\"bar\"\nfi\n", LanguageId::PlainText},
+        {"[1,2,3]\n", LanguageId::PlainText},
+        {"[a, b]\n", LanguageId::PlainText},
+    };
+    CHECK_CASES(plainCases);
+
+    // The same value line inside a real TOML section is still TOML.
+    const ContentCase tomlCases[] = {
+        {"title = \"demo\"\n[package]\nname = \"demo\"\n", LanguageId::Toml},
+        {"[package]\ntitle = \"demo\"\n", LanguageId::Toml},
+    };
+    CHECK_CASES(tomlCases);
+
+    // Real Dockerfile / Makefile content keeps its classification. Note that a
+    // `FROM` may legally be preceded only by ARG/comments/parser directives, so
+    // `ENV ...` before `FROM` is NOT a valid Dockerfile (it stays PlainText).
+    const ContentCase dockerfileCases[] = {
+        {"FROM alpine:3.20\nENV A=\"1\"\nRUN echo hi\n", LanguageId::Dockerfile},
+        {"ARG BASE=alpine\nFROM ${BASE}:3.20\nENV A=\"1\"\nRUN echo hi\n",
+         LanguageId::Dockerfile},
+    };
+    CHECK_CASES(dockerfileCases);
+    const ContentCase makefileCases[] = {
+        {"FLAGS = \"x\"\nall:\n\techo build\n", LanguageId::Makefile},
+    };
+    CHECK_CASES(makefileCases);
 }

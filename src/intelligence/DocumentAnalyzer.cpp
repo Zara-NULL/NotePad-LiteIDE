@@ -323,15 +323,24 @@ struct BracketScanner {
                 continue;
             }
             if (text[j] == '"') return j + 1;
-            if (text[j] == '\n') return j;
+            if (text[j] == '\n' || text[j] == '\r') return j;
             ++j;
         }
         return text.size();
     }
 
     std::size_t scanTomlLiteral(std::size_t quote) const {
-        const std::size_t close = text.find('\'', quote + 1);
-        return close == std::string_view::npos ? text.size() : close + 1;
+        // TOML-R10-02 / T0.1: a single-line literal string must stop at the end
+        // of the line. `text.find` used to scan the whole document, so an
+        // unterminated `'...` swallowed every following line.
+        std::size_t j = quote + 1;
+        while (j < text.size()) {
+            const char c = text[j];
+            if (c == '\'') return j + 1;
+            if (c == '\n' || c == '\r') return j;  // unterminated literal string: EOL
+            ++j;
+        }
+        return text.size();
     }
 
     std::size_t scanTomlMultiline(std::size_t quote, bool literal) const {

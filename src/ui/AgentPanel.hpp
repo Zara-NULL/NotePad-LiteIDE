@@ -1,30 +1,32 @@
 // SPDX-License-Identifier: MIT
-// v1.4.0 (SR-22 / ACP-R9-01): ACP agent conversation dock (mode A).
+// v1.4.1 (AGENT-R10-01 / AGENT-R10-02 / SR-26 / BR-87 / BR-88): ACP agent
+// conversation dock (mode A) with a top quick-settings bar, persisted profile
+// selection, explicit keyboard/IME focus isolation and a precise DirectWrite
+// conversation layout.
 //
 // The panel is a self-contained overlay card docked to the right edge of the
-// editor workspace. MainWindow forwards paint/mouse/keyboard while visible()
-// is true; the ACP transport (AcpClient) runs on its own thread and every
-// streamed `session/update` is rendered here:
-//   * streamed agent/thought message chunks and tool-call blocks,
-//   * a cancel button while a prompt is in flight,
-//   * a trusted-agent launch entry (executable + command line, ToolchainTrust
-//     enforced by AcpClient::start),
-//   * the fs/write_text_file permission card: red/green diff preview, default
-//     focus on 取消, and an approved write applied by the host as ONE undo group.
-//
-// The diff model + labels are pure functions so the behaviour can be unit tested
-// without a D2D device; the panel itself owns no Win32 window.
+// editor workspace. MainWindow forwards paint/mouse/keyboard/IME while the
+// relevant condition holds:
+//   * paint/mouse: visible(),
+//   * keyboard + WM_CHAR + WM_IME_*: visible() && focused().
+// Everything that must be regression-tested without a D2D device or an HWND
+// (profile model, permission mode, lifecycle policy, single-line edit field,
+// layout geometry) is a pure function/class in this header.
 #pragma once
 
 #include <windows.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "acp/AcpDiscovery.hpp"
+#include "ui/ThemeManager.hpp"
 #include "ui/UiTypes.hpp"
 
 namespace npide::acp {
@@ -65,6 +67,102 @@ struct AgentDiffLine {
     std::string text;
 };
 
+// v1.4.1 (BR-87): permission policy exposed by the quick-settings popover.
+enum class AgentPermissionMode : std::uint8_t { Ask = 0, ReadOnly = 1 };
+
+// v1.4.1 (BR-87): one row of the Profile drop-down. Built from the persisted
+// `acp.savedProfiles` list plus the locally discovered agents (L1/L2/L3 badge).
+struct AgentProfileChoice {
+    std::string id;
+    std::string name;
+    std::string program;
+    std::string argumentsText;
+    std::string trustLevel;  // "L1" / "L2" / "L3"
+    std::string source;      // human-readable origin
+    bool saved = false;      // persisted in config.json "acp.savedProfiles"
+};
+
+// v1.4.1 (BR-87): geometry of the dock. Pure so the "no overlap" acceptance
+// (RAC-77: 断开/新会话分离, [取消] outside the conversation area) is unit
+// tested without rendering. Rects that are not applicable are `empty()`.
+struct AgentPanelLayout {
+    RectF card{};
+    RectF header{};
+    RectF close{};
+    // Row 1: quick settings bar.
+    RectF profile{};
+    RectF refresh{};
+    RectF settings{};
+    RectF saveProfile{};
+    RectF deleteProfile{};
+    // Inline quick-settings popover (row 1.5, only when expanded).
+    RectF quickPanel{};
+    RectF permissionAsk{};
+    RectF permissionReadOnly{};
+    RectF allowTerminal{};
+    RectF clearChat{};
+    RectF autoDiscover{};
+    // Row 2: launch fields (not connected) or connected capsule + actions.
+    RectF program{};
+    RectF browse{};
+    RectF launch{};
+    RectF args{};
+    RectF connectedPill{};
+    RectF disconnect{};
+    RectF newSession{};
+    // Row 3: status/error strip with the stop/cancel action kept outside the
+    // conversation list (never erased by the messages background).
+    RectF status{};
+    RectF cancel{};
+    // Conversation + composer.
+    RectF messages{};
+    RectF input{};
+    RectF send{};
+};
+
+// v1.4.1 (SR-26 / BR-88): single-line input model. Text is kept in UTF-16 (the
+// Win32 / IME native encoding) with a caret + selection in UTF-16 units; Utf8()
+// converts the whole buffer in one call so surrogate pairs (emoji / high code
+// points) are never split into two invalid UTF-8 sequences. All operations are
+// pure and unit-testable; the panel supplies the Win32 clipboard bridge.
+class AgentTextField {
+public:
+    const std::wstring& text() const { return text_; }
+    void SetText(std::wstring text);
+    void Clear();
+    std::string Utf8() const;
+    std::size_t caret() const { return caret_; }
+    std::size_t selectionBegin() const;
+    std::size_t selectionEnd() const;
+    bool hasSelection() const;
+
+    // Editing. `Insert`/`Paste` sanitize lone surrogates; `AppendUtf16Unit` is
+    // the WM_CHAR path and caches a high surrogate until its low half arrives.
+    bool Insert(std::wstring_view utf16);
+    void SetCaret(std::size_t index);  // clamped to a code-point boundary
+    bool AppendUtf16Unit(wchar_t unit);
+    bool Backspace();
+    bool DeleteForward();
+    bool MoveLeft(bool extend);
+    bool MoveRight(bool extend);
+    bool Home(bool extend);
+    bool End(bool extend);
+    bool SelectAll();
+    std::wstring SelectedText() const;
+    bool Copy(std::wstring* out) const;
+    bool Cut(std::wstring* out);
+    bool Paste(std::wstring_view utf16);
+
+private:
+    bool DeleteSelectionInternal();
+    void ClampSelection();
+
+    std::wstring text_;
+    std::size_t caret_ = 0;
+    std::size_t anchor_ = 0;  // selection anchor; == caret_ when no selection
+    wchar_t pendingHighSurrogate_ = 0;
+};
+
 // Host (MainWindow) services the panel needs. All callbacks run on the UI
 // thread except readTextFile/requestWritePermission which may be invoked from
 // the ACP transport thread (readTextFile must therefore only touch documents
@@ -78,9 +176,12 @@ struct AgentPanelHost {
                        std::string* error)>
         applyWrite;
     // Trusted terminal execution (ProcessRunner, no shell). Empty -> deny.
+    // v1.4.1 (RAC-75 / ACP-R10-02): reports the bounded stdout+stderr tail and
+    // an exit code instead of only launching fire-and-forget, so the panel can
+    // fill AcpTerminalRequest for terminal/output + terminal/wait_for_exit.
     std::function<bool(const std::string& command,
-                       const std::vector<std::string>& arguments,
-                       const std::string& cwd, std::string* error)>
+                       const std::vector<std::string>& arguments, const std::string& cwd,
+                       std::string* output, int* exitCode, std::string* error)>
         runTerminal;
     // Live ToolchainTrustPolicy* (returned as void* to keep this header UI-only).
     std::function<void*()> trustPolicy;
@@ -89,6 +190,18 @@ struct AgentPanelHost {
     std::function<std::string()> pickExecutable;
     // Repaint request (thread-safe; the host implements it with InvalidateRect).
     std::function<void()> invalidate;
+
+    // ---- v1.4.1 (AGENT-R10-01 / BR-87) quick settings + theme --------------
+    // Persisted config.json "acp" node. Missing callbacks -> built-in defaults
+    // (nothing is persisted, the panel still works for the session).
+    std::function<npide::AcpSettings()> loadAcpSettings;
+    std::function<void(const npide::AcpSettings&)> saveAcpSettings;
+    // Local-only discovery (acp/AcpDiscovery): saved profiles are merged by the
+    // panel; an empty/shared callback simply yields "no discovered agents".
+    std::function<std::vector<npide::acp::AcpAgentProfile>()> discoverProfiles;
+    // Active ThemeManager tokens (5 built-ins + High Contrast); nullptr when
+    // the host has no theme manager -> built-in light tokens.
+    std::function<const Theme*()> theme;
 };
 
 class AgentPanel {
@@ -105,9 +218,28 @@ public:
     void setCommands(CommandController* commands);
 
     void show();
+    // v1.4.1 (BR-87): hiding the dock only hides the view. The ACP session is
+    // ended exclusively by Disconnect(), by switching Profile while connected,
+    // or by ~AgentPanel().
     void hide();
     void toggle();
     bool visible() const;
+
+    // v1.4.1 (SR-26): explicit keyboard/IME ownership. MainWindow sets this to
+    // true when the user clicks inside the card and to false when the user
+    // clicks the editor / tab bar / sidebar. `onChar`/`onKeyDown` only consume
+    // input while focused.
+    void setFocused(bool focused);
+    bool focused() const;
+
+    // WM_IME_* bridge (MainWindow routes only when visible() && focused()).
+    // `onImeComposition(text, commit)`: commit=true inserts the GCS_RESULTSTR
+    // string, false stores the GCS_COMPSTR preview shown at the caret.
+    bool onImeStartComposition();
+    bool onImeComposition(std::wstring_view text, bool commit);
+    bool onImeEndComposition();
+    // Caret rectangle of the focused field in DIP (candidate window anchor).
+    RectF imeCaretRect() const;
 
     void paint(D2DContext& context, const RectF& bounds);
     bool onMouseDown(PointF point, MouseButton button);
@@ -118,6 +250,9 @@ public:
     // v1.4.0: lead forwards WM_CHAR here for the prompt/executable fields.
     void onChar(wchar_t character);
 
+    // Current prompt text as UTF-8 (host integration + regression tests).
+    std::string promptTextUtf8() const;
+
     // ---- pure, UI-free model helpers (unit-testable) -------------------
     // Line diff for the permission card: common prefix/suffix trimmed, the
     // removed lines are red and the added lines green (bounded to maxLines).
@@ -126,6 +261,34 @@ public:
                                                        std::size_t maxLines = 40);
     // "拒绝" must be the default focus of a permission request (SB-D01/USV-10).
     static bool DefaultPermissionFocusAccepts() { return false; }
+
+    // v1.4.1 quick-settings model (BR-87).
+    static std::string PermissionModeId(AgentPermissionMode mode);
+    static AgentPermissionMode PermissionModeFromId(std::string_view id);
+    static AgentPermissionMode NextPermissionMode(AgentPermissionMode mode);
+    // Saved profiles first (trusted, user-approved), then discovered profiles
+    // that do not duplicate a saved one (same program + arguments).
+    static std::vector<AgentProfileChoice> BuildProfileChoices(
+        const npide::AcpSettings& settings,
+        const std::vector<npide::acp::AcpAgentProfile>& discovered);
+    // Upserts the current program/arguments/permission into savedProfiles and
+    // marks it active. Returns the stable profile id (never empty).
+    static std::string SaveCurrentProfile(npide::AcpSettings* settings,
+                                          std::string name, std::string program,
+                                          std::string argumentsText,
+                                          AgentPermissionMode mode);
+    static bool DeleteSavedProfile(npide::AcpSettings* settings, std::string_view id);
+    // Session-preserving visibility policy (BR-87): only Disconnect / profile
+    // switch / destruction may end the ACP session.
+    enum class SessionEvent : std::uint8_t { Show, Hide, Disconnect, SwitchProfile };
+    static bool EventEndsSession(SessionEvent event);
+    // Pure dock geometry; `quickSettingsExpanded` includes the inline popover.
+    static AgentPanelLayout ComputeLayout(const RectF& bounds, bool connected,
+                                          bool quickSettingsExpanded);
+    // v1.4.1 (RAC-75): bounds a captured terminal output to the tail of at most
+    // `limit` bytes, never leaving a truncated UTF-8 lead byte / continuation
+    // half at the front. `limit == 0` uses the 256 KB default.
+    static std::string BoundTerminalOutput(std::string output, std::size_t limit);
 
 private:
     struct Impl;

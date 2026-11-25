@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: MIT
-// v1.4.0 (SR-22 / ACP-R9-01): ACP agent conversation dock implementation.
+// v1.4.1 (AGENT-R10-01 / AGENT-R10-02 / SR-26 / BR-87 / BR-88): ACP agent
+// conversation dock implementation.
 //
 // Layout: a self-contained card docked to the right edge of the editor area.
 // No Win32 window is created: MainWindow paints the card and forwards input
-// while visible(). The ACP transport (AcpClient) runs on worker threads; every
-// mutation of the shared conversation state takes Impl::mutex and then asks the
-// host to invalidate (InvalidateRect is safe to call cross-thread).
+// while visible() (mouse/paint) or visible() && focused() (keys/char/IME).
+// The ACP transport (AcpClient) runs on worker threads; every mutation of the
+// shared conversation state takes Impl::mutex and then asks the host to
+// invalidate (InvalidateRect is safe to call cross-thread).
+//
+// v1.4.1 changes (ten-round audit AGENT-R10-01/02):
+//   * top quick-settings bar (Profile drop-down + refresh/probe + inline gear
+//     popover with permission mode / terminal / auto-discover / clear chat +
+//     save/delete preset), persisted through config.json "acp";
+//   * connected capsule separated from [断开]/[新会话]; [取消]/[停止] live in a
+//     dedicated status strip OUTSIDE messagesRect (never erased by the chat
+//     background);
+//   * ThemeManager tokens instead of the hard-coded MakePalette();
+//   * hide() only hides the view (session survives Esc / Ctrl+Shift+A);
+//   * explicit hasFocus_ + single-line edit fields with Win32 clipboard,
+//     surrogate-safe WM_CHAR/IME input and precise IDWriteTextLayout wrapping.
 #include "ui/AgentPanel.hpp"
 
 #include <windows.h>
@@ -14,7 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,61 +45,126 @@
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
 #include "ui/MainWindow.hpp"
-#include "ui/ThemeManager.hpp"
+#include "ui/ModalCard.hpp"
 
 namespace npide::ui {
 namespace {
 
+constexpr float kPadding = 12.0f;
+constexpr float kLineHeight = 18.0f;
+constexpr float kRoleLabelHeight = 16.0f;
+constexpr float kRowHeight = 24.0f;
+constexpr float kRowGap = 4.0f;
+constexpr float kStatusHeight = 20.0f;
+constexpr float kQuickPanelHeight = 58.0f;
+constexpr float kInputHeight = 32.0f;
+
+// Hover targets (kept as plain ints: the value is only a rendering hint).
+enum HoverKind : int {
+    kHoverNone = 0,
+    kHoverClose,
+    kHoverProfile,
+    kHoverRefresh,
+    kHoverSettings,
+    kHoverSaveProfile,
+    kHoverDeleteProfile,
+    kHoverAsk,
+    kHoverReadOnly,
+    kHoverTerminal,
+    kHoverAutoDiscover,
+    kHoverClearChat,
+    kHoverLaunch,
+    kHoverBrowse,
+    kHoverDisconnect,
+    kHoverNewSession,
+    kHoverCancel,
+    kHoverSend,
+    kHoverApprove,
+    kHoverReject,
+    kHoverProfileRow,  // + row index
+};
+
+bool IsHighSurrogate(wchar_t ch) { return ch >= 0xD800 && ch <= 0xDBFF; }
+bool IsLowSurrogate(wchar_t ch) { return ch >= 0xDC00 && ch <= 0xDFFF; }
+
+void AppendSanitized(std::wstring& target, std::wstring_view source) {
+    for (std::size_t index = 0; index < source.size(); ++index) {
+        const wchar_t ch = source[index];
+        if (IsHighSurrogate(ch)) {
+            if (index + 1 < source.size() && IsLowSurrogate(source[index + 1])) {
+                target.push_back(ch);
+                target.push_back(source[index + 1]);
+                ++index;
+            }
+        } else if (!IsLowSurrogate(ch)) {
+            target.push_back(ch);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- palette
 
 struct AgentPalette {
-    D2D1_COLOR_F card = ColorHex(0xF7F8FA);
-    D2D1_COLOR_F cardBorder = ColorHex(0xD5D9E0);
-    D2D1_COLOR_F header = ColorHex(0xEFE6D8);
-    D2D1_COLOR_F foreground = ColorHex(0x1F2328);
-    D2D1_COLOR_F muted = ColorHex(0x5B6472);
-    D2D1_COLOR_F accent = ColorHex(0x1D6FE8);
-    D2D1_COLOR_F accentText = ColorHex(0xFFFFFF);
-    D2D1_COLOR_F field = ColorHex(0xFFFFFF);
-    D2D1_COLOR_F fieldBorder = ColorHex(0xC9CED6);
-    D2D1_COLOR_F button = ColorHex(0xE9ECF1);
-    D2D1_COLOR_F buttonHover = ColorHex(0xDDE2EA);
-    D2D1_COLOR_F danger = ColorHex(0xC62828);
-    D2D1_COLOR_F success = ColorHex(0x1B7F3B);
-    D2D1_COLOR_F warning = ColorHex(0xA05E00);
-    D2D1_COLOR_F removedLine = ColorHex(0xC62828, 0.14f);
-    D2D1_COLOR_F addedLine = ColorHex(0x1B7F3B, 0.14f);
-    D2D1_COLOR_F codeBackground = ColorHex(0xF2F4F7);
+    D2D1_COLOR_F card{};
+    D2D1_COLOR_F cardBorder{};
+    D2D1_COLOR_F header{};
+    D2D1_COLOR_F foreground{};
+    D2D1_COLOR_F muted{};
+    D2D1_COLOR_F accent{};
+    D2D1_COLOR_F accentText{};
+    D2D1_COLOR_F field{};
+    D2D1_COLOR_F fieldBorder{};
+    D2D1_COLOR_F button{};
+    D2D1_COLOR_F buttonHover{};
+    D2D1_COLOR_F danger{};
+    D2D1_COLOR_F success{};
+    D2D1_COLOR_F warning{};
+    D2D1_COLOR_F removedLine{};
+    D2D1_COLOR_F addedLine{};
+    D2D1_COLOR_F codeBackground{};
+    D2D1_COLOR_F selection{};
+    D2D1_COLOR_F caret{};
+    D2D1_COLOR_F popup{};
+    D2D1_COLOR_F popupBorder{};
+    D2D1_COLOR_F focusRing{};
 };
 
-AgentPalette MakePalette() {
+AgentPalette MakePalette(const Theme& theme) {
     AgentPalette palette;
-    if (ThemeManager::systemUsesDarkTheme()) {
-        palette.card = ColorHex(0x20242B);
-        palette.cardBorder = ColorHex(0x3A414C);
-        palette.header = ColorHex(0x2A3039);
-        palette.foreground = ColorHex(0xE8EAED);
-        palette.muted = ColorHex(0x9AA3AF);
-        palette.accent = ColorHex(0x4C9AFF);
-        palette.field = ColorHex(0x1A1E24);
-        palette.fieldBorder = ColorHex(0x3A414C);
-        palette.button = ColorHex(0x2C323B);
-        palette.buttonHover = ColorHex(0x38404B);
-        palette.danger = ColorHex(0xF87171);
-        palette.success = ColorHex(0x4ADE80);
-        palette.warning = ColorHex(0xFBBF24);
-        palette.removedLine = ColorHex(0xF87171, 0.20f);
-        palette.addedLine = ColorHex(0x4ADE80, 0.18f);
-        palette.codeBackground = ColorHex(0x171A20);
-    }
+    palette.card = theme.surfaceRaised;
+    palette.cardBorder = theme.panelBorder;
+    palette.header = theme.panelHeaderBackground;
+    palette.foreground = theme.panelForeground;
+    palette.muted = theme.panelMutedForeground;
+    palette.accent = theme.accent;
+    palette.accentText = theme.accentForeground;
+    palette.field = theme.controlBackground;
+    palette.fieldBorder = theme.controlBorder;
+    palette.button = theme.controlHoverBackground;
+    palette.buttonHover = theme.panelHoverBackground;
+    palette.danger = theme.error;
+    palette.success = theme.badgeL1;
+    palette.warning = theme.warning;
+    palette.removedLine = theme.error;
+    palette.removedLine.a = 0.16f;
+    palette.addedLine = theme.badgeL1;
+    palette.addedLine.a = 0.16f;
+    palette.codeBackground = theme.code.editorBackground;
+    palette.selection = theme.code.selectionBackground;
+    palette.caret = theme.code.caret;
+    palette.popup = theme.popupBackground;
+    palette.popupBorder = theme.popupBorder;
+    palette.focusRing = theme.focusRing;
     return palette;
 }
+
+int HoverForRow(int kind) { return kind >= kHoverProfileRow ? kind - kHoverProfileRow : -1; }
 
 std::string TrimAscii(std::string_view text) {
     std::size_t begin = 0;
     std::size_t end = text.size();
-    while (begin < end && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' ||
-                           text[begin] == '\n')) {
+    while (begin < end &&
+           (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' || text[begin] == '\n')) {
         ++begin;
     }
     while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
@@ -115,6 +194,18 @@ std::vector<std::string> SplitArguments(std::string_view text) {
     return arguments;
 }
 
+std::string JoinArguments(const std::vector<std::string>& arguments) {
+    std::string text;
+    for (const std::string& argument : arguments) {
+        if (!text.empty()) text.push_back(' ');
+        const bool needsQuotes = argument.find(' ') != std::string::npos;
+        if (needsQuotes) text.push_back('"');
+        text += argument;
+        if (needsQuotes) text.push_back('"');
+    }
+    return text;
+}
+
 std::vector<std::string> SplitLines(std::string_view text) {
     std::vector<std::string> lines;
     std::string current;
@@ -131,74 +222,258 @@ std::vector<std::string> SplitLines(std::string_view text) {
     return lines;
 }
 
-void AppendUtf8(std::string& target, wchar_t character) {
-    if (character < 0x20 && character != '\t') return;
-    if (character > 0xFFFF) return;  // UI input is BMP; surrogate halves are ignored
-    const int required =
-        ::WideCharToMultiByte(CP_UTF8, 0, &character, 1, nullptr, 0, nullptr, nullptr);
-    if (required <= 0) return;
-    std::string encoded(static_cast<std::size_t>(required), '\0');
-    ::WideCharToMultiByte(CP_UTF8, 0, &character, 1, encoded.data(), required, nullptr, nullptr);
-    target += encoded;
-}
-
-void PopCodePoint(std::string& text) {
-    if (text.empty()) return;
-    std::size_t index = text.size() - 1;
-    while (index > 0 && (static_cast<unsigned char>(text[index]) & 0xC0) == 0x80) --index;
-    text.erase(index);
-}
-
 const char* RoleLabel(AgentMessageRole role) {
     switch (role) {
-        case AgentMessageRole::User:
-            return "你";
-        case AgentMessageRole::Agent:
-            return "Agent";
-        case AgentMessageRole::Thought:
-            return "思考";
-        case AgentMessageRole::Tool:
-            return "工具";
-        case AgentMessageRole::System:
-            return "系统";
+        case AgentMessageRole::User: return "你";
+        case AgentMessageRole::Agent: return "Agent";
+        case AgentMessageRole::Thought: return "思考";
+        case AgentMessageRole::Tool: return "工具";
+        case AgentMessageRole::System: return "系统";
     }
     return "";
 }
 
 D2D1_COLOR_F RoleColor(const AgentPalette& palette, AgentMessageRole role) {
     switch (role) {
-        case AgentMessageRole::User:
-            return palette.muted;
-        case AgentMessageRole::Agent:
-            return palette.accent;
-        case AgentMessageRole::Thought:
-            return palette.warning;
-        case AgentMessageRole::Tool:
-            return palette.success;
-        case AgentMessageRole::System:
-            return palette.danger;
+        case AgentMessageRole::User: return palette.muted;
+        case AgentMessageRole::Agent: return palette.accent;
+        case AgentMessageRole::Thought: return palette.warning;
+        case AgentMessageRole::Tool: return palette.success;
+        case AgentMessageRole::System: return palette.danger;
     }
     return palette.foreground;
 }
 
-constexpr float kPadding = 12.0f;
-constexpr float kLineHeight = 18.0f;
-constexpr float kRoleLabelHeight = 16.0f;
+D2D1_COLOR_F BadgeColor(const AgentPalette& palette, std::string_view level) {
+    if (level == "L1") return palette.success;
+    if (level == "L3") return palette.warning;
+    return palette.accent;
+}
 
-float EstimateWrappedLines(std::string_view text, float width) {
-    if (width <= 8.0f) return 1.0f;
-    const float glyph = 6.6f;
-    const int columns = std::max(8, static_cast<int>(width / glyph));
-    const std::vector<std::string> lines = SplitLines(text);
-    int wrapped = 0;
-    for (const std::string& line : lines) {
-        const int units = std::max(1, static_cast<int>(line.size()));
-        wrapped += (units + columns - 1) / columns;
+bool LooksLikeError(std::string_view status) {
+    return status.find("失败") != std::string_view::npos ||
+           status.find("错误") != std::string_view::npos ||
+           status.find("拒绝") != std::string_view::npos ||
+           status.find("无法") != std::string_view::npos;
+}
+
+// ---------------------------------------------------------------- clipboard
+
+bool ReadClipboardUtf16(HWND owner, std::wstring* out) {
+    if (out == nullptr) return false;
+    if (!::OpenClipboard(owner)) return false;
+    bool ok = false;
+    if (HANDLE handle = ::GetClipboardData(CF_UNICODETEXT); handle != nullptr) {
+        if (const wchar_t* data = static_cast<const wchar_t*>(::GlobalLock(handle))) {
+            out->assign(data);
+            ::GlobalUnlock(handle);
+            ok = true;
+        }
     }
-    return static_cast<float>(std::max(1, wrapped));
+    ::CloseClipboard();
+    return ok;
+}
+
+bool WriteClipboardUtf16(HWND owner, std::wstring_view text) {
+    if (!::OpenClipboard(owner)) return false;
+    ::EmptyClipboard();
+    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL handle = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
+    if (handle != nullptr) {
+        if (void* data = ::GlobalLock(handle)) {
+            if (!text.empty()) std::memcpy(data, text.data(), text.size() * sizeof(wchar_t));
+            static_cast<wchar_t*>(data)[text.size()] = L'\0';
+            ::GlobalUnlock(handle);
+            ok = ::SetClipboardData(CF_UNICODETEXT, handle) != nullptr;
+        }
+        if (!ok) ::GlobalFree(handle);
+    }
+    ::CloseClipboard();
+    return ok;
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------- edit field
+
+void AgentTextField::SetText(std::wstring text) {
+    text_.clear();
+    AppendSanitized(text_, text);
+    caret_ = text_.size();
+    anchor_ = caret_;
+    pendingHighSurrogate_ = 0;
+}
+
+void AgentTextField::Clear() { SetText(std::wstring()); }
+
+std::string AgentTextField::Utf8() const { return npide::Utf16ToUtf8(text_); }
+
+std::size_t AgentTextField::selectionBegin() const { return std::min(caret_, anchor_); }
+std::size_t AgentTextField::selectionEnd() const { return std::max(caret_, anchor_); }
+bool AgentTextField::hasSelection() const { return caret_ != anchor_; }
+
+bool AgentTextField::DeleteSelectionInternal() {
+    if (!hasSelection()) return false;
+    const std::size_t begin = selectionBegin();
+    const std::size_t end = selectionEnd();
+    text_.erase(begin, end - begin);
+    caret_ = begin;
+    anchor_ = begin;
+    pendingHighSurrogate_ = 0;
+    return true;
+}
+
+void AgentTextField::ClampSelection() {
+    caret_ = std::min(caret_, text_.size());
+    anchor_ = std::min(anchor_, text_.size());
+    if (caret_ > 0 && caret_ < text_.size() && IsLowSurrogate(text_[caret_]) &&
+        IsHighSurrogate(text_[caret_ - 1])) {
+        --caret_;
+    }
+    if (anchor_ > 0 && anchor_ < text_.size() && IsLowSurrogate(text_[anchor_]) &&
+        IsHighSurrogate(text_[anchor_ - 1])) {
+        --anchor_;
+    }
+}
+
+bool AgentTextField::Insert(std::wstring_view utf16) {
+    std::wstring sanitized;
+    AppendSanitized(sanitized, utf16);
+    if (sanitized.empty()) return false;
+    DeleteSelectionInternal();
+    text_.insert(caret_, sanitized);
+    caret_ += sanitized.size();
+    anchor_ = caret_;
+    pendingHighSurrogate_ = 0;
+    ClampSelection();
+    return true;
+}
+
+void AgentTextField::SetCaret(std::size_t index) {
+    caret_ = std::min(index, text_.size());
+    if (caret_ > 0 && caret_ < text_.size() && IsLowSurrogate(text_[caret_]) &&
+        IsHighSurrogate(text_[caret_ - 1])) {
+        --caret_;
+    }
+    anchor_ = caret_;
+    pendingHighSurrogate_ = 0;
+}
+
+bool AgentTextField::AppendUtf16Unit(wchar_t unit) {
+    if (IsHighSurrogate(unit)) {
+        pendingHighSurrogate_ = unit;
+        return false;
+    }
+    if (IsLowSurrogate(unit)) {
+        if (pendingHighSurrogate_ == 0) return false;  // stray low half: never split
+        const wchar_t pair[2] = {pendingHighSurrogate_, unit};
+        pendingHighSurrogate_ = 0;
+        return Insert(std::wstring_view(pair, 2));
+    }
+    pendingHighSurrogate_ = 0;
+    return Insert(std::wstring_view(&unit, 1));
+}
+
+bool AgentTextField::Backspace() {
+    pendingHighSurrogate_ = 0;
+    if (DeleteSelectionInternal()) return true;
+    if (caret_ == 0) return false;
+    std::size_t begin = caret_ - 1;
+    if (IsLowSurrogate(text_[begin]) && begin > 0 && IsHighSurrogate(text_[begin - 1])) {
+        --begin;  // delete the whole surrogate pair, never half of it
+    }
+    text_.erase(begin, caret_ - begin);
+    caret_ = begin;
+    anchor_ = begin;
+    return true;
+}
+
+bool AgentTextField::DeleteForward() {
+    pendingHighSurrogate_ = 0;
+    if (DeleteSelectionInternal()) return true;
+    if (caret_ >= text_.size()) return false;
+    std::size_t end = caret_ + 1;
+    if (IsHighSurrogate(text_[caret_]) && end < text_.size() && IsLowSurrogate(text_[end])) {
+        ++end;
+    }
+    text_.erase(caret_, end - caret_);
+    anchor_ = caret_;
+    return true;
+}
+
+bool AgentTextField::MoveLeft(bool extend) {
+    pendingHighSurrogate_ = 0;
+    if (caret_ == 0) {
+        if (!extend) anchor_ = caret_;
+        return false;
+    }
+    std::size_t target = caret_ - 1;
+    if (IsLowSurrogate(text_[target]) && target > 0 && IsHighSurrogate(text_[target - 1])) {
+        --target;
+    }
+    caret_ = target;
+    if (!extend) anchor_ = caret_;
+    return true;
+}
+
+bool AgentTextField::MoveRight(bool extend) {
+    pendingHighSurrogate_ = 0;
+    if (caret_ >= text_.size()) {
+        if (!extend) anchor_ = caret_;
+        return false;
+    }
+    std::size_t target = caret_ + 1;
+    if (IsHighSurrogate(text_[caret_]) && target < text_.size() &&
+        IsLowSurrogate(text_[target])) {
+        ++target;
+    }
+    caret_ = target;
+    if (!extend) anchor_ = caret_;
+    return true;
+}
+
+bool AgentTextField::Home(bool extend) {
+    pendingHighSurrogate_ = 0;
+    caret_ = 0;
+    if (!extend) anchor_ = caret_;
+    return true;
+}
+
+bool AgentTextField::End(bool extend) {
+    pendingHighSurrogate_ = 0;
+    caret_ = text_.size();
+    if (!extend) anchor_ = caret_;
+    return true;
+}
+
+bool AgentTextField::SelectAll() {
+    anchor_ = 0;
+    caret_ = text_.size();
+    pendingHighSurrogate_ = 0;
+    return true;
+}
+
+std::wstring AgentTextField::SelectedText() const {
+    if (!hasSelection()) return std::wstring();
+    return text_.substr(selectionBegin(), selectionEnd() - selectionBegin());
+}
+
+bool AgentTextField::Copy(std::wstring* out) const {
+    if (out == nullptr || !hasSelection()) return false;
+    *out = SelectedText();
+    return true;
+}
+
+bool AgentTextField::Cut(std::wstring* out) {
+    if (!Copy(out)) return false;
+    DeleteSelectionInternal();
+    return true;
+}
+
+bool AgentTextField::Paste(std::wstring_view utf16) {
+    return Insert(utf16);  // surrogate-safe, replaces the selection
+}
 
 // ---------------------------------------------------------------- pure model
 
@@ -244,6 +519,224 @@ std::vector<AgentDiffLine> AgentPanel::BuildDiffPreview(const std::string& oldTe
     return diff;
 }
 
+std::string AgentPanel::PermissionModeId(AgentPermissionMode mode) {
+    return mode == AgentPermissionMode::ReadOnly ? "readOnly" : "ask";
+}
+
+AgentPermissionMode AgentPanel::PermissionModeFromId(std::string_view id) {
+    if (id == "readOnly" || id == "readonly" || id == "read-only" || id == "read_only") {
+        return AgentPermissionMode::ReadOnly;
+    }
+    return AgentPermissionMode::Ask;
+}
+
+AgentPermissionMode AgentPanel::NextPermissionMode(AgentPermissionMode mode) {
+    return mode == AgentPermissionMode::Ask ? AgentPermissionMode::ReadOnly
+                                            : AgentPermissionMode::Ask;
+}
+
+std::vector<AgentProfileChoice> AgentPanel::BuildProfileChoices(
+    const npide::AcpSettings& settings,
+    const std::vector<npide::acp::AcpAgentProfile>& discovered) {
+    std::vector<AgentProfileChoice> choices;
+    const auto sameLaunch = [](std::string_view leftProgram, std::string_view leftArgs,
+                               std::string_view rightProgram, std::string_view rightArgs) {
+        return npide::path::EqualI(leftProgram, rightProgram) && leftArgs == rightArgs;
+    };
+    for (const npide::AcpProfileSettings& saved : settings.savedProfiles) {
+        if (saved.program.empty()) continue;
+        const std::string args = JoinArguments(saved.arguments);
+        bool duplicate = false;
+        for (const AgentProfileChoice& existing : choices) {
+            if (sameLaunch(existing.program, existing.argumentsText, saved.program, args)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        AgentProfileChoice choice;
+        choice.id = saved.id;
+        choice.name = saved.name.empty() ? npide::path::FileName(saved.program) : saved.name;
+        choice.program = saved.program;
+        choice.argumentsText = args;
+        choice.trustLevel = "L2";  // user-saved path: known local install
+        choice.source = "已保存预设";
+        choice.saved = true;
+        choices.push_back(std::move(choice));
+    }
+    for (const npide::acp::AcpAgentProfile& profile : discovered) {
+        if (profile.program.empty()) continue;
+        const std::string args = JoinArguments(profile.arguments);
+        bool duplicate = false;
+        for (const AgentProfileChoice& existing : choices) {
+            if (sameLaunch(existing.program, existing.argumentsText, profile.program, args)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        AgentProfileChoice choice;
+        choice.id = profile.id.empty() ? profile.program : profile.id;
+        choice.name = profile.name.empty() ? npide::path::FileName(profile.program) : profile.name;
+        choice.program = profile.program;
+        choice.argumentsText = args;
+        choice.trustLevel = profile.trustLevel.empty() ? "L2" : profile.trustLevel;
+        choice.source = profile.source;
+        choice.saved = false;
+        choices.push_back(std::move(choice));
+    }
+    return choices;
+}
+
+std::string AgentPanel::SaveCurrentProfile(npide::AcpSettings* settings, std::string name,
+                                           std::string program, std::string argumentsText,
+                                           AgentPermissionMode mode) {
+    if (settings == nullptr || program.empty()) return std::string();
+    // One entry per distinct launch command: re-saving updates it in place, so
+    // the drop-down never accumulates duplicates.
+    for (npide::AcpProfileSettings& saved : settings->savedProfiles) {
+        if (!npide::path::EqualI(saved.program, program)) continue;
+        if (JoinArguments(saved.arguments) != argumentsText) continue;
+        if (!name.empty()) saved.name = name;
+        saved.permissionMode = PermissionModeId(mode);
+        settings->activeProfileId = saved.id;
+        return saved.id;
+    }
+    std::size_t next = 1;
+    for (const npide::AcpProfileSettings& saved : settings->savedProfiles) {
+        if (saved.id.rfind("saved-", 0) != 0) continue;
+        const int number = std::atoi(saved.id.c_str() + 6);
+        if (number >= static_cast<int>(next)) next = static_cast<std::size_t>(number + 1);
+    }
+    npide::AcpProfileSettings saved;
+    saved.id = "saved-" + std::to_string(next);
+    saved.name = name.empty() ? npide::path::FileName(program) : name;
+    saved.program = program;
+    saved.arguments = SplitArguments(argumentsText);
+    saved.permissionMode = PermissionModeId(mode);
+    settings->savedProfiles.push_back(std::move(saved));
+    settings->activeProfileId = settings->savedProfiles.back().id;
+    return settings->activeProfileId;
+}
+
+bool AgentPanel::DeleteSavedProfile(npide::AcpSettings* settings, std::string_view id) {
+    if (settings == nullptr || id.empty()) return false;
+    for (auto it = settings->savedProfiles.begin(); it != settings->savedProfiles.end(); ++it) {
+        if (it->id != id) continue;
+        settings->savedProfiles.erase(it);
+        if (settings->activeProfileId == id) settings->activeProfileId.clear();
+        return true;
+    }
+    return false;
+}
+
+bool AgentPanel::EventEndsSession(SessionEvent event) {
+    switch (event) {
+        case SessionEvent::Show:
+        case SessionEvent::Hide:
+            return false;  // BR-87: Esc / Ctrl+Shift+A must keep the agent running
+        case SessionEvent::Disconnect:
+        case SessionEvent::SwitchProfile:
+            return true;
+    }
+    return true;
+}
+
+AgentPanelLayout AgentPanel::ComputeLayout(const RectF& bounds, bool connected,
+                                           bool quickSettingsExpanded) {
+    AgentPanelLayout layout;
+    if (bounds.empty()) return layout;
+    const float width = std::clamp(bounds.width() * 0.42f, 340.0f, 520.0f);
+    layout.card = RectF::FromXYWH(std::max(bounds.left, bounds.right - width - 6.0f),
+                                  bounds.top + 4.0f, width - 6.0f,
+                                  std::max(120.0f, bounds.height() - 8.0f));
+    const float innerLeft = layout.card.left + kPadding;
+    const float innerRight = layout.card.right - kPadding;
+    const float innerWidth = std::max(0.0f, innerRight - innerLeft);
+
+    layout.header = RectF::FromXYWH(innerLeft, layout.card.top + 6.0f, innerWidth, 30.0f);
+    layout.close = RectF::FromXYWH(layout.header.right - 22.0f, layout.header.top + 4.0f, 22.0f,
+                                   22.0f);
+
+    // Row 1: Profile selector + probe + quick settings + save / delete preset.
+    float y = layout.header.bottom + 4.0f;
+    float x = innerRight;
+    layout.deleteProfile = RectF::FromXYWH(x - 42.0f, y, 42.0f, kRowHeight);
+    x = layout.deleteProfile.left - kRowGap;
+    layout.saveProfile = RectF::FromXYWH(x - 52.0f, y, 52.0f, kRowHeight);
+    x = layout.saveProfile.left - kRowGap;
+    layout.settings = RectF::FromXYWH(x - 30.0f, y, 30.0f, kRowHeight);
+    x = layout.settings.left - kRowGap;
+    layout.refresh = RectF::FromXYWH(x - 46.0f, y, 46.0f, kRowHeight);
+    x = layout.refresh.left - kRowGap;
+    layout.profile = RectF::FromLTRB(innerLeft, y, std::max(innerLeft, x), y + kRowHeight);
+    y += kRowHeight + kRowGap;
+
+    // Inline quick-settings popover (row 1.5).
+    if (quickSettingsExpanded) {
+        layout.quickPanel = RectF::FromXYWH(innerLeft, y, innerWidth, kQuickPanelHeight);
+        const float panelLeft = layout.quickPanel.left + 6.0f;
+        const float panelTop = layout.quickPanel.top + 6.0f;
+        layout.permissionAsk = RectF::FromXYWH(panelLeft, panelTop, 46.0f, 20.0f);
+        layout.permissionReadOnly =
+            RectF::FromXYWH(layout.permissionAsk.right + 4.0f, panelTop, 62.0f, 20.0f);
+        layout.allowTerminal =
+            RectF::FromXYWH(layout.permissionReadOnly.right + 8.0f, panelTop,
+                            std::max(60.0f, innerRight - layout.permissionReadOnly.right - 14.0f),
+                            20.0f);
+        layout.clearChat = RectF::FromXYWH(panelLeft, panelTop + 24.0f, 84.0f, 20.0f);
+        layout.autoDiscover = RectF::FromXYWH(layout.clearChat.right + 8.0f, panelTop + 24.0f,
+                                              96.0f, 20.0f);
+        y += kQuickPanelHeight + kRowGap;
+    }
+
+    // Row 2: launch fields (not connected) or connected capsule + actions.
+    if (!connected) {
+        layout.launch = RectF::FromXYWH(innerRight - 78.0f, y, 78.0f, kRowHeight);
+        layout.browse = RectF::FromXYWH(layout.launch.left - kRowGap - 54.0f, y, 54.0f,
+                                        kRowHeight);
+        layout.program = RectF::FromLTRB(innerLeft, y, layout.browse.left - kRowGap,
+                                         y + kRowHeight);
+        y += kRowHeight + kRowGap;
+        layout.args = RectF::FromXYWH(innerLeft, y, innerWidth, kRowHeight);
+        y += kRowHeight + kRowGap;
+    } else {
+        layout.newSession = RectF::FromXYWH(innerRight - 66.0f, y, 66.0f, kRowHeight);
+        layout.disconnect = RectF::FromXYWH(layout.newSession.left - kRowGap - 52.0f, y, 52.0f,
+                                            kRowHeight);
+        layout.connectedPill = RectF::FromLTRB(innerLeft, y, layout.disconnect.left - 8.0f,
+                                               y + kRowHeight);
+        y += kRowHeight + kRowGap;
+    }
+
+    // Row 3: status/error strip. [取消]/[停止] sits in this strip, strictly
+    // above messagesRect, so the conversation background can never erase it.
+    layout.status = RectF::FromXYWH(innerLeft, y, innerWidth, kStatusHeight);
+    layout.cancel = RectF::FromXYWH(innerRight - 52.0f, y, 52.0f, kStatusHeight);
+    layout.status.right = std::max(layout.status.left, layout.cancel.left - 6.0f);
+    y += kStatusHeight + 2.0f;
+
+    // Composer pinned to the card bottom; the conversation fills the rest.
+    layout.input = RectF::FromXYWH(innerLeft, layout.card.bottom - 10.0f - kInputHeight,
+                                   std::max(0.0f, innerWidth - 64.0f), kInputHeight);
+    layout.send = RectF::FromXYWH(layout.input.right + 6.0f, layout.input.top, 58.0f,
+                                  kInputHeight);
+    layout.messages = RectF::FromLTRB(innerLeft, y, innerRight, layout.input.top - 6.0f);
+    return layout;
+}
+
+std::string AgentPanel::BoundTerminalOutput(std::string output, std::size_t limit) {
+    const std::size_t cap = limit == 0 ? 256u * 1024u : limit;
+    if (output.size() <= cap) return output;
+    std::size_t start = output.size() - cap;
+    // Never start in the middle of a UTF-8 sequence: skip continuation bytes so
+    // the tail is always valid text (the agent may print CJK log lines).
+    while (start < output.size() && (static_cast<unsigned char>(output[start]) & 0xC0) == 0x80) {
+        ++start;
+    }
+    return output.substr(start);
+}
+
 // ---------------------------------------------------------------- implementation
 
 struct AgentPanel::Impl {
@@ -252,6 +745,7 @@ struct AgentPanel::Impl {
     CommandController* commands = nullptr;
     FontManager* fonts = nullptr;
     bool visible = false;
+    bool hasFocus = false;
 
     std::shared_ptr<npide::acp::AcpClient> client;
     std::thread connectThread;
@@ -261,17 +755,27 @@ struct AgentPanel::Impl {
     std::atomic<bool> promptInFlight{false};
     std::atomic<bool> shuttingDown{false};
 
-    std::string agentProgram;
-    std::string agentArguments;
-    std::string promptText;
+    AgentTextField promptField;
+    AgentTextField programField;
+    AgentTextField argsField;
     int focusedField = 0;  // 0 prompt, 1 executable, 2 arguments
-    std::string statusMessage = "输入 ACP Agent 可执行文件后启动会话";
+    std::wstring imeComposition;
+
+    npide::AcpSettings acpSettings;
+    std::vector<npide::acp::AcpAgentProfile> discovered;
+    std::vector<AgentProfileChoice> choices;
+    bool settingsLoaded = false;
+    bool profileMenuOpen = false;
+    bool quickSettingsExpanded = false;
+    int selectedProfile = -1;
+    std::atomic<bool> allowTerminalEnabled{true};
+    std::atomic<int> permissionMode{0};  // AgentPermissionMode as int
 
     mutable std::mutex mutex;
+    std::string statusMessage = "选择或输入 ACP Agent 可执行文件后启动会话";
     std::vector<AgentMessageModel> messages;
     float scrollOffset = 0.0f;
     float contentHeight = 0.0f;
-    float viewportHeight = 0.0f;
     bool scrollToBottom = false;
 
     // fs/write_text_file permission card.
@@ -284,22 +788,13 @@ struct AgentPanel::Impl {
     std::condition_variable permissionCv;
 
     // Geometry (computed by paint, consumed by hit testing).
-    RectF cardRect{};
-    RectF headerRect{};
-    RectF closeRect{};
-    RectF launchRect{};
-    RectF browseRect{};
-    RectF programRect{};
-    RectF argsRect{};
-    RectF disconnectRect{};
-    RectF messagesRect{};
-    RectF inputRect{};
-    RectF sendRect{};
-    RectF cancelRect{};
+    AgentPanelLayout layout;
+    std::vector<RectF> profileRowRects;
     RectF permissionRect{};
     RectF approveRect{};
     RectF rejectRect{};
-    int hoverKind = 0;
+    RectF caretRect{};
+    int hoverKind = kHoverNone;
 
     ~Impl() {
         shuttingDown.store(true);
@@ -311,9 +806,22 @@ struct AgentPanel::Impl {
                 permissionCv.notify_all();
             }
         }
-        if (client) client->stop();
+        std::shared_ptr<npide::acp::AcpClient> active;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            active = std::move(client);
+        }
+        if (active) active->stop();
         if (connectThread.joinable()) connectThread.join();
         if (promptThread.joinable()) promptThread.join();
+    }
+
+    const Theme& ActiveTheme() const {
+        if (host.theme) {
+            if (const Theme* theme = host.theme()) return *theme;
+        }
+        static const Theme fallback = ThemeManager::MakeNotepadLightTheme();
+        return fallback;
     }
 
     void Invalidate() {
@@ -322,6 +830,102 @@ struct AgentPanel::Impl {
         } else if (owner != nullptr && owner->hwnd() != nullptr) {
             ::InvalidateRect(owner->hwnd(), nullptr, FALSE);
         }
+    }
+
+    std::shared_ptr<npide::acp::AcpClient> ClientCopy() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return client;
+    }
+
+    bool Connected() {
+        if (ready.load()) return true;
+        const std::shared_ptr<npide::acp::AcpClient> active = ClientCopy();
+        return active != nullptr && active->running();
+    }
+
+    std::string SessionId() {
+        const std::shared_ptr<npide::acp::AcpClient> active = ClientCopy();
+        return active != nullptr ? active->sessionId() : std::string();
+    }
+
+    HWND OwnerWindow() const {
+        return owner != nullptr ? owner->hwnd() : nullptr;
+    }
+
+    // ---- settings -----------------------------------------------------
+
+    void ApplySettingsMirrors() {
+        allowTerminalEnabled.store(acpSettings.allowTerminal);
+        permissionMode.store(static_cast<int>(AgentPanel::PermissionModeFromId(
+            acpSettings.permissionMode)));
+    }
+
+    void PersistSettings() {
+        if (host.saveAcpSettings) host.saveAcpSettings(acpSettings);
+    }
+
+    void RestoreSettings() {
+        acpSettings = host.loadAcpSettings ? host.loadAcpSettings() : npide::AcpSettings{};
+        ApplySettingsMirrors();
+        settingsLoaded = true;
+    }
+
+    void RefreshChoices() {
+        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered);
+        selectedProfile = -1;
+        if (!acpSettings.activeProfileId.empty()) {
+            for (std::size_t index = 0; index < choices.size(); ++index) {
+                if (choices[index].id == acpSettings.activeProfileId) {
+                    selectedProfile = static_cast<int>(index);
+                    break;
+                }
+            }
+        }
+        if (selectedProfile >= 0 && programField.text().empty()) {
+            programField.SetText(npide::Utf8ToWide(choices[static_cast<std::size_t>(selectedProfile)].program));
+            argsField.SetText(npide::Utf8ToWide(choices[static_cast<std::size_t>(selectedProfile)].argumentsText));
+        }
+    }
+
+    void RefreshProfiles() {
+        discovered = host.discoverProfiles ? host.discoverProfiles()
+                                           : std::vector<npide::acp::AcpAgentProfile>{};
+        RefreshChoices();
+        Invalidate();
+    }
+
+    AgentPermissionMode CurrentPermissionMode() const {
+        return static_cast<AgentPermissionMode>(permissionMode.load());
+    }
+
+    void SetPermissionMode(AgentPermissionMode mode) {
+        permissionMode.store(static_cast<int>(mode));
+        acpSettings.permissionMode = AgentPanel::PermissionModeId(mode);
+        if (selectedProfile >= 0 && choices[static_cast<std::size_t>(selectedProfile)].saved) {
+            const std::string id = choices[static_cast<std::size_t>(selectedProfile)].id;
+            for (npide::AcpProfileSettings& saved : acpSettings.savedProfiles) {
+                if (saved.id == id) saved.permissionMode = acpSettings.permissionMode;
+            }
+        }
+        PersistSettings();
+        SetStatus(mode == AgentPermissionMode::ReadOnly ? "权限模式：只读分析（自动拒绝写入）"
+                                                        : "权限模式：逐次审批");
+        Invalidate();
+    }
+
+    void SetAllowTerminal(bool allowed) {
+        allowTerminalEnabled.store(allowed);
+        acpSettings.allowTerminal = allowed;
+        PersistSettings();
+        SetStatus(allowed ? "允许 Agent 在本工作区执行终端命令" : "已关闭 Agent 终端许可");
+        Invalidate();
+    }
+
+    void SetAutoDiscover(bool enabled) {
+        acpSettings.autoDiscover = enabled;
+        PersistSettings();
+        if (enabled) RefreshProfiles();
+        Invalidate();
     }
 
     // ---- conversation state -------------------------------------------
@@ -373,6 +977,16 @@ struct AgentPanel::Impl {
         Invalidate();
     }
 
+    void ClearConversation() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            messages.clear();
+            scrollOffset = 0.0f;
+            scrollToBottom = false;
+        }
+        SetStatus("对话已清空（会话保持连接）");
+    }
+
     // ---- ACP callbacks ------------------------------------------------
 
     npide::acp::AcpPermissionDecision RequestWritePermission(
@@ -388,9 +1002,8 @@ struct AgentPanel::Impl {
         }
         Invalidate();
         std::unique_lock<std::mutex> lock(mutex);
-        permissionCv.wait_for(lock, std::chrono::minutes(10), [this]() {
-            return permissionDecided || shuttingDown.load();
-        });
+        permissionCv.wait_for(lock, std::chrono::minutes(10),
+                              [this]() { return permissionDecided || shuttingDown.load(); });
         npide::acp::AcpPermissionDecision decision =
             permissionDecided ? permissionDecision : npide::acp::AcpPermissionDecision{};
         permissionVisible = false;
@@ -402,8 +1015,7 @@ struct AgentPanel::Impl {
 
     void HandleSessionUpdate(const nlohmann::json& params) {
         const nlohmann::json update =
-            params.contains("update") && params["update"].is_object() ? params["update"]
-                                                                       : params;
+            params.contains("update") && params["update"].is_object() ? params["update"] : params;
         const std::string kind =
             update.contains("sessionUpdate") && update["sessionUpdate"].is_string()
                 ? update["sessionUpdate"].get<std::string>()
@@ -411,8 +1023,7 @@ struct AgentPanel::Impl {
         if (kind == "agent_message_chunk" || kind == "agent_thought_chunk") {
             std::string text;
             if (update.contains("content") && update["content"].is_object() &&
-                update["content"].contains("text") &&
-                update["content"]["text"].is_string()) {
+                update["content"].contains("text") && update["content"]["text"].is_string()) {
                 text = update["content"]["text"].get<std::string>();
             }
             AppendStream(kind == "agent_thought_chunk" ? AgentMessageRole::Thought
@@ -430,16 +1041,19 @@ struct AgentPanel::Impl {
         if (kind == "tool_call_update") {
             const std::string toolCallId = update.value("toolCallId", "");
             const std::string status = update.value("status", "");
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
-                if (it->role != AgentMessageRole::Tool) continue;
-                if (!toolCallId.empty() && it->toolCallId != toolCallId) continue;
-                if (!status.empty()) it->toolStatus = status;
-                if (update.contains("title") && update["title"].is_string()) {
-                    it->toolTitle = update["title"].get<std::string>();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+                    if (it->role != AgentMessageRole::Tool) continue;
+                    if (!toolCallId.empty() && it->toolCallId != toolCallId) continue;
+                    if (!status.empty()) it->toolStatus = status;
+                    if (update.contains("title") && update["title"].is_string()) {
+                        it->toolTitle = update["title"].get<std::string>();
+                    }
+                    break;
                 }
-                break;
             }
+            Invalidate();  // AGENT-R10-01: tool_call_update must repaint immediately
         }
     }
 
@@ -453,15 +1067,50 @@ struct AgentPanel::Impl {
             return host.readTextFile(path, error);
         };
         callbacks.requestWritePermission = [this](const npide::acp::AcpWriteRequest& request) {
+            // ReadOnly analysis mode: never even show the approval card.
+            if (static_cast<AgentPermissionMode>(permissionMode.load()) ==
+                AgentPermissionMode::ReadOnly) {
+                npide::acp::AcpPermissionDecision denied;
+                denied.approved = false;
+                denied.error = "当前为只读分析模式，已拒绝 Agent 的写入请求";
+                AddMessage(AgentMessageRole::System, denied.error);
+                return denied;
+            }
             return RequestWritePermission(request);
         };
-        callbacks.createTerminal = [this](const npide::acp::AcpTerminalRequest& request,
+        callbacks.createTerminal = [this](npide::acp::AcpTerminalRequest& request,
                                           std::string* error) {
+            if (!allowTerminalEnabled.load()) {
+                if (error != nullptr) *error = "终端许可已关闭（Agent 快捷设置）";
+                return false;
+            }
             if (!host.runTerminal) {
                 if (error != nullptr) *error = "terminal execution is not enabled";
                 return false;
             }
-            return host.runTerminal(request.command, request.arguments, request.cwd, error);
+            std::string output;
+            int exitCode = 0;
+            if (!host.runTerminal(request.command, request.arguments, request.cwd, &output,
+                                  &exitCode, error)) {
+                return false;
+            }
+            // RAC-75 / ACP-R10-02: report the captured tail + exit status back
+            // so terminal/output and terminal/wait_for_exit are not empty.
+            request.output = AgentPanel::BoundTerminalOutput(
+                std::move(output), request.outputByteLimit);
+            request.exitCode = exitCode;
+            request.exited = true;
+            request.timedOut = false;
+            return true;
+        };
+        // RAC-75: terminal/kill. The host runner is synchronous (ProcessRunner
+        // run() returns only after the process exited or timed out), so there is
+        // no live terminal left to hard-kill; fail closed and say so.
+        callbacks.killTerminal = [this](const std::string& terminalId) {
+            AddMessage(AgentMessageRole::System,
+                       "terminal/kill：同步执行的终端进程已结束，无可终止句柄 (" + terminalId +
+                           ")");
+            return false;
         };
         callbacks.onSessionUpdate = [this](const nlohmann::json& update) {
             HandleSessionUpdate(update);
@@ -474,7 +1123,11 @@ struct AgentPanel::Impl {
             connecting.store(false);
             promptInFlight.store(false);
             CloseStreamingMessages();
-            SetStatus(cancelled ? "Agent 已取消" 
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                client.reset();  // the process is gone: allow a clean relaunch
+            }
+            SetStatus(cancelled ? "Agent 已取消"
                                 : ("Agent 已退出 (code " + std::to_string(exitCode) + ")"));
         };
         return callbacks;
@@ -483,28 +1136,65 @@ struct AgentPanel::Impl {
     // ---- session lifecycle -------------------------------------------
 
     void StopSession() {
-        if (client) client->stop();
+        std::shared_ptr<npide::acp::AcpClient> active;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            active = std::move(client);
+        }
+        if (active) active->stop();
         if (connectThread.joinable()) connectThread.join();
         if (promptThread.joinable()) promptThread.join();
-        client.reset();
         connecting.store(false);
         ready.store(false);
         promptInFlight.store(false);
         CloseStreamingMessages();
     }
 
+    void FailLaunch(const std::shared_ptr<npide::acp::AcpClient>& failed, const std::string& what,
+                    const std::string& error) {
+        failed->stop();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (client == failed) client.reset();  // AGENT-R10-01: allow retry
+        }
+        connecting.store(false);
+        ready.store(false);
+        SetStatus(what + ": " + error);
+        AddMessage(AgentMessageRole::System, what + ": " + error);
+    }
+
+    // ACP-R10-01: an executable the trust policy cannot classify as L1/L2 (or a
+    // manually typed/browsed path) needs one explicit human confirmation; only
+    // then is it forwarded as `manuallyApproved` to AcpClient.
+    bool ConfirmUntrustedLaunch(const std::string& program, const std::string& reason) {
+        if (owner == nullptr || owner->hwnd() == nullptr) return true;
+        ModalCardSpec spec;
+        spec.title = "启动未受信 ACP Agent？";
+        spec.lines.push_back(ModalLine{"程序: " + program, ModalLineStyle::Mono});
+        spec.lines.push_back(ModalLine{
+            reason.empty() ? "该可执行文件未被自动信任（L3），仅在确认来源可信后继续。"
+                           : reason,
+            ModalLineStyle::Error});
+        spec.lines.push_back(ModalLine{"确认后本次启动将以「手工批准」标记传给信任策略。",
+                                       ModalLineStyle::Muted});
+        spec.buttons.push_back(ModalButton{0, "取消", false, true, true});
+        spec.buttons.push_back(ModalButton{1, "仍然启动", true, false, false});
+        spec.footerHint = "默认焦点在「取消」；Esc 取消。";
+        return ModalCard::show(owner->hwnd(), spec) == 1;
+    }
+
     void Launch() {
-        if (client != nullptr || connecting.load()) return;
-        std::string program = TrimAscii(agentProgram);
+        if (ClientCopy() != nullptr || connecting.load()) return;
+        std::string program = TrimAscii(programField.Utf8());
         if (program.empty() && host.pickExecutable) program = host.pickExecutable();
         if (program.empty()) {
             SetStatus("请选择或输入 ACP Agent 可执行文件（如 Claude Code 的 ACP 入口）");
             return;
         }
-        agentProgram = program;
+        programField.SetText(npide::Utf8ToWide(program));
         npide::acp::AcpClientOptions options;
         options.program = program;
-        options.arguments = SplitArguments(agentArguments);
+        options.arguments = SplitArguments(TrimAscii(argsField.Utf8()));
         const std::string workspace = host.workspaceRoot ? host.workspaceRoot() : std::string();
         options.workingDirectory = workspace;
         options.workspaceRoot = workspace;
@@ -513,38 +1203,55 @@ struct AgentPanel::Impl {
                              : nullptr;
         options.initializeTimeoutMs = 20'000;
         options.requestTimeoutMs = 30'000;
+        options.permissionMode = acpSettings.permissionMode;
+        // L3 / manual paths: one explicit human confirmation before launch.
+        bool requireApproval =
+            selectedProfile >= 0 && static_cast<std::size_t>(selectedProfile) < choices.size() &&
+            choices[static_cast<std::size_t>(selectedProfile)].trustLevel == "L3";
+        std::string approvalReason;
+        if (options.trustPolicy != nullptr) {
+            const npide::TrustVerdict verdict =
+                options.trustPolicy->classify(npide::path::PathFromUtf8(program));
+            if (!verdict.executionAllowed) {
+                requireApproval = true;
+                approvalReason = verdict.reason;
+            }
+        } else {
+            requireApproval = true;  // no policy: fail closed, ask the user
+        }
+        options.manuallyApproved = false;
+        if (requireApproval) {
+            if (!ConfirmUntrustedLaunch(program, approvalReason)) {
+                SetStatus("已取消启动（未受信 Agent 未获手工批准）");
+                return;
+            }
+            options.manuallyApproved = true;
+        }
 
         auto newClient = std::make_shared<npide::acp::AcpClient>();
         newClient->setCallbacks(BuildCallbacks());
-        client = newClient;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            client = newClient;
+        }
         connecting.store(true);
         ready.store(false);
         SetStatus("正在启动并握手 ACP Agent…");
         AddMessage(AgentMessageRole::System, "启动 Agent: " + program);
-        // Joining a finished connect thread before reuse keeps the thread object
-        // clean; connect never overlaps because client != nullptr gates launch.
+        focusedField = 0;
         if (connectThread.joinable()) connectThread.join();
         connectThread = std::thread([this, newClient, options]() {
             std::string error;
             if (!newClient->start(options, &error)) {
-                connecting.store(false);
-                SetStatus("启动失败: " + error);
-                AddMessage(AgentMessageRole::System, "启动失败: " + error);
-                client.reset();
+                FailLaunch(newClient, "启动失败", error);
                 return;
             }
             if (!newClient->initialize(&error)) {
-                newClient->stop();
-                connecting.store(false);
-                SetStatus("initialize 失败: " + error);
-                AddMessage(AgentMessageRole::System, "initialize 失败: " + error);
+                FailLaunch(newClient, "initialize 失败", error);
                 return;
             }
             if (!newClient->newSession(&error)) {
-                newClient->stop();
-                connecting.store(false);
-                SetStatus("session/new 失败: " + error);
-                AddMessage(AgentMessageRole::System, "session/new 失败: " + error);
+                FailLaunch(newClient, "session/new 失败", error);
                 return;
             }
             connecting.store(false);
@@ -554,31 +1261,55 @@ struct AgentPanel::Impl {
         });
     }
 
-    void Disconnect() {
-        CloseStreamingMessages();
-        StopSession();
-        SetStatus("已断开 ACP Agent");
-        AddMessage(AgentMessageRole::System, "已断开 ACP Agent");
+    void NewSession() {
+        const std::shared_ptr<npide::acp::AcpClient> active = ClientCopy();
+        if (active == nullptr || !ready.load() || promptInFlight.load()) {
+            SetStatus("当前无法新建会话（Agent 未就绪或正在回复）");
+            return;
+        }
+        ready.store(false);
+        connecting.store(true);
+        SetStatus("正在新建 ACP 会话…");
+        if (connectThread.joinable()) connectThread.join();
+        connectThread = std::thread([this, active]() {
+            std::string error;
+            if (!active->newSession(&error)) {
+                FailLaunch(active, "新建会话失败", error);
+                return;
+            }
+            connecting.store(false);
+            ready.store(true);
+            SetStatus("已连接会话 " + active->sessionId());
+            AddMessage(AgentMessageRole::System, "已新建 ACP 会话");
+        });
     }
 
-    void SendPrompt() {
-        if (!ready.load() || promptInFlight.load() || client == nullptr) return;
-        std::string text;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            text = TrimAscii(promptText);
-            promptText.clear();
+    void DisconnectInternal(bool announce) {
+        CloseStreamingMessages();
+        StopSession();
+        focusedField = 0;
+        if (announce) {
+            SetStatus("已断开 ACP Agent");
+            AddMessage(AgentMessageRole::System, "已断开 ACP Agent");
         }
+    }
+
+    void Disconnect() { DisconnectInternal(true); }
+
+    void SendPrompt() {
+        const std::shared_ptr<npide::acp::AcpClient> active = ClientCopy();
+        if (!ready.load() || promptInFlight.load() || active == nullptr) return;
+        const std::string text = TrimAscii(promptField.Utf8());
         if (text.empty()) return;
+        promptField.Clear();
         focusedField = 0;
         AddMessage(AgentMessageRole::User, text);
         promptInFlight.store(true);
         SetStatus("等待 Agent 回复…");
         if (promptThread.joinable()) promptThread.join();
-        auto activeClient = client;
-        promptThread = std::thread([this, activeClient, text]() {
+        promptThread = std::thread([this, active, text]() {
             std::string error;
-            const bool ok = activeClient->prompt(text, &error);
+            const bool ok = active->prompt(text, &error);
             promptInFlight.store(false);
             CloseStreamingMessages();
             if (!ok) {
@@ -591,9 +1322,10 @@ struct AgentPanel::Impl {
     }
 
     void CancelPrompt() {
-        if (client && promptInFlight.load()) {
+        const std::shared_ptr<npide::acp::AcpClient> active = ClientCopy();
+        if (active != nullptr && promptInFlight.load()) {
             std::string error;
-            if (!client->cancelPrompt(&error)) SetStatus("取消失败: " + error);
+            if (!active->cancelPrompt(&error)) SetStatus("取消失败: " + error);
             return;
         }
         Disconnect();
@@ -627,64 +1359,184 @@ struct AgentPanel::Impl {
         Invalidate();
     }
 
-    // ---- layout -------------------------------------------------------
+    // ---- quick settings actions --------------------------------------
 
-    void Layout(const RectF& bounds) {
-        const float width = std::clamp(bounds.width() * 0.42f, 340.0f, 520.0f);
-        cardRect = RectF::FromXYWH(std::max(bounds.left, bounds.right - width - 6.0f),
-                                   bounds.top + 4.0f, width - 6.0f,
-                                   std::max(120.0f, bounds.height() - 8.0f));
-        headerRect = RectF::FromXYWH(cardRect.left + kPadding, cardRect.top + 6.0f,
-                                     cardRect.width() - kPadding * 2.0f, 30.0f);
-        const float closeSize = 22.0f;
-        closeRect = RectF::FromXYWH(headerRect.right - closeSize, headerRect.top + 4.0f,
-                                    closeSize, closeSize);
-        float y = headerRect.bottom + 6.0f;
-        launchRect = RectF::FromXYWH(cardRect.left + kPadding, y, 96.0f, 26.0f);
-        disconnectRect = RectF::FromXYWH(launchRect.right + 8.0f, y, 84.0f, 26.0f);
-        browseRect = RectF::FromXYWH(cardRect.right - kPadding - 64.0f, y, 64.0f, 26.0f);
-        programRect = RectF::FromXYWH(launchRect.right + 8.0f, y,
-                                      cardRect.right - kPadding - 72.0f - launchRect.right - 8.0f,
-                                      26.0f);
-        y += 32.0f;
-        argsRect = RectF::FromXYWH(cardRect.left + kPadding, y, cardRect.width() - kPadding * 2.0f,
-                                   26.0f);
-        y += 32.0f;
-        const float inputHeight = 32.0f;
-        inputRect = RectF::FromXYWH(cardRect.left + kPadding, cardRect.bottom - 10.0f - inputHeight,
-                                    cardRect.width() - kPadding * 2.0f - 64.0f, inputHeight);
-        sendRect = RectF::FromXYWH(inputRect.right + 6.0f, inputRect.top, 58.0f, inputHeight);
-        cancelRect = RectF::FromXYWH(cardRect.right - kPadding - 88.0f, inputRect.top - 32.0f,
-                                     88.0f, 26.0f);
-        // v1.4.0 (UI-R9-02): reserve the status row (18 DIP) between the connection
-        // fields and the conversation list.
-        const float messagesTop = y + 22.0f;
-        const float messagesBottom = inputRect.top - 6.0f;
-        messagesRect = RectF::FromLTRB(cardRect.left + kPadding, messagesTop,
-                                       cardRect.right - kPadding, messagesBottom);
-        viewportHeight = std::max(0.0f, messagesRect.height());
-
-        // Permission dialog floats above the message area.
-        const float cardWidth = std::min(messagesRect.width() - 8.0f, 460.0f);
-        const float visibleDiffLines =
-            std::min<float>(static_cast<float>(pendingDiff.size()), 9.0f);
-        const float permissionHeight = 44.0f + visibleDiffLines * kLineHeight + 42.0f;
-        permissionRect = RectF::FromXYWH(messagesRect.center().x - cardWidth * 0.5f,
-                                         std::min(messagesRect.bottom - permissionHeight,
-                                                  messagesRect.top + 20.0f),
-                                         cardWidth, permissionHeight);
-        approveRect = RectF::FromXYWH(permissionRect.right - kPadding - 132.0f,
-                                      permissionRect.bottom - 36.0f, 132.0f, 28.0f);
-        rejectRect = RectF::FromXYWH(approveRect.left - 6.0f - 96.0f,
-                                     permissionRect.bottom - 36.0f, 96.0f, 28.0f);
+    void SelectProfile(int index) {
+        if (index < 0 || static_cast<std::size_t>(index) >= choices.size()) return;
+        if (Connected() || connecting.load()) {
+            if (AgentPanel::EventEndsSession(AgentPanel::SessionEvent::SwitchProfile)) {
+                DisconnectInternal(false);
+                AddMessage(AgentMessageRole::System, "切换 Agent Profile：原会话已结束");
+            }
+        }
+        const AgentProfileChoice& choice = choices[static_cast<std::size_t>(index)];
+        programField.SetText(npide::Utf8ToWide(choice.program));
+        argsField.SetText(npide::Utf8ToWide(choice.argumentsText));
+        selectedProfile = index;
+        acpSettings.activeProfileId = choice.id;
+        if (choice.saved) {
+            for (const npide::AcpProfileSettings& saved : acpSettings.savedProfiles) {
+                if (saved.id != choice.id) continue;
+                acpSettings.permissionMode = saved.permissionMode;
+                ApplySettingsMirrors();
+                break;
+            }
+        }
+        PersistSettings();
+        profileMenuOpen = false;
+        SetStatus("已选择 Profile: " + choice.name);
+        Invalidate();
     }
 
-    float MessageHeight(const AgentMessageModel& message, float width) const {
-        if (message.role == AgentMessageRole::Tool) {
-            return 46.0f;
+    void SaveCurrentAsProfile() {
+        const std::string program = TrimAscii(programField.Utf8());
+        if (program.empty()) {
+            SetStatus("请先选择/输入 Agent 可执行文件，再保存为预设");
+            return;
         }
-        return kRoleLabelHeight + 6.0f +
-               EstimateWrappedLines(message.text, width - 8.0f) * kLineHeight + 8.0f;
+        const std::string arguments = TrimAscii(argsField.Utf8());
+        const std::string id = AgentPanel::SaveCurrentProfile(
+            &acpSettings, npide::path::FileName(program), program, arguments,
+            CurrentPermissionMode());
+        PersistSettings();
+        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered);
+        selectedProfile = -1;
+        for (std::size_t index = 0; index < choices.size(); ++index) {
+            if (choices[index].id == id) {
+                selectedProfile = static_cast<int>(index);
+                break;
+            }
+        }
+        SetStatus("已保存当前配置为预设（config.json acp.savedProfiles）");
+    }
+
+    void DeleteSelectedProfile() {
+        if (selectedProfile < 0 || static_cast<std::size_t>(selectedProfile) >= choices.size() ||
+            !choices[static_cast<std::size_t>(selectedProfile)].saved) {
+            SetStatus("当前没有可删除的自存预设（自动探测项不可删除）");
+            return;
+        }
+        const std::string id = choices[static_cast<std::size_t>(selectedProfile)].id;
+        AgentPanel::DeleteSavedProfile(&acpSettings, id);
+        PersistSettings();
+        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered);
+        selectedProfile = -1;
+        SetStatus("已删除预设");
+        Invalidate();
+    }
+
+    // ---- layout helpers ----------------------------------------------
+
+    float MessageHeight(const AgentMessageModel& message, float width) const {
+        if (message.role == AgentMessageRole::Tool) return 46.0f;
+        float textHeight = 0.0f;
+        if (fonts != nullptr && !message.text.empty()) {
+            textHeight = fonts->measureHeight(npide::Utf8ToWide(message.text), fonts->ui(),
+                                              std::max(20.0f, width), true);
+        }
+        if (textHeight <= 0.0f) textHeight = kLineHeight;  // empty / failed layout
+        return kRoleLabelHeight + 6.0f + textHeight + 8.0f;
+    }
+
+    RectF TextArea(const RectF& rect) const { return rect.inset(7.0f, 0.0f); }
+
+    void DrawField(D2DContext& context, const RectF& rect, AgentTextField& field,
+                   const char* placeholder, const AgentPalette& palette, bool keyboardFocus) {
+        const RectF area = TextArea(rect);
+        context.fillRoundedRect(rect, 5.0f, palette.field);
+        context.strokeRoundedRect(rect, 5.0f,
+                                  keyboardFocus ? palette.accent : palette.fieldBorder,
+                                  keyboardFocus ? 1.6f : 1.0f);
+        if (fonts == nullptr || area.empty()) return;
+        IDWriteTextFormat* format = fonts->uiSmall();
+        const std::wstring& text = field.text();
+        if (text.empty()) {
+            context.drawTextEllipsis(std::string_view(placeholder), format, area, palette.muted,
+                                     DWRITE_TEXT_ALIGNMENT_LEADING,
+                                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (keyboardFocus) {
+                const RectF caret =
+                    RectF::FromXYWH(area.left, area.top + 4.0f, 1.5f,
+                                    std::max(2.0f, area.height() - 8.0f));
+                context.fillRect(caret, palette.caret);
+                caretRect = caret;
+            }
+            return;
+        }
+        const float caretX = fonts->measureWidth(
+            std::wstring_view(text).substr(0, field.caret()), format);
+        float scroll = 0.0f;
+        if (keyboardFocus) {
+            const float limit = std::max(10.0f, area.width() - 2.0f);
+            if (caretX > limit) scroll = caretX - limit;
+        }
+        context.pushClip(area);
+        if (field.hasSelection()) {
+            const float beginX = fonts->measureWidth(
+                std::wstring_view(text).substr(0, field.selectionBegin()), format);
+            const float endX = fonts->measureWidth(
+                std::wstring_view(text).substr(0, field.selectionEnd()), format);
+            const RectF selection =
+                RectF::FromLTRB(area.left + beginX - scroll, area.top + 3.0f,
+                                area.left + endX - scroll, area.bottom - 3.0f)
+                    .intersect(area);
+            if (!selection.empty()) context.fillRect(selection, palette.selection);
+        }
+        context.drawText(
+            std::wstring_view(text), format,
+            RectF::FromLTRB(area.left - scroll, area.top, area.left - scroll + 1.0e6f,
+                            area.bottom),
+            palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        if (keyboardFocus) {
+            const float x = area.left + caretX - scroll;
+            if (x >= area.left - 1.0f && x <= area.right + 1.0f) {
+                const RectF caret =
+                    RectF::FromXYWH(x, area.top + 4.0f, 1.5f,
+                                    std::max(2.0f, area.height() - 8.0f));
+                context.fillRect(caret, palette.caret);
+                caretRect = caret;
+                if (!imeComposition.empty()) {
+                    context.drawText(
+                        std::wstring_view(imeComposition), format,
+                        RectF::FromLTRB(x, area.top, area.right, area.bottom), palette.accent,
+                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                        true);
+                    const float endX =
+                        std::min(area.right,
+                                 x + fonts->measureWidth(std::wstring_view(imeComposition), format));
+                    context.drawLine(PointF{x, area.bottom - 3.0f},
+                                     PointF{std::max(x + 1.0f, endX), area.bottom - 3.0f},
+                                     palette.accent, 1.0f);
+                }
+            }
+        }
+        context.popClip();
+    }
+
+    void PlaceCaret(AgentTextField& field, const RectF& rect, float pointX) {
+        if (fonts == nullptr) {
+            field.End(false);
+            return;
+        }
+        IDWriteTextFormat* format = fonts->uiSmall();
+        const RectF area = TextArea(rect);
+        const std::wstring& text = field.text();
+        const float target = std::max(0.0f, pointX - area.left);
+        // Binary search the UTF-16 position whose prefix is closest to the click.
+        std::size_t low = 0;
+        std::size_t high = text.size();
+        while (low < high) {
+            const std::size_t middle = (low + high + 1) / 2;
+            const float width = fonts->measureWidth(
+                std::wstring_view(text).substr(0, middle), format);
+            if (width <= target) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        field.SetCaret(low);
     }
 };
 
@@ -694,7 +1546,10 @@ AgentPanel::AgentPanel(MainWindow* owner) : impl_(std::make_shared<Impl>()) {
     impl_->owner = owner;
 }
 
-AgentPanel::~AgentPanel() { impl_->shuttingDown.store(true); }
+AgentPanel::~AgentPanel() {
+    impl_->shuttingDown.store(true);
+    impl_->StopSession();  // AGENT-R10-01: destruction is the only silent stop
+}
 
 void AgentPanel::bindHost(AgentPanelHost host, FontManager* fonts) {
     impl_->host = std::move(host);
@@ -704,22 +1559,23 @@ void AgentPanel::bindHost(AgentPanelHost host, FontManager* fonts) {
 void AgentPanel::setCommands(CommandController* commands) { impl_->commands = commands; }
 
 void AgentPanel::show() {
-    impl_->visible = true;
-    impl_->Invalidate();
+    Impl& impl = *impl_;
+    impl.visible = true;
+    if (!impl.settingsLoaded) impl.RestoreSettings();
+    if (impl.choices.empty() && impl.host.discoverProfiles) impl.RefreshProfiles();
+    impl.Invalidate();
 }
 
 void AgentPanel::hide() {
-    impl_->visible = false;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->permissionVisible) {
-            impl_->permissionDecided = true;
-            impl_->permissionDecision = npide::acp::AcpPermissionDecision{};
-            impl_->permissionCv.notify_all();
-        }
-    }
-    impl_->StopSession();
-    impl_->Invalidate();
+    Impl& impl = *impl_;
+    if (!impl.visible) return;
+    impl.visible = false;
+    impl.hasFocus = false;
+    impl.profileMenuOpen = false;
+    impl.imeComposition.clear();
+    // BR-87: hiding is a pure view operation; the ACP session is preserved.
+    if (EventEndsSession(AgentPanel::SessionEvent::Hide)) impl.StopSession();
+    impl.Invalidate();
 }
 
 void AgentPanel::toggle() {
@@ -732,19 +1588,117 @@ void AgentPanel::toggle() {
 
 bool AgentPanel::visible() const { return impl_->visible; }
 
+void AgentPanel::setFocused(bool focused) {
+    if (impl_->hasFocus == focused) return;
+    impl_->hasFocus = focused;
+    if (!focused) {
+        impl_->imeComposition.clear();
+        impl_->profileMenuOpen = false;
+    }
+    impl_->Invalidate();
+}
+
+bool AgentPanel::focused() const { return impl_->hasFocus; }
+
+bool AgentPanel::onImeStartComposition() {
+    Impl& impl = *impl_;
+    if (!impl.visible || !impl.hasFocus) return false;
+    impl.imeComposition.clear();
+    impl.Invalidate();
+    return true;
+}
+
+bool AgentPanel::onImeComposition(std::wstring_view text, bool commit) {
+    Impl& impl = *impl_;
+    if (!impl.visible || !impl.hasFocus) return false;
+    if (commit) {
+        if (!text.empty()) {
+            AgentTextField& field =
+                impl.focusedField == 1   ? impl.programField
+                : impl.focusedField == 2 ? impl.argsField
+                                         : impl.promptField;
+            field.Insert(text);  // UTF-16 -> UTF-8 happens as one whole conversion
+        }
+        impl.imeComposition.clear();
+    } else {
+        impl.imeComposition.assign(text);
+    }
+    impl.Invalidate();
+    return true;
+}
+
+bool AgentPanel::onImeEndComposition() {
+    Impl& impl = *impl_;
+    if (!impl.visible || !impl.hasFocus) return false;
+    impl.imeComposition.clear();
+    impl.Invalidate();
+    return true;
+}
+
+RectF AgentPanel::imeCaretRect() const { return impl_->caretRect; }
+
+std::string AgentPanel::promptTextUtf8() const { return impl_->promptField.Utf8(); }
+
+// ---------------------------------------------------------------- painting
+
 void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
     if (!impl_->visible || impl_->fonts == nullptr || bounds.empty()) return;
     Impl& impl = *impl_;
-    impl.Layout(bounds);
-    const AgentPalette palette = MakePalette();
     FontManager& fonts = *impl.fonts;
 
-    context.fillRoundedRect(impl.cardRect, 10.0f, palette.card);
-    context.strokeRoundedRect(impl.cardRect.inset(0.5f), 10.0f, palette.cardBorder, 1.0f);
-    context.pushClip(impl.cardRect);
+    const bool connected = impl.Connected();
+    const AgentPanelLayout layout =
+        AgentPanel::ComputeLayout(bounds, connected, impl.quickSettingsExpanded);
+    impl.layout = layout;
+    impl.caretRect = RectF{};
+    const AgentPalette palette = MakePalette(impl.ActiveTheme());
+    const Theme& theme = impl.ActiveTheme();
+
+    context.fillRoundedRect(layout.card, 10.0f, palette.card);
+    context.strokeRoundedRect(layout.card.inset(0.5f), 10.0f, palette.cardBorder, 1.0f);
+    context.pushClip(layout.card);
+
+    const auto drawButton = [&](const RectF& rect, std::string_view label, int kind,
+                                bool primary, bool enabled) {
+        if (rect.empty()) return;
+        const bool hovered = impl.hoverKind == kind;
+        if (hovered && enabled) {
+            context.strokeRoundedRect(rect.inset(-1.5f), 6.0f, palette.focusRing, 1.6f);
+        }
+        context.fillRoundedRect(rect, 5.0f,
+                                primary ? (enabled ? palette.accent : palette.button)
+                                        : (hovered && enabled ? palette.buttonHover
+                                                             : palette.button));
+        context.drawTextEllipsis(label, fonts.uiSmall(), rect.inset(3.0f, 0.0f),
+                                 primary && enabled ? palette.accentText
+                                                    : (enabled ? palette.foreground
+                                                               : palette.muted),
+                                 DWRITE_TEXT_ALIGNMENT_CENTER,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    };
+    const auto drawToggle = [&](const RectF& rect, std::string_view label, bool checked,
+                                int kind) {
+        const bool hovered = impl.hoverKind == kind;
+        context.fillRoundedRect(rect, 5.0f, hovered ? palette.buttonHover : palette.button);
+        const RectF box = RectF::FromXYWH(rect.left + 6.0f, rect.center().y - 6.0f, 12.0f, 12.0f);
+        context.strokeRoundedRect(box, 3.0f, checked ? palette.accent : palette.fieldBorder, 1.2f);
+        if (checked) context.fillRoundedRect(box.inset(2.5f), 2.0f, palette.accent);
+        context.drawTextEllipsis(label, fonts.uiSmall(),
+                                 RectF::FromLTRB(box.right + 6.0f, rect.top, rect.right - 4.0f,
+                                                 rect.bottom),
+                                 palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    };
+    const auto drawBadge = [&](const RectF& rect, std::string_view level) {
+        if (rect.empty()) return;
+        context.fillRoundedRect(rect, 3.0f, BadgeColor(palette, level));
+        context.drawTextEllipsis(level, fonts.uiSmall(), rect, palette.accentText,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    };
 
     // ---- header ----
-    context.drawText("Agent 助手", fonts.uiBold(), impl.headerRect, palette.foreground,
+    context.drawText("Agent 助手", fonts.uiBold(), layout.header, palette.foreground,
                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
                      true);
     {
@@ -754,65 +1708,88 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
                 impl.commands->shortcutText(Command::ToggleAgentPanel);
             if (!shortcut.empty()) hint = npide::Utf16ToUtf8(shortcut);
         }
-        const RectF hintRect = RectF::FromLTRB(impl.headerRect.left + 102.0f,
-                                               impl.headerRect.top,
-                                               impl.closeRect.left - 6.0f,
-                                               impl.headerRect.bottom);
+        const RectF hintRect =
+            RectF::FromLTRB(layout.header.left + 102.0f, layout.header.top,
+                            layout.close.left - 6.0f, layout.header.bottom);
         context.drawText(hint, fonts.uiSmall(), hintRect, palette.muted,
                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                          false, true);
     }
-    // close "x"
-    context.fillRoundedRect(impl.closeRect, 5.0f,
-                            impl.hoverKind == 1 ? palette.buttonHover : palette.button);
-    context.drawText("\xC3\x97", fonts.ui(), impl.closeRect, palette.foreground,
+    context.fillRoundedRect(layout.close, 5.0f,
+                            impl.hoverKind == kHoverClose ? palette.buttonHover : palette.button);
+    context.drawText("\xC3\x97", fonts.ui(), layout.close, palette.foreground,
                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
                      true);
 
-    // ---- connection row ----
-    const bool connected = impl.ready.load() || (impl.client != nullptr &&
-                                                  !impl.connecting.load() &&
-                                                  !impl.ready.load() && impl.client->running());
-    const auto drawButton = [&](const RectF& rect, std::string_view label, bool primary,
-                                bool hovered, bool focused) {
-        if (focused) context.strokeRoundedRect(rect.inset(-1.5f), 6.0f, palette.accent, 2.0f);
-        context.fillRoundedRect(rect, 5.0f,
-                                primary ? palette.accent
-                                        : (hovered ? palette.buttonHover : palette.button));
-        context.drawText(label, fonts.uiSmall(), rect,
-                         primary ? palette.accentText : palette.foreground,
-                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                         false, true);
-    };
-    if (!connected) {
-        drawButton(impl.launchRect, impl.connecting.load() ? "连接中…" : "启动 Agent", true,
-                   impl.hoverKind == 2, false);
-        context.fillRoundedRect(impl.programRect, 5.0f, palette.field);
-        context.strokeRoundedRect(impl.programRect, 5.0f,
-                                  impl.focusedField == 1 ? palette.accent : palette.fieldBorder,
-                                  impl.focusedField == 1 ? 1.6f : 1.0f);
-        context.drawTextEllipsis(
-            impl.agentProgram.empty() ? std::string_view("Agent 可执行文件路径…")
-                                      : std::string_view(impl.agentProgram),
-            fonts.uiSmall(), impl.programRect.inset(6.0f, 0.0f), palette.foreground,
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        drawButton(impl.browseRect, "浏览…", false, impl.hoverKind == 3, false);
-        context.fillRoundedRect(impl.argsRect, 5.0f, palette.field);
-        context.strokeRoundedRect(impl.argsRect, 5.0f,
-                                  impl.focusedField == 2 ? palette.accent : palette.fieldBorder,
-                                  impl.focusedField == 2 ? 1.6f : 1.0f);
-        context.drawTextEllipsis(
-            impl.agentArguments.empty() ? std::string_view("启动参数（可选，ACP 入口参数）…")
-                                        : std::string_view(impl.agentArguments),
-            fonts.uiSmall(), impl.argsRect.inset(6.0f, 0.0f), palette.foreground,
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    } else {
-        context.drawTextEllipsis("会话: " + impl.client->sessionId(), fonts.uiSmall(),
-                                 impl.programRect, palette.success,
-                                 DWRITE_TEXT_ALIGNMENT_LEADING,
-                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        drawButton(impl.disconnectRect, "断开", false, impl.hoverKind == 2, false);
+    // ---- row 1: profile quick-settings bar ----
+    {
+        std::string label = "Profile: ";
+        if (impl.selectedProfile >= 0 &&
+            static_cast<std::size_t>(impl.selectedProfile) < impl.choices.size()) {
+            label += impl.choices[static_cast<std::size_t>(impl.selectedProfile)].name;
+        } else {
+            const std::string program = TrimAscii(impl.programField.Utf8());
+            label += program.empty() ? "自动探测（未选择）" : npide::path::FileName(program);
+        }
+        label += "  ▼";
+        drawButton(layout.profile, label, kHoverProfile, false, true);
+        drawButton(layout.refresh, "↻ 探测", kHoverRefresh, false, true);
+        drawButton(layout.settings, "⚙", kHoverSettings, false, true);
+        drawButton(layout.saveProfile, "＋预设", kHoverSaveProfile, false, true);
+        const bool canDelete =
+            impl.selectedProfile >= 0 &&
+            static_cast<std::size_t>(impl.selectedProfile) < impl.choices.size() &&
+            impl.choices[static_cast<std::size_t>(impl.selectedProfile)].saved;
+        drawButton(layout.deleteProfile, "删除", kHoverDeleteProfile, false, canDelete);
     }
+
+    // ---- inline quick-settings popover ----
+    if (impl.quickSettingsExpanded && !layout.quickPanel.empty()) {
+        context.fillRoundedRect(layout.quickPanel, 6.0f, palette.header);
+        context.strokeRoundedRect(layout.quickPanel, 6.0f, palette.cardBorder, 1.0f);
+        const AgentPermissionMode mode = impl.CurrentPermissionMode();
+        drawButton(layout.permissionAsk, "逐次审批",
+                   kHoverAsk, mode == AgentPermissionMode::Ask, true);
+        drawButton(layout.permissionReadOnly, "只读分析",
+                   kHoverReadOnly, mode == AgentPermissionMode::ReadOnly, true);
+        drawToggle(layout.allowTerminal, "允许终端", impl.allowTerminalEnabled.load(),
+                   kHoverTerminal);
+        drawButton(layout.clearChat, "清空对话", kHoverClearChat, false, true);
+        drawToggle(layout.autoDiscover, "自动探测", impl.acpSettings.autoDiscover,
+                   kHoverAutoDiscover);
+    }
+
+    // ---- row 2: launch fields / connected capsule ----
+    if (!connected) {
+        impl.DrawField(context, layout.program, impl.programField,
+                       "Agent 可执行文件路径…", palette, impl.hasFocus && impl.focusedField == 1);
+        drawButton(layout.browse, "浏览…", kHoverBrowse, false, true);
+        drawButton(layout.launch, impl.connecting.load() ? "连接中…" : "启动 Agent",
+                   kHoverLaunch, true, true);
+        impl.DrawField(context, layout.args, impl.argsField,
+                       "启动参数（可选，ACP 入口参数）…", palette,
+                       impl.hasFocus && impl.focusedField == 2);
+    } else {
+        const std::string sessionId = impl.SessionId();
+        std::string capsule = "● 已连接 ";
+        if (impl.selectedProfile >= 0 &&
+            static_cast<std::size_t>(impl.selectedProfile) < impl.choices.size()) {
+            capsule += impl.choices[static_cast<std::size_t>(impl.selectedProfile)].name;
+        } else {
+            capsule += "ACP Agent";
+        }
+        capsule += " · " + (sessionId.empty() ? std::string("(session)") : sessionId);
+        context.fillRoundedRect(layout.connectedPill, 12.0f,
+                                ColorHex(0x1B7F3B, theme.dark ? 0.20f : 0.10f));
+        context.strokeRoundedRect(layout.connectedPill, 12.0f, palette.success, 1.0f);
+        context.drawTextEllipsis(capsule, fonts.uiSmall(), layout.connectedPill.inset(10.0f, 0.0f),
+                                 palette.success, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        drawButton(layout.disconnect, "断开", kHoverDisconnect, false, true);
+        drawButton(layout.newSession, "新会话", kHoverNewSession, false, true);
+    }
+
+    // ---- row 3: status/error strip + stop/cancel (outside messagesRect) ----
     {
         std::string status;
         bool promptBusy = false;
@@ -821,21 +1798,18 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
             status = impl.statusMessage;
             promptBusy = impl.promptInFlight.load();
         }
-        // v1.4.0 (UI-R9-02): the status line used to be painted *inside* argsRect,
-        // so it overlapped the "启动参数" input. Layout reserves a 18 DIP row below
-        // the input row for it (messagesRect starts after that row).
-        const RectF statusRect = RectF::FromXYWH(impl.argsRect.left, impl.argsRect.bottom + 2.0f,
-                                                 impl.argsRect.width(), 18.0f);
-        context.drawTextEllipsis(status, fonts.uiSmall(), statusRect, palette.muted,
+        const bool busy = promptBusy || impl.connecting.load();
+        const bool error = LooksLikeError(status);
+        context.drawTextEllipsis(status, fonts.uiSmall(), layout.status,
+                                 error ? palette.danger : palette.muted,
                                  DWRITE_TEXT_ALIGNMENT_LEADING,
                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        if (promptBusy || impl.connecting.load()) {
-            drawButton(impl.cancelRect, promptBusy ? "取消" : "停止", false,
-                       impl.hoverKind == 5, false);
+        if (busy) {
+            drawButton(layout.cancel, promptBusy ? "取消" : "停止", kHoverCancel, false, true);
         }
     }
 
-    // ---- conversation ----
+    // ---- conversation (precise IDWriteTextLayout heights) ----
     std::vector<AgentMessageModel> messages;
     bool permissionVisible = false;
     std::vector<AgentDiffLine> diff;
@@ -849,37 +1823,43 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
         focusApprove = impl.permissionFocusApprove;
         pendingPath = impl.pendingWrite.path;
     }
+    std::vector<float> heights;
+    heights.reserve(messages.size());
     float contentHeight = 0.0f;
-    const float messageWidth = impl.messagesRect.width() - 8.0f;
+    const float messageWidth = std::max(20.0f, layout.messages.width() - 8.0f);
     for (const AgentMessageModel& message : messages) {
-        contentHeight += impl.MessageHeight(message, messageWidth);
+        const float height = impl.MessageHeight(message, messageWidth);
+        heights.push_back(height);
+        contentHeight += height;
     }
     impl.contentHeight = contentHeight;
-    const float maxScroll = std::max(0.0f, contentHeight - impl.messagesRect.height());
+    const float maxScroll = std::max(0.0f, contentHeight - layout.messages.height());
     if (impl.scrollToBottom) {
         impl.scrollOffset = maxScroll;
         impl.scrollToBottom = false;
     }
     impl.scrollOffset = std::clamp(impl.scrollOffset, 0.0f, maxScroll);
 
-    context.fillRoundedRect(impl.messagesRect, 8.0f, palette.codeBackground);
-    context.pushClip(impl.messagesRect);
-    float y = impl.messagesRect.top + 6.0f - impl.scrollOffset;
-    for (const AgentMessageModel& message : messages) {
-        const float height = impl.MessageHeight(message, messageWidth);
-        const RectF entry = RectF::FromXYWH(impl.messagesRect.left + 4.0f, y,
-                                            messageWidth, height);
-        if (entry.bottom >= impl.messagesRect.top && entry.top <= impl.messagesRect.bottom) {
+    context.fillRoundedRect(layout.messages, 8.0f, palette.codeBackground);
+    context.pushClip(layout.messages);
+    float y = layout.messages.top + 6.0f - impl.scrollOffset;
+    for (std::size_t index = 0; index < messages.size(); ++index) {
+        const AgentMessageModel& message = messages[index];
+        const float height = heights[index];
+        const RectF entry = RectF::FromXYWH(layout.messages.left + 4.0f, y, messageWidth,
+                                            height);
+        if (entry.bottom >= layout.messages.top && entry.top <= layout.messages.bottom) {
             const D2D1_COLOR_F roleColor = RoleColor(palette, message.role);
             if (message.role == AgentMessageRole::Tool) {
                 context.fillRoundedRect(entry, 6.0f, palette.card);
                 context.strokeRoundedRect(entry, 6.0f, palette.cardBorder, 1.0f);
-                context.drawTextEllipsis(message.toolTitle.empty() ? "工具调用"
-                                                                   : message.toolTitle,
-                                          fonts.uiSmall(),
-                                          entry.inset(8.0f, 3.0f).inset(0.0f, 0.0f, 120.0f, 0.0f),
-                                          palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                context.drawTextEllipsis(
+                    message.toolTitle.empty() ? std::string_view("工具调用")
+                                              : std::string_view(message.toolTitle),
+                    fonts.uiSmall(),
+                    entry.inset(8.0f, 3.0f).inset(0.0f, 0.0f, 120.0f, 0.0f),
+                    palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 context.drawText(message.toolStatus, fonts.uiSmall(),
                                  RectF::FromLTRB(entry.right - 112.0f, entry.top,
                                                  entry.right - 8.0f, entry.bottom),
@@ -904,45 +1884,48 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
     }
     if (messages.empty()) {
         context.drawText("尚无对话。选择受信 ACP Agent 并发送第一条提示。", fonts.uiSmall(),
-                         impl.messagesRect.inset(12.0f), palette.muted,
+                         layout.messages.inset(12.0f), palette.muted,
                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true,
                          true);
     }
     context.popClip();
 
-    // ---- input row ----
-    context.fillRoundedRect(impl.inputRect, 6.0f, palette.field);
-    context.strokeRoundedRect(impl.inputRect, 6.0f,
-                              impl.focusedField == 0 ? palette.accent : palette.fieldBorder,
-                              impl.focusedField == 0 ? 1.6f : 1.0f);
-    {
-        std::string text;
-        {
-            std::lock_guard<std::mutex> lock(impl.mutex);
-            text = impl.promptText;
-        }
-        context.drawTextEllipsis(text.empty() ? std::string_view("向 Agent 发送提示…")
-                                              : std::string_view(text),
-                                 fonts.ui(), impl.inputRect.inset(8.0f, 0.0f),
-                                 palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    // ---- composer ----
+    if (connected) {
+        impl.DrawField(context, layout.input, impl.promptField, "向 Agent 发送提示…", palette,
+                       impl.hasFocus && impl.focusedField == 0);
+    } else {
+        impl.DrawField(context, layout.input, impl.promptField,
+                       "启动 Agent 后可发送提示…", palette,
+                       impl.hasFocus && impl.focusedField == 0);
     }
-    drawButton(impl.sendRect, "发送", true, impl.hoverKind == 4, false);
+    drawButton(layout.send, "发送", kHoverSend, connected, connected);
 
-    // ---- permission card ----
+    // ---- permission card (overlay above the conversation) ----
     if (permissionVisible) {
-        context.fillRect(impl.messagesRect, ColorHex(0x000000, 0.20f));
+        const float cardWidth = std::min(layout.messages.width() - 8.0f, 460.0f);
+        const float visibleDiff =
+            std::min<float>(static_cast<float>(diff.size()), 9.0f);
+        const float permissionHeight = 44.0f + visibleDiff * kLineHeight + 44.0f;
+        impl.permissionRect =
+            RectF::FromXYWH(layout.messages.center().x - cardWidth * 0.5f,
+                            std::min(layout.messages.bottom - permissionHeight,
+                                     layout.messages.top + 20.0f),
+                            cardWidth, permissionHeight);
+        impl.approveRect = RectF::FromXYWH(impl.permissionRect.right - kPadding - 132.0f,
+                                           impl.permissionRect.bottom - 36.0f, 132.0f, 28.0f);
+        impl.rejectRect = RectF::FromXYWH(impl.approveRect.left - 6.0f - 96.0f,
+                                          impl.permissionRect.bottom - 36.0f, 96.0f, 28.0f);
+        context.fillRect(layout.messages, ColorHex(0x000000, 0.20f));
         context.fillRoundedRect(impl.permissionRect, 8.0f, palette.card);
         context.strokeRoundedRect(impl.permissionRect, 8.0f, palette.warning, 1.6f);
-        context.drawTextEllipsis("权限请求: Agent 要写入 " +
-                                     npide::path::FileName(pendingPath),
-                                 fonts.uiBold(),
-                                 RectF::FromLTRB(impl.permissionRect.left + kPadding,
-                                                 impl.permissionRect.top + 4.0f,
-                                                 impl.permissionRect.right - kPadding,
-                                                 impl.permissionRect.top + 26.0f),
-                                 palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        context.drawTextEllipsis(
+            "权限请求: Agent 要写入 " + npide::path::FileName(pendingPath), fonts.uiBold(),
+            RectF::FromLTRB(impl.permissionRect.left + kPadding, impl.permissionRect.top + 4.0f,
+                            impl.permissionRect.right - kPadding,
+                            impl.permissionRect.top + 26.0f),
+            palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         float diffY = impl.permissionRect.top + 30.0f;
         const float diffBottom = impl.rejectRect.top - 6.0f;
         context.pushClip(RectF::FromLTRB(impl.permissionRect.left + kPadding, diffY,
@@ -971,10 +1954,63 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
             diffY += kLineHeight;
         }
         context.popClip();
-        drawButton(impl.rejectRect, "取消 (默认)", false, impl.hoverKind == 7,
-                   !focusApprove);
-        drawButton(impl.approveRect, "批准并单步应用", true, impl.hoverKind == 6,
-                   focusApprove);
+        drawButton(impl.rejectRect, "取消 (默认)", kHoverReject, false, true);
+        drawButton(impl.approveRect, "批准并单步应用", kHoverApprove, true, true);
+    }
+
+    // ---- profile drop-down overlay (drawn last, opaque) ----
+    impl.profileRowRects.clear();
+    if (impl.profileMenuOpen) {
+        const float rowHeight = 22.0f;
+        const std::size_t maxRows = std::min<std::size_t>(impl.choices.size(), 8);
+        const float menuHeight =
+            maxRows == 0 ? rowHeight + 4.0f : static_cast<float>(maxRows) * rowHeight + 4.0f;
+        RectF menu = RectF::FromXYWH(layout.profile.left, layout.profile.bottom + 2.0f,
+                                     layout.profile.width() + 46.0f + 30.0f + 52.0f + 42.0f +
+                                         4.0f * kRowGap,
+                                     menuHeight);
+        if (menu.right > layout.card.right - 4.0f) {
+            menu.right = layout.card.right - 4.0f;
+            menu.left = std::max(layout.card.left + 4.0f, menu.right - 260.0f);
+        }
+        if (menu.bottom > layout.card.bottom - 4.0f) {
+            menu.top = std::max(layout.card.top + 4.0f, menu.bottom - menuHeight);
+            menu.bottom = std::min(layout.card.bottom - 4.0f, menu.top + menuHeight);
+        }
+        context.fillRoundedRect(menu, 6.0f, palette.popup);
+        context.strokeRoundedRect(menu, 6.0f, palette.popupBorder, 1.0f);
+        if (impl.choices.empty()) {
+            context.drawTextEllipsis("未发现 Agent。点击「↻ 探测」重新扫描，或手动填写路径。",
+                                     fonts.uiSmall(), menu.inset(8.0f, 0.0f), palette.muted,
+                                     DWRITE_TEXT_ALIGNMENT_LEADING,
+                                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        } else {
+            for (std::size_t index = 0; index < maxRows; ++index) {
+                const RectF row = RectF::FromXYWH(menu.left + 2.0f,
+                                                  menu.top + 2.0f +
+                                                      static_cast<float>(index) * rowHeight,
+                                                  menu.width() - 4.0f, rowHeight);
+                impl.profileRowRects.push_back(row);
+                const bool hovered = HoverForRow(impl.hoverKind) == static_cast<int>(index);
+                if (hovered) context.fillRoundedRect(row, 4.0f, palette.buttonHover);
+                const AgentProfileChoice& choice = impl.choices[index];
+                const std::string source = "[" + choice.trustLevel + "] " + choice.name;
+                context.drawTextEllipsis(source, fonts.uiSmall(),
+                                         row.inset(6.0f, 0.0f).inset(0.0f, 0.0f, 76.0f, 0.0f),
+                                         palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                const std::string detail =
+                    choice.saved ? std::string("已保存") : choice.source;
+                context.drawTextEllipsis(detail, fonts.uiSmall(),
+                                         RectF::FromLTRB(row.right - 74.0f, row.top,
+                                                         row.right - 6.0f, row.bottom),
+                                         palette.muted, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                drawBadge(RectF::FromXYWH(row.right - 112.0f, row.center().y - 8.0f, 30.0f,
+                                          16.0f),
+                          choice.trustLevel);
+            }
+        }
     }
 
     context.popClip();
@@ -984,30 +2020,63 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
 
 bool AgentPanel::onMouseMove(PointF point) {
     Impl& impl = *impl_;
-    if (!impl.cardRect.contains(point)) {
-        if (impl.hoverKind != 0) {
-            impl.hoverKind = 0;
+    if (!impl.visible) return false;
+    if (!impl.layout.card.contains(point)) {
+        if (impl.hoverKind != kHoverNone) {
+            impl.hoverKind = kHoverNone;
             return true;
         }
         return false;
     }
-    int kind = 0;
-    if (impl.permissionVisible) {
-        if (impl.approveRect.contains(point)) kind = 6;
-        else if (impl.rejectRect.contains(point)) kind = 7;
-    } else if (impl.closeRect.contains(point)) {
-        kind = 1;
-    } else if (impl.ready.load() && impl.disconnectRect.contains(point)) {
-        kind = 2;
-    } else if (!impl.ready.load() && impl.launchRect.contains(point)) {
-        kind = 2;
-    } else if (!impl.ready.load() && impl.browseRect.contains(point)) {
-        kind = 3;
-    } else if (impl.sendRect.contains(point)) {
-        kind = 4;
-    } else if (impl.cancelRect.contains(point) &&
-               (impl.promptInFlight.load() || impl.connecting.load())) {
-        kind = 5;
+    int kind = kHoverNone;
+    if (impl.profileMenuOpen) {
+        for (std::size_t index = 0; index < impl.profileRowRects.size(); ++index) {
+            if (impl.profileRowRects[index].contains(point)) {
+                kind = kHoverProfileRow + static_cast<int>(index);
+                break;
+            }
+        }
+    } else if (impl.permissionVisible) {
+        if (impl.approveRect.contains(point)) {
+            kind = kHoverApprove;
+        } else if (impl.rejectRect.contains(point)) {
+            kind = kHoverReject;
+        }
+    } else {
+        const AgentPanelLayout& layout = impl.layout;
+        if (layout.close.contains(point)) {
+            kind = kHoverClose;
+        } else if (layout.profile.contains(point)) {
+            kind = kHoverProfile;
+        } else if (layout.refresh.contains(point)) {
+            kind = kHoverRefresh;
+        } else if (layout.settings.contains(point)) {
+            kind = kHoverSettings;
+        } else if (layout.saveProfile.contains(point)) {
+            kind = kHoverSaveProfile;
+        } else if (layout.deleteProfile.contains(point)) {
+            kind = kHoverDeleteProfile;
+        } else if (!layout.quickPanel.empty() && layout.quickPanel.contains(point)) {
+            if (layout.permissionAsk.contains(point)) kind = kHoverAsk;
+            else if (layout.permissionReadOnly.contains(point)) kind = kHoverReadOnly;
+            else if (layout.allowTerminal.contains(point)) kind = kHoverTerminal;
+            else if (layout.clearChat.contains(point)) kind = kHoverClearChat;
+            else if (layout.autoDiscover.contains(point)) kind = kHoverAutoDiscover;
+        } else if (impl.Connected()) {
+            if (layout.disconnect.contains(point)) kind = kHoverDisconnect;
+            else if (layout.newSession.contains(point)) kind = kHoverNewSession;
+        } else {
+            if (layout.launch.contains(point)) kind = kHoverLaunch;
+            else if (layout.browse.contains(point)) kind = kHoverBrowse;
+        }
+        if (kind == kHoverNone) {
+            if (layout.cancel.contains(point) &&
+                (impl.promptInFlight.load() || impl.connecting.load())) {
+                kind = kHoverCancel;
+            } else if (layout.send.contains(point)) {
+                kind = kHoverSend;
+            }
+        }
     }
     if (kind != impl.hoverKind) {
         impl.hoverKind = kind;
@@ -1018,70 +2087,134 @@ bool AgentPanel::onMouseMove(PointF point) {
 
 bool AgentPanel::onMouseDown(PointF point, MouseButton button) {
     Impl& impl = *impl_;
-    if (!impl.visible || !impl.cardRect.contains(point)) return false;
+    if (!impl.visible || !impl.layout.card.contains(point)) return false;
+    // Clicking anywhere inside the dock takes keyboard/IME ownership (SR-26).
+    impl.hasFocus = true;
     if (button != MouseButton::Left) return true;  // swallow right/middle over the card
+    if (impl.profileMenuOpen) {
+        for (std::size_t index = 0; index < impl.profileRowRects.size(); ++index) {
+            if (impl.profileRowRects[index].contains(point)) {
+                impl.SelectProfile(static_cast<int>(index));
+                impl.Invalidate();
+                return true;
+            }
+        }
+        impl.profileMenuOpen = false;
+        impl.Invalidate();
+        return true;
+    }
     if (impl.permissionVisible) {
         if (impl.approveRect.contains(point)) {
             impl.DecidePermission(true);
-            return true;
-        }
-        if (impl.rejectRect.contains(point)) {
+        } else if (impl.rejectRect.contains(point)) {
             impl.DecidePermission(false);
-            return true;
         }
         return true;  // modal while a permission request is pending
     }
-    if (impl.closeRect.contains(point)) {
+    const AgentPanelLayout& layout = impl.layout;
+    if (layout.close.contains(point)) {
         hide();
         return true;
     }
-    if (!impl.ready.load() && impl.launchRect.contains(point)) {
-        impl.Launch();
+    if (layout.profile.contains(point)) {
+        impl.profileMenuOpen = !impl.profileMenuOpen;
+        if (impl.profileMenuOpen && impl.choices.empty() && impl.host.discoverProfiles) {
+            impl.RefreshProfiles();
+        }
+        impl.Invalidate();
         return true;
     }
-    if (!impl.ready.load() && impl.browseRect.contains(point)) {
-        if (impl.host.pickExecutable) {
-            const std::string picked = impl.host.pickExecutable();
-            if (!picked.empty()) impl.agentProgram = picked;
-            impl.Invalidate();
+    if (layout.refresh.contains(point)) {
+        impl.RefreshProfiles();
+        impl.SetStatus("已重新探测本机 ACP Agent");
+        return true;
+    }
+    if (layout.settings.contains(point)) {
+        impl.quickSettingsExpanded = !impl.quickSettingsExpanded;
+        impl.Invalidate();
+        return true;
+    }
+    if (layout.saveProfile.contains(point)) {
+        impl.SaveCurrentAsProfile();
+        impl.Invalidate();
+        return true;
+    }
+    if (layout.deleteProfile.contains(point)) {
+        impl.DeleteSelectedProfile();
+        return true;
+    }
+    if (!layout.quickPanel.empty() && layout.quickPanel.contains(point)) {
+        if (layout.permissionAsk.contains(point)) {
+            impl.SetPermissionMode(AgentPermissionMode::Ask);
+        } else if (layout.permissionReadOnly.contains(point)) {
+            impl.SetPermissionMode(AgentPermissionMode::ReadOnly);
+        } else if (layout.allowTerminal.contains(point)) {
+            impl.SetAllowTerminal(!impl.allowTerminalEnabled.load());
+        } else if (layout.clearChat.contains(point)) {
+            impl.ClearConversation();
+        } else if (layout.autoDiscover.contains(point)) {
+            impl.SetAutoDiscover(!impl.acpSettings.autoDiscover);
         }
         return true;
     }
-    if (impl.ready.load() && impl.disconnectRect.contains(point)) {
-        impl.Disconnect();
-        return true;
+    if (impl.Connected()) {
+        if (layout.disconnect.contains(point)) {
+            impl.Disconnect();
+            return true;
+        }
+        if (layout.newSession.contains(point)) {
+            impl.NewSession();
+            return true;
+        }
+    } else {
+        if (layout.launch.contains(point)) {
+            impl.Launch();
+            return true;
+        }
+        if (layout.browse.contains(point)) {
+            if (impl.host.pickExecutable) {
+                const std::string picked = impl.host.pickExecutable();
+                if (!picked.empty()) impl.programField.SetText(npide::Utf8ToWide(picked));
+                impl.Invalidate();
+            }
+            return true;
+        }
+        if (layout.program.contains(point)) {
+            impl.focusedField = 1;
+            impl.PlaceCaret(impl.programField, layout.program, point.x);
+            impl.Invalidate();
+            return true;
+        }
+        if (layout.args.contains(point)) {
+            impl.focusedField = 2;
+            impl.PlaceCaret(impl.argsField, layout.args, point.x);
+            impl.Invalidate();
+            return true;
+        }
     }
     if ((impl.promptInFlight.load() || impl.connecting.load()) &&
-        impl.cancelRect.contains(point)) {
+        layout.cancel.contains(point)) {
         impl.CancelPrompt();
         return true;
     }
-    if (impl.sendRect.contains(point)) {
+    if (layout.send.contains(point)) {
         impl.SendPrompt();
         return true;
     }
-    if (impl.programRect.contains(point) && !impl.ready.load()) {
-        impl.focusedField = 1;
-        impl.Invalidate();
-        return true;
-    }
-    if (impl.argsRect.contains(point) && !impl.ready.load()) {
-        impl.focusedField = 2;
-        impl.Invalidate();
-        return true;
-    }
-    if (impl.inputRect.contains(point)) {
+    if (layout.input.contains(point)) {
         impl.focusedField = 0;
+        impl.PlaceCaret(impl.promptField, layout.input, point.x);
         impl.Invalidate();
         return true;
     }
-    return true;
+    return true;  // click inside the dock is always consumed
 }
 
 bool AgentPanel::onMouseUp(PointF point, MouseButton) {
-    if (!impl_->visible) return false;
-    if (impl_->cardRect.contains(point)) {
-        impl_->Invalidate();
+    Impl& impl = *impl_;
+    if (!impl.visible) return false;
+    if (impl.layout.card.contains(point)) {
+        impl.Invalidate();
         return true;
     }
     return false;
@@ -1089,8 +2222,8 @@ bool AgentPanel::onMouseUp(PointF point, MouseButton) {
 
 bool AgentPanel::onMouseWheel(PointF point, float delta) {
     Impl& impl = *impl_;
-    if (!impl.visible || !impl.cardRect.contains(point)) return false;
-    const float maxScroll = std::max(0.0f, impl.contentHeight - impl.messagesRect.height());
+    if (!impl.visible || !impl.layout.card.contains(point)) return false;
+    const float maxScroll = std::max(0.0f, impl.contentHeight - impl.layout.messages.height());
     impl.scrollOffset = std::clamp(impl.scrollOffset - delta * 48.0f, 0.0f, maxScroll);
     impl.Invalidate();
     return true;
@@ -1099,6 +2232,14 @@ bool AgentPanel::onMouseWheel(PointF point, float delta) {
 bool AgentPanel::onKeyDown(WPARAM virtualKey) {
     Impl& impl = *impl_;
     if (!impl.visible) return false;
+    // SR-26: while the editor owns the keyboard the dock only handles Esc.
+    if (!impl.hasFocus) {
+        if (virtualKey == VK_ESCAPE) {
+            hide();
+            return true;
+        }
+        return false;
+    }
     if (impl.permissionVisible) {
         if (virtualKey == VK_LEFT) {
             impl.permissionFocusApprove = false;
@@ -1125,53 +2266,130 @@ bool AgentPanel::onKeyDown(WPARAM virtualKey) {
         }
         return true;  // modal while a permission request is pending
     }
+    const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (impl.profileMenuOpen && virtualKey == VK_ESCAPE) {
+        impl.profileMenuOpen = false;
+        impl.Invalidate();
+        return true;
+    }
     if (virtualKey == VK_ESCAPE) {
+        if (impl.quickSettingsExpanded) {
+            impl.quickSettingsExpanded = false;
+            impl.Invalidate();
+            return true;
+        }
         hide();
         return true;
     }
-    if (virtualKey == VK_RETURN) {
-        if (impl.focusedField == 0) {
-            impl.SendPrompt();
-        } else if (impl.focusedField == 1 || impl.focusedField == 2) {
-            impl.Launch();
+    const bool programEditable = !impl.Connected();
+    AgentTextField& field =
+        impl.focusedField == 1 && programEditable
+            ? impl.programField
+            : (impl.focusedField == 2 && programEditable ? impl.argsField : impl.promptField);
+    if (impl.focusedField != 0 && !programEditable) impl.focusedField = 0;
+
+    // Standard clipboard chords: fully consumed, never leak into the editor.
+    if (ctrl && !shift && !alt) {
+        if (virtualKey == 'A') {
+            field.SelectAll();
+            impl.Invalidate();
+            return true;
         }
-        return true;
-    }
-    if (virtualKey == VK_BACK) {
-        std::lock_guard<std::mutex> lock(impl.mutex);
-        if (impl.focusedField == 0) {
-            PopCodePoint(impl.promptText);
-        } else if (impl.focusedField == 1) {
-            PopCodePoint(impl.agentProgram);
-        } else {
-            PopCodePoint(impl.agentArguments);
+        if (virtualKey == 'C') {
+            std::wstring selection;
+            if (field.Copy(&selection)) WriteClipboardUtf16(impl.OwnerWindow(), selection);
+            return true;
         }
-        impl.Invalidate();
-        return true;
+        if (virtualKey == 'X') {
+            std::wstring selection;
+            if (field.Cut(&selection)) {
+                WriteClipboardUtf16(impl.OwnerWindow(), selection);
+                impl.Invalidate();
+            }
+            return true;
+        }
+        if (virtualKey == 'V') {
+            std::wstring clipboard;
+            if (ReadClipboardUtf16(impl.OwnerWindow(), &clipboard) && field.Paste(clipboard)) {
+                impl.Invalidate();
+            }
+            return true;
+        }
     }
-    if (virtualKey == VK_UP || virtualKey == VK_DOWN || virtualKey == VK_PRIOR ||
-        virtualKey == VK_NEXT) {
-        const float step = virtualKey == VK_UP || virtualKey == VK_DOWN ? 48.0f : 200.0f;
-        const float maxScroll = std::max(0.0f, impl.contentHeight - impl.messagesRect.height());
-        const float direction = (virtualKey == VK_UP || virtualKey == VK_PRIOR) ? -1.0f : 1.0f;
-        impl.scrollOffset = std::clamp(impl.scrollOffset + direction * step, 0.0f, maxScroll);
-        impl.Invalidate();
-        return true;
+    switch (virtualKey) {
+        case VK_LEFT:
+            field.MoveLeft(shift);
+            impl.Invalidate();
+            return true;
+        case VK_RIGHT:
+            field.MoveRight(shift);
+            impl.Invalidate();
+            return true;
+        case VK_HOME:
+            field.Home(shift);
+            impl.Invalidate();
+            return true;
+        case VK_END:
+            field.End(shift);
+            impl.Invalidate();
+            return true;
+        case VK_BACK:
+            field.Backspace();
+            impl.Invalidate();
+            return true;
+        case VK_DELETE:
+            field.DeleteForward();
+            impl.Invalidate();
+            return true;
+        case VK_TAB: {
+            const int maxField = programEditable ? 2 : 0;
+            impl.focusedField = shift ? (impl.focusedField <= 0 ? maxField
+                                                                : impl.focusedField - 1)
+                                      : (impl.focusedField >= maxField ? 0
+                                                                       : impl.focusedField + 1);
+            impl.Invalidate();
+            return true;
+        }
+        case VK_RETURN:
+            if (impl.focusedField == 0) {
+                impl.SendPrompt();
+            } else if (impl.focusedField == 1 || impl.focusedField == 2) {
+                impl.Launch();
+            }
+            return true;
+        case VK_UP:
+        case VK_DOWN:
+        case VK_PRIOR:
+        case VK_NEXT: {
+            const float step = virtualKey == VK_UP || virtualKey == VK_DOWN ? 48.0f : 200.0f;
+            const float maxScroll =
+                std::max(0.0f, impl.contentHeight - impl.layout.messages.height());
+            const float direction =
+                (virtualKey == VK_UP || virtualKey == VK_PRIOR) ? -1.0f : 1.0f;
+            impl.scrollOffset =
+                std::clamp(impl.scrollOffset + direction * step, 0.0f, maxScroll);
+            impl.Invalidate();
+            return true;
+        }
+        default:
+            break;
     }
-    return false;
+    // Unhandled plain keys are consumed (never leak into the source buffer);
+    // Ctrl/Alt chords fall through so app-wide shortcuts (Ctrl+Shift+A, ...)
+    // keep working while the dock has focus.
+    return !(ctrl || alt);
 }
 
 void AgentPanel::onChar(wchar_t character) {
     Impl& impl = *impl_;
-    if (!impl.visible || impl.permissionVisible) return;
-    std::lock_guard<std::mutex> lock(impl.mutex);
-    if (impl.focusedField == 0) {
-        AppendUtf8(impl.promptText, character);
-    } else if (impl.focusedField == 1) {
-        AppendUtf8(impl.agentProgram, character);
-    } else {
-        AppendUtf8(impl.agentArguments, character);
-    }
+    if (!impl.visible || !impl.hasFocus || impl.permissionVisible) return;
+    AgentTextField& field =
+        impl.focusedField == 1 && !impl.Connected()
+            ? impl.programField
+            : (impl.focusedField == 2 && !impl.Connected() ? impl.argsField : impl.promptField);
+    field.AppendUtf16Unit(character);  // high surrogate cached until the low half
     impl.Invalidate();
 }
 

@@ -95,6 +95,10 @@ bool Contains(const std::vector<std::string>& arguments, const std::string& valu
     return IndexOf(arguments, value) >= 0;
 }
 
+int ContentsCount(const std::vector<std::string>& arguments, const std::string& value) {
+    return static_cast<int>(std::count(arguments.begin(), arguments.end(), value));
+}
+
 std::uint64_t FileTimeValue(const fs::path& path) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) == 0) {
@@ -524,4 +528,133 @@ TEST_CASE("runExecutableWithOptions forwards arguments, env vars and working dir
     // The environment variable (expanded by the child) and the /c argument
     // both prove the passthrough; the file proves the working directory.
     CHECK(content.find("hello-preset") != std::string::npos);
+}
+
+// ===========================================================================
+// v1.4.1 (PRESET-R10-03 / BR-84 / RAC-73) — flag mapping and run passthrough
+// ===========================================================================
+
+TEST_CASE("Oz maps to MSVC /O1 and GCC -Oz (size over speed)",
+          "[toolchain][preset][flags][optimization][v141]") {
+    PresetFixture fixture;
+    const fs::path source = fixture.MakeSource();
+    const fs::path outputDirectory = fixture.temp.ensureDirectory("build/oz");
+
+    BuildPreset preset = BuildPreset::MakeDefaultRelease();
+    preset.optimization = "Oz";
+    const CompilePlan gccPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.gcc, preset, source, outputDirectory, 8);
+    CHECK(Contains(gccPlan.arguments, "-Oz"));
+    CHECK_FALSE(Contains(gccPlan.arguments, "-O2"));
+
+    const CompilePlan msvcPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.msvc, preset, source, outputDirectory, 16);
+    // v1.4.0 mapped Oz to /O2 (maximize speed). /O1 is "minimize size".
+    CHECK(Contains(msvcPlan.arguments, "/O1"));
+    CHECK_FALSE(Contains(msvcPlan.arguments, "/O2"));
+}
+
+TEST_CASE("Preset library directories precede libraries, both after the source",
+          "[toolchain][preset][flags][libdirs][v141]") {
+    PresetFixture fixture;
+    const fs::path source = fixture.MakeSource();
+    const fs::path outputDirectory = fixture.temp.ensureDirectory("build/liborder");
+
+    BuildPreset preset = BuildPreset::MakeDefaultRelease();
+    preset.libraryDirs = {"C:\\Program Files\\SDK\\lib", "rel\\libs"};
+    preset.libraries = {"winmm", "user32"};
+
+    // GCC: -Ldir comes before -lname and both follow <source>.
+    const CompilePlan gccPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.gcc, preset, source, outputDirectory, 8);
+    const int gccSource = IndexOf(gccPlan.arguments, narrow(source.wstring()));
+    const int gccLibDir = IndexOf(gccPlan.arguments, "-LC:\\Program Files\\SDK\\lib");
+    const int gccRelDir = IndexOf(gccPlan.arguments, "-Lrel\\libs");
+    const int gccWinmm = IndexOf(gccPlan.arguments, "-lwinmm");
+    REQUIRE(gccSource >= 0);
+    REQUIRE(gccLibDir >= 0);
+    REQUIRE(gccRelDir >= 0);
+    REQUIRE(gccWinmm >= 0);
+    CHECK(gccLibDir > gccSource);
+    CHECK(gccRelDir > gccSource);
+    CHECK(gccWinmm > gccSource);
+    CHECK(gccLibDir < gccWinmm);
+    CHECK(gccRelDir < gccWinmm);
+
+    // MSVC: /LIBPATH: directories precede the .lib entries, after /link.
+    const CompilePlan msvcPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.msvc, preset, source, outputDirectory, 16);
+    const int linkIndex = IndexOf(msvcPlan.arguments, "/link");
+    const int libPath = IndexOf(msvcPlan.arguments, "/LIBPATH:C:\\Program Files\\SDK\\lib");
+    const int winmm = IndexOf(msvcPlan.arguments, "winmm.lib");
+    REQUIRE(linkIndex >= 0);
+    REQUIRE(libPath >= 0);
+    REQUIRE(winmm >= 0);
+    CHECK(libPath > linkIndex);
+    CHECK(winmm > linkIndex);
+    CHECK(libPath < winmm);
+}
+
+TEST_CASE("Debug preset never injects _DEBUG and /link is emitted exactly once",
+          "[toolchain][preset][flags][debugcrt][v141]") {
+    PresetFixture fixture;
+    const fs::path source = fixture.MakeSource();
+    const fs::path outputDirectory = fixture.temp.ensureDirectory("build/crt");
+
+    // v1.4.1 (BR-84): MakeDefaultDebug() used to define _DEBUG, which switches
+    // the static /MT CRT to the debug declarations (LNK2001 _malloc_dbg).
+    const BuildPreset debugPreset = BuildPreset::MakeDefaultDebug();
+    CHECK_FALSE(Contains(debugPreset.defines, "_DEBUG"));
+    CHECK(debugPreset.debugSymbols);
+
+    const CompilePlan msvcPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.msvc, debugPreset, source, outputDirectory, 16);
+    CHECK_FALSE(Contains(msvcPlan.arguments, "/D_DEBUG"));
+    const CompilePlan gccPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.gcc, debugPreset, source, outputDirectory, 8);
+    CHECK_FALSE(Contains(gccPlan.arguments, "-D_DEBUG"));
+    // Debug info still comes from /Zi / -g.
+    CHECK(Contains(msvcPlan.arguments, "/Zi"));
+    CHECK(Contains(gccPlan.arguments, "-g"));
+
+    // A hand-edited preset carrying the dropped "/link" literal must never make
+    // the MSVC driver emit the separator twice (v1.4.0 migration bug).
+    BuildPreset dirty = debugPreset;
+    dirty.libraries = {"winmm"};
+    dirty.extraLinkFlags = {"/link", "/DEBUG"};
+    const CompilePlan dirtyPlan = CompilerFlagPolicy::singleFileCompilePreset(
+        fixture.msvc, dirty, source, outputDirectory, 16);
+    int linkCount = 0;
+    for (const std::string& argument : dirtyPlan.arguments) {
+        if (argument == "/link") ++linkCount;
+    }
+    CHECK(linkCount == 1);
+    CHECK(ContentsCount(dirtyPlan.arguments, "/DEBUG") == 1);
+}
+
+TEST_CASE("makePresetTarget carries toolchainId and every run option to the build",
+          "[toolchain][preset][run][passthrough][v141]") {
+    PresetFixture fixture;
+    const fs::path source = fixture.MakeSource();
+    BuildPreset preset = BuildPreset::MakeDefaultRelease();
+    // A non-empty per-preset toolchain must win over the active toolchain (the
+    // v1.4.0 UI path overwrote target.toolchainId with activeToolchainId_).
+    preset.toolchainId = fixture.msvc.id;
+    preset.runArguments = {"--serve", "two words"};
+    preset.runEnvVars = {"NPIDE_TEST=1", "PATH=C:\\extra"};
+    preset.runWorkingDir = "work dir";
+    preset.subsystem = "Windows";
+
+    const BuildTarget target = BuildManager::makePresetTarget(source, preset, false);
+    CHECK(target.hasPreset);
+    CHECK(target.toolchainId == fixture.msvc.id);
+    CHECK(target.preset.toolchainId == fixture.msvc.id);
+    CHECK(target.preset.runArguments == preset.runArguments);
+    CHECK(target.preset.runEnvVars == preset.runEnvVars);
+    CHECK(target.preset.runWorkingDir == preset.runWorkingDir);
+    CHECK(target.preset.subsystem == "Windows");
+    // runAfterBuild is opt-in (F5 uses the explicit UI run path).
+    CHECK_FALSE(target.runAfterBuild);
+    const BuildTarget autoRun = BuildManager::makePresetTarget(source, preset, true);
+    CHECK(autoRun.runAfterBuild);
 }

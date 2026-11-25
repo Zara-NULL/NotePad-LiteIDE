@@ -76,3 +76,15 @@ function(npide_mark_third_party_size target)
         $<$<NOT:$<CONFIG:Debug>>:/Gw>
         $<$<NOT:$<CONFIG:Debug>>:/Gy>)
 endfunction()
+
+# v1.4.1 (CORE-R10-01 / BR-91): size-first codegen for first-party modules whose
+# hot paths are not wall-clock gated (UI, ACP, toolchain orchestration, security
+# helpers, platform plumbing). The editor core / Tree-sitter runtime / intelligence
+# stay on /O2 because npide_bench and the perf assertions gate them. /Gy keeps
+# function-level COMDATs so the linker can discard unreferenced helpers.
+function(npide_mark_size_first_party target)
+    target_compile_options(${target} PRIVATE
+        $<$<CONFIG:Release>:/O1>
+        $<$<CONFIG:Release>:/Os>
+        /Gy)
+endfunction()

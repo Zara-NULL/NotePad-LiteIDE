@@ -436,6 +436,9 @@ private:
     // placeholder offsets are re-derived from the before/after text diff.
     void syncSnippetSlotsAfterTextRestore(const std::string& beforeText);
     bool snippetEditStaysInSession(Size editStart, Size editEnd) const;
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): closes the snippet session when a restore
+    // removed the whole inserted block, so no [pos, pos) ghost slot can hijack Tab.
+    void endSnippetIfInsertionReverted();
     int diagnosticAt(PointF point) const;
     float scrollbarInset() const;
     RectF verticalScrollbarRect() const;
@@ -550,8 +553,16 @@ private:
         std::vector<SnippetSlot> slots;
         std::size_t next = 0;
         Size finalCaret = 0;
+        // v1.4.1 T4.1 (UI-R10-01 / BR-90): baseline of the block inserted by
+        // insertCompletion() so a full undo can be recognised even when every
+        // placeholder has collapsed to [pos, pos).
+        Size insertStart = 0;
+        std::string insertedText;
     };
     SnippetSession snippet_;
+    // v1.4.1 T4.1: set by the change listener for a restore that carried a real
+    // range; undo()/redo() skip the legacy O(n) text-diff fallback in that case.
+    bool lastRestoreRangeValid_ = false;
 
     // ---- v1.3.0 T2.1 fold state -------------------------------------------
     // Foldable regions reported by the analyzer (sorted by start line).

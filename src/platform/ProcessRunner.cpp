@@ -1329,6 +1329,13 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(graceMs));
             if (::WaitForSingleObject(state->process, 0) == WAIT_TIMEOUT) {
                 state->cancelled.store(true);
+                // LSP-R10-01 / T0.2: a timed-out stop must release a pipe reader
+                // that is blocked on the bounded ordered queue before the job is
+                // torn down, otherwise joining the reader threads can deadlock
+                // (or the consumer crash looking at a destroyed callback). This
+                // mirrors CancelProcess()'s pre-termination abort.
+                if (state->stdoutQueue != nullptr) state->stdoutQueue->abort();
+                if (state->stderrQueue != nullptr) state->stderrQueue->abort();
                 if (state->job != nullptr) {
                     ::TerminateJobObject(state->job, 1);
                 }

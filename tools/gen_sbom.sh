@@ -47,7 +47,11 @@ license_of() { # $1 = directory
   echo
   echo "| 组件 | 版本/标签 | 许可证 | 准入 | SHA256（前 16 位） |"
   echo "|---|---|---|---|---|"
-  while IFS= read -r name hashfield url; do
+  # SBOM-R10-01 / T0.3: `IFS= read` disabled word splitting, so the whole
+  # `name sha256=... url=...` line landed in $name and every version/license/
+  # SHA256 column became empty (21 MISSING rows). `read` must split on
+  # whitespace again; CRLF input is already stripped by `tr -d '\015'`.
+  while read -r name hashfield url; do
     [ -z "$name" ] && continue
     hash="${hashfield#sha256=}"
     tag="${url##*/refs/tags/}"

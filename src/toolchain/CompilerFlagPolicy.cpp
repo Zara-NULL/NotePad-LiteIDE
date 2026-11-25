@@ -262,7 +262,9 @@ std::string optimizationFlagFor(const ToolchainInfo& toolchain, const std::strin
     if (optimization == "O1") return msvc ? "/O1" : "-O1";
     if (optimization == "O3") return msvc ? "/O2" : "-O3";
     if (optimization == "Os") return msvc ? "/Os" : "-Os";
-    if (optimization == "Oz") return msvc ? "/O2" : "-Oz";
+    // v1.4.1 (PRESET-R10-03 / BR-84): MSVC's closest "size over speed" switch is
+    // /O1 (minimize size), not /O2 (maximize speed). GCC/Clang keep -Oz.
+    if (optimization == "Oz") return msvc ? "/O1" : "-Oz";
     return msvc ? "/O2" : "-O2";
 }
 

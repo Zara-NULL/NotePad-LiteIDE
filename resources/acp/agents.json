@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "agents": [
+    {"id": "claude-code-acp", "name": "Claude Code (ACP)", "commands": ["claude-code-acp", "claude-code-acp.cmd"], "args": [], "source": "builtin"},
+    {"id": "gemini-cli", "name": "Gemini CLI (ACP)", "commands": ["gemini", "gemini.cmd"], "args": ["--experimental-acp"], "source": "builtin"},
+    {"id": "codex-acp", "name": "Codex (ACP)", "commands": ["codex-acp", "codex-acp.cmd", "codex"], "args": [], "source": "builtin"},
+    {"id": "opencode", "name": "OpenCode (ACP)", "commands": ["opencode", "opencode.cmd"], "args": ["acp"], "source": "builtin"},
+    {"id": "goose", "name": "Goose (ACP)", "commands": ["goose", "goose.exe"], "args": ["acp"], "source": "builtin"},
+    {"id": "qwen-code", "name": "Qwen Code (ACP)", "commands": ["qwen", "qwen.cmd"], "args": ["--experimental-acp"], "source": "builtin"},
+    {"id": "kiro-cli", "name": "Kiro CLI (ACP)", "commands": ["kiro-cli", "kiro-cli.exe"], "args": ["acp"], "source": "builtin"}
+  ]
+}

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Release packaging for NotePad-LiteIDE v1.4.0 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
+# Release packaging for NotePad-LiteIDE v1.4.1 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
 #
 # Produces two genuinely different products:
 #   * release-standalone : single .exe with embedded themes (NPIDE_STANDALONE_EMBED_ONLY=ON)
@@ -12,7 +12,7 @@
 # Tool locations (CMake, dumpbin, VS generator) are discovered through the
 # official vswhere.exe instead of hard-coded Visual Studio paths (NFR-10).
 param(
-    [string]$Version = "1.4.0",
+    [string]$Version = "1.4.1",
     [switch]$SkipBuild
 )
 
@@ -83,6 +83,22 @@ foreach ($exe in @($StandaloneExe, $PortableExe)) {
 }
 
 # --------------------------------------------------------------- dist layout
+# v1.4.1 (SBOM-R10-01 / BR-89): regenerate the SBOM before packaging so the copy
+# shipped in every product always matches the current Dependencies.lock (the
+# v1.4.0 generator bug shipped an empty table because docs/SBOM.md went stale).
+$SbomScript = Join-Path $Root "tools/gen_sbom.sh"
+if (Get-Command bash.exe -ErrorAction SilentlyContinue) {
+    & bash.exe $SbomScript 2>&1 | ForEach-Object { Write-Host "[sbom] $_" }
+} else {
+    Write-Warning "[sbom] bash not found; keeping the existing docs/SBOM.md"
+}
+$SbomPath = Join-Path $Root "docs/SBOM.md"
+if (Test-Path $SbomPath) {
+    $sbomText = Get-Content -LiteralPath $SbomPath -Raw
+    if ($sbomText -match "MISSING" -or $sbomText -notmatch "v$([regex]::Escape($Version))") {
+        throw "SBOM gate failed: docs/SBOM.md contains MISSING entries or is not v$Version"
+    }
+}
 $Dist = Join-Path $Root "dist"
 if (Test-Path $Dist) { Remove-Item $Dist -Recurse -Force }
 $StandalonePkg = Join-Path $Dist "NotePad-LiteIDE-$Version-standalone"

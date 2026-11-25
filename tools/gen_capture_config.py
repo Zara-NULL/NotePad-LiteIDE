@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the isolated portable config used by capture_v110_matrix.sh.
+"""Write the isolated portable config used by capture_v141_matrix.sh.
 
 Generating the fixture with json.dumps guarantees that Windows path backslashes
 are escaped legally; the previous shell here-doc emitted invalid JSON, which made

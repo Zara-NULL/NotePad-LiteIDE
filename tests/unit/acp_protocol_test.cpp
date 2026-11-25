@@ -181,3 +181,89 @@ TEST_CASE("ACP legacy encodeMessage keeps the stub contract", "[acp][protocol][v
     CHECK(encodeMessage("{}") == "{}\n");
     CHECK(encodeMessage("{\"a\":1}") == "{\"a\":1}\n");
 }
+
+// ---------------------------------------------------------------- v1.4.1 (T2.4)
+
+TEST_CASE("ACP JSON null id is first-class and never collides with integer 0",
+          "[acp][protocol][v141]") {
+    std::string error;
+    const auto nullRequest = parseLine(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"fs/read_text_file\",\"id\":null,"
+        "\"params\":{}}",
+        &error);
+    REQUIRE(nullRequest.has_value());
+    CHECK(nullRequest->kind == MessageKind::Request);
+    CHECK(nullRequest->id.hasValue);
+    CHECK(nullRequest->id.isNull);
+    CHECK(nullRequest->id.Key() == "z:null");
+    CHECK(nullRequest->id.Key() != NumberId(0).Key());
+
+    // Round-trip: a null id is encoded back as JSON null, not 0.
+    const std::string encoded = encodeResult(nullRequest->id, Json{{"ok", true}});
+    CHECK(encoded.find("\"id\":null") != std::string::npos);
+    const auto reparsed = parseLine(encoded, &error);
+    REQUIRE(reparsed.has_value());
+    CHECK(reparsed->id.hasValue);
+    CHECK(reparsed->id.isNull);
+    CHECK_FALSE(reparsed->id.isString);
+
+    // "no id member" stays a different state.
+    const auto notification = parseLine(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\"}", &error);
+    REQUIRE(notification.has_value());
+    CHECK_FALSE(notification->id.hasValue);
+    CHECK(notification->id.Key() != nullRequest->id.Key());
+}
+
+TEST_CASE("ACP NDJSON framer discards an oversized line up to the next newline",
+          "[acp][protocol][limit][v141]") {
+    NdjsonFramer framer(32);
+    std::vector<std::string> lines;
+    std::string error;
+    // Part of the too-long line arrives without a terminator -> refused.
+    CHECK_FALSE(framer.feed(std::string(40, 'x'), &lines, &error));
+    CHECK_FALSE(error.empty());
+    // The remaining tail plus a good frame arrives in one chunk: the tail is
+    // dropped up to '\n' and the following frame is still delivered.
+    CHECK(framer.feed("tail-of-oversized-line\n{\"ok\":2}\n", &lines, &error));
+    REQUIRE(lines.size() == 1);
+    CHECK(lines.front() == "{\"ok\":2}");
+    // A complete oversized line on its own is skipped as a whole.
+    lines.clear();
+    std::string completeOversized(64, 'y');
+    completeOversized.back() = '\n';
+    CHECK_FALSE(framer.feed(completeOversized, &lines, &error));
+    CHECK(lines.empty());
+    lines.clear();
+    CHECK(framer.feed("{\"ok\":3}\n", &lines, &error));
+    REQUIRE(lines.size() == 1);
+    CHECK(lines.front() == "{\"ok\":3}");
+}
+
+TEST_CASE("ACP NDJSON framer keeps valid frames after an oversized one in one chunk",
+          "[acp][protocol][limit][v141]") {
+    NdjsonFramer framer(32);
+    std::vector<std::string> lines;
+    std::string error;
+    std::string chunk(64, 'z');
+    chunk.back() = '\n';
+    chunk += "{\"ok\":4}\n";
+    // The feed reports the limit error but still delivers the following frame.
+    CHECK_FALSE(framer.feed(chunk, &lines, &error));
+    REQUIRE(lines.size() == 1);
+    CHECK(lines.front() == "{\"ok\":4}");
+}
+
+TEST_CASE("ACP fs/read line window helper is shared by client and server",
+          "[acp][protocol][window][v141]") {
+    const std::string text = "line1\nline2\nline3\n";
+    CHECK(ApplyLineWindow(text, 0, 0) == text);
+    CHECK(ApplyLineWindow(text, 1, 0) == text);
+    CHECK(ApplyLineWindow(text, 2, 0) == "line2\nline3\n");
+    CHECK(ApplyLineWindow(text, 2, 1) == "line2\n");
+    CHECK(ApplyLineWindow(text, 3, 1) == "line3\n");
+    CHECK(ApplyLineWindow(text, 4, 1).empty());
+    CHECK(ApplyLineWindow(text, 1, 2) == "line1\nline2\n");
+    CHECK(ApplyLineWindow("no-newline", 1, 1) == "no-newline");
+    CHECK(ApplyLineWindow("no-newline", 2, 1).empty());
+}

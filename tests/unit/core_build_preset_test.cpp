@@ -92,7 +92,12 @@ TEST_CASE("Cold config materialises cloneable Debug/Release presets",
     CHECK(settings.activePreset()->id == "debug");
     CHECK(settings.findPreset("release") != nullptr);
     CHECK(settings.findPreset("missing") == nullptr);
+    // v1.4.1 (PRESET-R10-03 / BR-84): the default Debug preset must NOT inject
+    // `_DEBUG` - the single-file build links the static /MT CRT and `_DEBUG`
+    // switches the declarations to the debug CRT (LNK2001 _malloc_dbg).
+    CHECK(settings.presets[0].defines.empty());
     for (const BuildPreset& preset : settings.presets) {
+        CHECK_FALSE(Contains(preset.defines, "_DEBUG"));
         CHECK(preset.cStandard == "c17");
         CHECK(preset.cppStandard == "c++20");
         CHECK(preset.subsystem == "Console");
@@ -351,11 +356,49 @@ TEST_CASE("Legacy customFlags round-trip into and out of the active preset",
     CHECK(Contains(active->extraCompileFlags, "/GL"));
     // "/link" and "/DEBUG" are link switches: they must not become macros.
     CHECK_FALSE(Contains(active->defines, "EBUG"));
-    // Link switches are link-only: they must not pollute the compile flags.
-    CHECK(Contains(active->extraLinkFlags, "/link"));
+    // v1.4.1 (PRESET-R10-03 / BR-84): "/link" is a driver separator, never a
+    // stored flag - keeping it in extraLinkFlags made the MSVC command line emit
+    // `/link ... /link ...`. The actual linker switch stays link-only.
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/link"));
+    CHECK_FALSE(Contains(active->extraCompileFlags, "/link"));
     CHECK(Contains(active->extraLinkFlags, "/DEBUG"));
     // The v1.3.0 flat view mirrors only the raw extra compile flags.
     CHECK(settings.activePresetFlagsText() == "/GL");
+}
+
+TEST_CASE("Legacy -L directories and -l libraries migrate to distinct fields",
+          "[core][settings][preset][migration][libdirs][v141]") {
+    const fs::path directory = MakeTempDirectory("libdirs");
+    const AppPaths paths = PathsFor(directory);
+    WriteRawConfig(paths, R"({
+  "build": {
+    "debugPreset": true,
+    "customFlags": "-L\"C:\\Program Files\\SDK\\lib\" -LC:\\libs -Lrel -lwinmm -luser32 /LIBPATH:C:\\sdk\\lib /link /DEBUG:FULL"
+  }
+})");
+    ConfigStore config(paths);
+    std::string error;
+    REQUIRE(config.load(&error));
+    INFO("load error: " << error);
+    const AppSettings settings = AppSettings::FromConfig(config);
+    const BuildPreset* active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    // v1.4.1 (BR-84): uppercase -L is a SEARCH DIRECTORY, lowercase -l is a
+    // LIBRARY. v1.4.0 folded both into `libraries` (library dirs became dead
+    // code) and the MSVC command then emitted -l<dir>.
+    CHECK(Contains(active->libraryDirs, "C:\\Program Files\\SDK\\lib"));
+    CHECK(Contains(active->libraryDirs, "C:\\libs"));
+    CHECK(Contains(active->libraryDirs, "rel"));
+    CHECK(Contains(active->libraries, "winmm"));
+    CHECK(Contains(active->libraries, "user32"));
+    CHECK_FALSE(Contains(active->libraries, "C:\\Program Files\\SDK\\lib"));
+    CHECK_FALSE(Contains(active->libraries, "C:\\libs"));
+    // MSVC's /LIBPATH is a link switch (emitted after /link exactly once).
+    CHECK(Contains(active->extraLinkFlags, "/LIBPATH:C:\\sdk\\lib"));
+    // The linker separator itself is dropped, the real link switch stays link-only.
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/link"));
+    CHECK(Contains(active->extraLinkFlags, "/DEBUG:FULL"));
+    CHECK_FALSE(Contains(active->extraCompileFlags, "/DEBUG:FULL"));
 }
 
 TEST_CASE("Quote-aware flag tokenizer keeps quoted paths intact",
@@ -375,6 +418,16 @@ TEST_CASE("Quote-aware flag tokenizer keeps quoted paths intact",
     // The whole token is quoted ("-IC:\Program Files\SDK"), which Windows
     // CommandLineToArgvW yields as a single argument.
     CHECK(joined.find("\"-IC:\\Program Files\\SDK\"") != std::string::npos);
+
+    // v1.4.1 (PRESET-R10-03 / BR-84): Windows path backslashes survive the
+    // Join -> Split round trip (the v1.4.0 unescape swallowed `\P`/`\S`).
+    const std::vector<std::string> windowsTokens = {
+        "-IC:\\Program Files\\SDK\\include", "C:\\my libs\\x64", "-DNAME=\"a b\"",
+        "D:\\a\\b\\c.lib"};
+    const std::string windowsJoined = npide::JoinFlagText(windowsTokens);
+    CHECK(npide::SplitFlagText(windowsJoined) == windowsTokens);
+    // A literal backslash is preserved verbatim (no escape eating).
+    CHECK(npide::SplitFlagText("\"C:\\Program Files\"")[0] == "C:\\Program Files");
 
     // Empty input -> no tokens; extra whitespace is ignored.
     CHECK(npide::SplitFlagText("").empty());

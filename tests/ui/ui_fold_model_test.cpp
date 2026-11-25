@@ -443,6 +443,123 @@ TEST_CASE("Replacing one line with three keeps downstream folds aligned",
     std::filesystem::remove(document->path(), ec);
 }
 
+// ---------------------------------------------------------------------------
+// v1.4.1 T4.1 (UI-R10-01 / BR-90 / RAC-81): TextDocument::undo()/redo() used to
+// emit an opaque DocumentChange{0,0,0,...,undoRedo=true}. compensateFoldsForChange()
+// then treated the restore as "an edit starting on line 0" and shifted *every*
+// collapsed region by the net line delta, so folds above the restored edit drifted
+// away (and folds inside it were destroyed). The document now reports the exact
+// restored byte/line range; these cases pin the fold-anchoring contract:
+//   five collapsed regions -> 4 edits above / inside / below them -> every
+//   undo/redo step for 200+ operations must keep the same folds visible.
+// ---------------------------------------------------------------------------
+TEST_CASE("Undo and redo keep five collapsed folds anchored", "[ui][fold][undo][v141]") {
+    auto document = MakeNumberedDocument("npide-fold-undo.cpp", 40);
+    REQUIRE(document->lineCount() == 40);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setFoldRegions(std::vector<FoldRegion>{{3, 6}, {10, 13}, {17, 20}, {24, 27}, {31, 34}});
+    for (const Size start : {3, 10, 17, 24, 31}) REQUIRE(viewport.toggleFold(start));
+    REQUIRE(viewport.foldedStartCount() == 5);
+    REQUIRE(viewport.foldedHiddenLineCount() == 15);
+
+    // 1) Two lines inserted above every fold: all five shift down by two.
+    document->insertText(document->buffer().lineStart(0), "TOP-A\nTOP-B\n", false);
+    REQUIRE(document->lineCount() == 42);
+    for (const Size start : {5, 12, 19, 26, 33}) CHECK(viewport.isFoldStartFolded(start));
+    CHECK(viewport.foldedHiddenLineCount() == 15);
+
+    // 2) Two lines inserted inside the second fold body (line 14): only that body
+    //    grows (+2) while the folds below shift down by two.
+    document->insertText(document->buffer().lineStart(14), "IN-A\nIN-B\n", false);
+    REQUIRE(document->lineCount() == 44);
+    CHECK(viewport.isFoldStartFolded(12));
+    CHECK(viewport.foldHiddenLineCount(12) == 5);
+    CHECK(viewport.isFoldStartFolded(21));
+    CHECK(viewport.foldedHiddenLineCount() == 17);
+
+    // 3) Replace one line inside the fourth fold with two lines (+1 line).
+    const Size replaceLine = 29;
+    const Size replaceStart = document->buffer().lineStart(replaceLine);
+    document->replaceRange(replaceStart,
+                           document->buffer().lineRawEnd(replaceLine) - replaceStart,
+                           "R-A\nR-B\n");
+    REQUIRE(document->lineCount() == 45);
+    CHECK(viewport.isFoldStartFolded(28));
+    CHECK(viewport.foldHiddenLineCount(28) == 4);
+
+    // 4) One line appended below every fold: no fold moves.
+    document->insertText(document->length(), "TAIL\n", false);
+    REQUIRE(document->lineCount() == 46);
+
+    struct ExpectedFold {
+        Size start;
+        Size hidden;
+    };
+    const auto checkState = [&](const std::vector<ExpectedFold>& expected, Size expectedHidden) {
+        REQUIRE(viewport.foldedStartCount() == expected.size());
+        for (const ExpectedFold& fold : expected) {
+            CHECK(viewport.isFoldStartFolded(fold.start));
+            CHECK(viewport.foldHiddenLineCount(fold.start) == fold.hidden);
+        }
+        CHECK(viewport.foldedHiddenLineCount() == expectedHidden);
+    };
+
+    const std::vector<ExpectedFold> editedState{{5, 3}, {12, 5}, {21, 3}, {28, 4}, {36, 3}};
+    checkState(editedState, 18);
+    CHECK(document->lineCount() == 46);
+    CHECK(viewport.totalDisplayLineCount() == 28);
+
+    // Undo step 4 (tail line): folds above it must stay exactly where they are.
+    viewport.undo();
+    checkState(editedState, 18);
+    CHECK(document->lineCount() == 45);
+    // Undo step 3 (line replaced by two): the fold around it shrinks, folds below
+    // shift up by one, folds above stay put.
+    viewport.undo();
+    checkState({{5, 3}, {12, 5}, {21, 3}, {28, 3}, {35, 3}}, 17);
+    CHECK(document->lineCount() == 44);
+    // Undo step 2 (body insertion): the second fold body shrinks back, everything
+    // below shifts up by two.
+    viewport.undo();
+    checkState({{5, 3}, {12, 3}, {19, 3}, {26, 3}, {33, 3}}, 15);
+    CHECK(document->lineCount() == 42);
+    // Undo step 1 (top insertion): all five folds return to the original lines.
+    viewport.undo();
+    checkState({{3, 3}, {10, 3}, {17, 3}, {24, 3}, {31, 3}}, 15);
+    CHECK(document->lineCount() == 40);
+
+    // Redo everything back to the edited state.
+    for (int i = 0; i < 4; ++i) viewport.redo();
+    checkState(editedState, 18);
+    CHECK(document->lineCount() == 46);
+
+    // 200+ undo/redo operations: every step must round-trip the same folds (the
+    // old opaque {0,0,0} change shifted all of them by the line delta each time).
+    for (int cycle = 0; cycle < 60; ++cycle) {
+        viewport.undo();
+        checkState(editedState, 18);
+        // Walk the whole edit stack down and back up every cycle.
+        for (int step = 0; step < 3; ++step) {
+            viewport.undo();
+            CHECK(viewport.foldedStartCount() == 5);
+            CHECK(viewport.foldedHiddenLineCount() > 0);
+            CHECK(viewport.foldedHiddenLineCount() <= document->lineCount());
+        }
+        for (int step = 0; step < 4; ++step) viewport.redo();
+        checkState(editedState, 18);
+    }
+    for (int step = 0; step < 4; ++step) viewport.undo();
+    checkState({{3, 3}, {10, 3}, {17, 3}, {24, 3}, {31, 3}}, 15);
+    viewport.undo();  // undo history exhausted: folds stay put
+    checkState({{3, 3}, {10, 3}, {17, 3}, {24, 3}, {31, 3}}, 15);
+    CHECK(document->lineCount() == 40);
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
+}
+
 TEST_CASE("Fresh analysis without foldable regions drops stale collapsed folds",
           "[ui][fold][analysis][v140]") {
     auto document = MakeNumberedDocument("npide-fold-stale.cpp", 6);

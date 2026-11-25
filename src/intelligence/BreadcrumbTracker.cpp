@@ -179,6 +179,53 @@ std::string_view trimView(std::string_view text) {
     return text;
 }
 
+// TOML-R10-02 / T0.3: `[table] # comment` must parse as a header. Returns the
+// part before the first `#` that is outside a quoted string (a `#` may legally
+// appear inside `"quoted key"` / `'literal key'`).
+std::string_view stripTomlLineComment(std::string_view line) {
+    char quote = '\0';
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (quote != '\0') {
+            if (quote == '"' && c == '\\' && i + 1 < line.size()) {
+                ++i;
+                continue;
+            }
+            if (c == quote) quote = '\0';
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '#') return line.substr(0, i);
+    }
+    return line;
+}
+
+// TOML-R10-02 / T0.3: finds the key/value `=` while ignoring `=` characters
+// inside quoted keys (`"a=b" = 1`). Returns npos when none remains.
+std::size_t findTomlUnquotedEquals(std::string_view line) {
+    char quote = '\0';
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (quote != '\0') {
+            if (quote == '"' && c == '\\' && i + 1 < line.size()) {
+                ++i;
+                continue;
+            }
+            if (c == quote) quote = '\0';
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '=') return i;
+    }
+    return std::string_view::npos;
+}
+
 // UTF-8 text covered by a query capture (no copy).
 std::string_view spanText(const TsCaptureSpan& span, std::string_view text) {
     if (span.startByte >= text.size() || span.endByte > text.size() || span.endByte < span.startByte) return {};
@@ -969,16 +1016,27 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
             }
             return true;
         };
+        // TOML-R10-02 / T0.3: a header is parsed with a bracket+quote state
+        // machine. `[a.b]`, `[[a.b]]`, `["quoted]key"] # tail comment` all work;
+        // bare keys are validated so shell tests (`[[ -f x ]]`), JSON arrays and
+        // stray brackets are never mistaken for table headers.
         const auto parseHeader = [](std::string_view body) -> std::vector<std::string> {
             std::vector<std::string> segments;
+            body = trimView(body);
             if (body.size() < 3 || body.front() != '[') return segments;
             const bool arrayTable = body.size() >= 2 && body[1] == '[';
-            const std::size_t open = arrayTable ? 2 : 1;
-            const std::size_t close = body.size() - (arrayTable ? 2 : 1);
-            if (close <= open || close > body.size()) return segments;
-            const std::string_view inner = body.substr(open, close - open);
+            const std::size_t openLen = arrayTable ? 2 : 1;
+            const std::size_t closeLen = arrayTable ? 2 : 1;
+            if (body.size() < openLen + closeLen + 1) return segments;
+            const std::string_view expectedClose = arrayTable ? "]]" : "]";
+            if (body.substr(body.size() - closeLen) != expectedClose) return segments;
+            const std::string_view inner = body.substr(openLen, body.size() - openLen - closeLen);
+            const auto isBareKeyChar = [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c == '-';
+            };
             std::size_t cursor = 0;
-            while (cursor <= inner.size()) {
+            while (true) {
                 while (cursor < inner.size() && (inner[cursor] == ' ' || inner[cursor] == '\t')) {
                     ++cursor;
                 }
@@ -988,17 +1046,19 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
                     const char quote = inner[cursor++];
                     bool closed = false;
                     while (cursor < inner.size()) {
-                        if (quote == '"' && inner[cursor] == '\\' && cursor + 1 < inner.size()) {
+                        const char c = inner[cursor];
+                        if (quote == '"' && c == '\\' && cursor + 1 < inner.size()) {
                             segment.push_back(inner[cursor + 1]);
                             cursor += 2;
                             continue;
                         }
-                        if (inner[cursor] == quote) {
+                        if (c == quote) {
                             closed = true;
                             ++cursor;
                             break;
                         }
-                        segment.push_back(inner[cursor++]);
+                        segment.push_back(c);
+                        ++cursor;
                     }
                     if (!closed) return {};
                 } else {
@@ -1007,6 +1067,10 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
                            inner[cursor] != '\t') {
                         ++cursor;
                     }
+                    if (cursor == start) return {};
+                    for (std::size_t k = start; k < cursor; ++k) {
+                        if (!isBareKeyChar(inner[k])) return {};
+                    }
                     segment.assign(inner.substr(start, cursor - start));
                 }
                 if (segment.empty()) return {};
@@ -1014,11 +1078,9 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
                 while (cursor < inner.size() && (inner[cursor] == ' ' || inner[cursor] == '\t')) {
                     ++cursor;
                 }
-                if (cursor < inner.size() && inner[cursor] == '.') {
-                    ++cursor;
-                    continue;
-                }
-                break;
+                if (cursor >= inner.size()) break;
+                if (inner[cursor] != '.') return {};
+                ++cursor;
             }
             return segments;
         };
@@ -1104,8 +1166,15 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
             const std::string_view raw = lineAt(row);
             const bool structural = multilineQuote == '\0' && bracketDepth == 0;
             if (structural) {
-                const std::string_view body = trimView(raw);
+                std::string_view body = trimView(raw);
                 if (body.empty() || body.front() == '#') {
+                    scanLineState(raw);
+                    continue;
+                }
+                // TOML-R10-02 / T0.3: `[table] # note` and `key = "v" # note`
+                // must drop the comment before parsing (quote-aware).
+                body = trimView(stripTomlLineComment(body));
+                if (body.empty()) {
                     scanLineState(raw);
                     continue;
                 }
@@ -1120,6 +1189,10 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
                             closeTable(tables.back(), tables.back().lastContentRow);
                             tables.pop_back();
                         }
+                        // The nested header row is content of every surviving
+                        // ancestor, so `[a]`'s end row covers `[a.b]` and the
+                        // `[a]` fold collapses its whole child table too.
+                        for (TableFrame& frame : tables) frame.lastContentRow = row;
                         const std::int32_t parent = tables.empty() ? -1 : tables.back().scope;
                         const std::int32_t index = pushScope("module", path.back(), row, parent);
                         TableFrame frame;
@@ -1133,7 +1206,8 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
                     }
                 }
                 if (currentTable >= 0) {
-                    const std::size_t equals = body.find('=');
+                    // TOML-R10-02 / T0.3: quoted keys may contain `=`.
+                    const std::size_t equals = findTomlUnquotedEquals(body);
                     if (equals != std::string_view::npos && equals > 0) {
                         std::string label = trimmedCopy(body.substr(0, equals));
                         std::string_view keyLabel = label;
@@ -1154,7 +1228,10 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
                 }
             }
             if (!tables.empty()) {
-                tables.back().lastContentRow = row;
+                // Every content row belongs to the whole open table chain, so
+                // the outer `[a]` fold reaches the last row of its `[a.b]` child
+                // (TOML-R10-02 / T0.3 - previously only tables.back() grew).
+                for (TableFrame& frame : tables) frame.lastContentRow = row;
             }
             scanLineState(raw);
         }
@@ -1170,13 +1247,14 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
         // Indentation hierarchy: nested YAML keys keep their level, so the
         // breadcrumb path is `server.tls.cert` instead of three flat siblings
         // (HL-R7-04 / BR-47).
+        // TOML-R10-02 / T0.3: the TOML header branch and the never-taken
+        // `language == LanguageId::Yaml` guards that used to live below were
+        // dead code (TOML returns above); they are removed.
         struct IndentScope {
             Size indent = 0;
             std::int32_t scope = -1;
         };
         std::vector<IndentScope> stack;
-        std::vector<std::int32_t> danglingScopes;
-        std::vector<std::uint32_t> danglingStartRows;
         const auto closeScope = [&](std::int32_t index, std::uint32_t endRow) {
             Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
             setSpan(scope, scope.startRow, std::max<std::uint32_t>(scope.startRow, endRow));
@@ -1187,62 +1265,32 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
             while (indent < raw.size() && (raw[indent] == ' ' || raw[indent] == '\t')) ++indent;
             std::string_view body = trimView(raw.substr(indent));
             if (body.empty() || body.front() == '#') continue;
-            if (language == LanguageId::Yaml) {
-                if (body == "---" || body == "...") continue;
-            }
+            if (body == "---" || body == "...") continue;
             Size effectiveIndent = indent;
-            if (language == LanguageId::Yaml && body.size() > 1 && body.front() == '-' &&
-                (body[1] == ' ' || body[1] == '\t')) {
+            if (body.size() > 1 && body.front() == '-' && (body[1] == ' ' || body[1] == '\t')) {
                 body = trimView(body.substr(1));
                 effectiveIndent += 2;
                 if (body.empty() || body.front() == '#') continue;
             }
-            if (language == LanguageId::Toml && body.front() == '[') {
-                while (!stack.empty()) {
-                    closeScope(stack.back().scope, row > 0 ? row - 1 : 0);
-                    stack.pop_back();
-                }
-                const Size close = body.find(']');
-                std::string label =
-                    trimmedCopy(body.substr(1, close == std::string_view::npos ? body.size() - 1 : close - 1));
-                if (!label.empty() && label.front() == '[') label.erase(0, 1);
-                if (label.size() >= 1 && label.back() == ']') label.pop_back();
-                if (!label.empty()) {
-                    const std::int32_t index =
-                        pushScope("module", label, row, stack.empty() ? -1 : stack.back().scope);
-                    (void)index;
-                }
-                continue;
-            }
+            // `key:` / `"quoted key":` / `- key:`; a colon inside a URL value
+            // (https://) is never the first `:` + space delimiter.
             Size colon = std::string_view::npos;
-            if (language == LanguageId::Yaml) {
-                // `key:` / `"quoted key":` / `- key:`; a colon inside a URL value
-                // (https://) is never the first `:` + space delimiter.
-                Size search = 0;
-                bool quoted = false;
-                if (!body.empty() && (body.front() == '"' || body.front() == '\'')) {
-                    const char quote = body.front();
-                    const Size closeQuote = body.find(quote, 1);
-                    if (closeQuote != std::string_view::npos) {
-                        search = closeQuote + 1;
-                        quoted = true;
-                    }
+            Size search = 0;
+            if (!body.empty() && (body.front() == '"' || body.front() == '\'')) {
+                const char quote = body.front();
+                const Size closeQuote = body.find(quote, 1);
+                if (closeQuote != std::string_view::npos) search = closeQuote + 1;
+            }
+            while (search < body.size()) {
+                const Size candidate = body.find(':', search);
+                if (candidate == std::string_view::npos) break;
+                const bool delimiter = candidate + 1 == body.size() || body[candidate + 1] == ' ' ||
+                                       body[candidate + 1] == '\t';
+                if (delimiter) {
+                    colon = candidate;
+                    break;
                 }
-                while (search < body.size()) {
-                    const Size candidate = body.find(':', search);
-                    if (candidate == std::string_view::npos) break;
-                    const bool delimiter =
-                        candidate + 1 == body.size() || body[candidate + 1] == ' ' ||
-                        body[candidate + 1] == '\t';
-                    if (delimiter) {
-                        colon = candidate;
-                        break;
-                    }
-                    search = candidate + 1;
-                }
-                (void)quoted;
-            } else {
-                colon = body.find('=');
+                search = candidate + 1;
             }
             if (colon == std::string_view::npos || colon == 0) continue;
             std::string label = trimmedCopy(body.substr(0, colon));
@@ -1259,19 +1307,10 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
             const std::int32_t parent = stack.empty() ? -1 : stack.back().scope;
             const std::int32_t index = pushScope("module", std::move(label), row, parent);
             stack.push_back(IndentScope{effectiveIndent, index});
-            danglingScopes.push_back(index);
-            danglingStartRows.push_back(row);
         }
         while (!stack.empty()) {
             closeScope(stack.back().scope, lastRow);
             stack.pop_back();
-        }
-        for (std::size_t i = 0; i < danglingScopes.size(); ++i) {
-            const Scope& scope = impl_->scopes[static_cast<std::size_t>(danglingScopes[i])];
-            if (scope.endRow < scope.startRow) {
-                Scope& mutableScope = impl_->scopes[static_cast<std::size_t>(danglingScopes[i])];
-                setSpan(mutableScope, danglingStartRows[i], danglingStartRows[i]);
-            }
         }
         finishFolds();
         return;

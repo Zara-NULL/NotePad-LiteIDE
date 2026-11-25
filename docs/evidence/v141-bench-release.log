@@ -1,0 +1,30 @@
+Filters: [toolchain-bench]
+Randomness seeded to: 1442871990
+[toolchain-bench] round=1 direct_ms=579.3 vcvars_ms=2091.1
+[toolchain-bench] round=2 direct_ms=596.8 vcvars_ms=2037.1
+[toolchain-bench] round=3 direct_ms=594.0 vcvars_ms=2010.0
+[toolchain-bench] round=4 direct_ms=591.0 vcvars_ms=2060.2
+[toolchain-bench] round=5 direct_ms=600.5 vcvars_ms=2066.3
+[toolchain-bench] round=6 direct_ms=586.4 vcvars_ms=2052.4
+[toolchain-bench] round=7 direct_ms=629.2 vcvars_ms=1988.2
+[toolchain-bench] round=8 direct_ms=578.2 vcvars_ms=2037.2
+[toolchain-bench] round=9 direct_ms=587.7 vcvars_ms=2061.7
+[toolchain-bench] round=10 direct_ms=589.4 vcvars_ms=2000.4
+[toolchain-bench] round=11 direct_ms=589.2 vcvars_ms=1989.4
+[toolchain-bench] round=12 direct_ms=602.4 vcvars_ms=2099.7
+[toolchain-bench] rounds=12
+[toolchain-bench] source=D:\DSh workspace\NotePad-LiteIDE\samples/hello.cpp
+[toolchain-bench] env_cache_load_us=391
+[toolchain-bench] cmd_startup_ms=28.5
+[toolchain-bench] direct_env_bringup_banner_ms=100.0
+[toolchain-bench] vcvars_env_bringup_banner_ms=1639.6
+[toolchain-bench] env_bringup_saved_ms=1539.6
+[toolchain-bench] direct_compile_ms=590.2
+[toolchain-bench] vcvars_compile_ms=2044.8
+[toolchain-bench] total_saved_ms=1511.8
+[toolchain-bench] skip_rebuild_ms=6.4 first_build_ms=724.0 ok=1/1
+[toolchain-bench] skip_banner=使用缓存工具链: MSVC 19.51.36260 x64 (VS 2026) (缓存直注 0ms, /MP) (无改动跳过编译，缓存命中)
+[toolchain-bench] vcvars_reference_ms=1639.6 saved_floor_ms=1475.7
+===============================================================================
+All tests passed (8 assertions in 1 test case)
+

@@ -16,7 +16,11 @@
 //     AppPaths/workspace the rest of the app uses.
 #include "ui/MainWindow.hpp"
 
+#include <commdlg.h>
+
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -26,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "acp/AcpDiscovery.hpp"
 #include "acp/AcpWorkspace.hpp"
 #include "core/Encoding.hpp"
 #include "core/PathUtil.hpp"
@@ -41,6 +46,23 @@
 
 namespace npide::ui {
 namespace {
+
+// v1.4.1 (ACP-R10-01): the generic source-file picker hides .exe/.cmd/.bat, so
+// the Agent quick-settings "浏览…" button uses its own program filter instead.
+std::string ShowAgentProgramDialog(HWND owner) {
+    wchar_t buffer[MAX_PATH * 4]{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrTitle = L"选择 ACP Agent 可执行文件";
+    dialog.lpstrFilter =
+        L"ACP Agent 程序 (*.exe;*.cmd;*.bat)\0*.exe;*.cmd;*.bat\0所有文件 (*.*)\0*.*\0";
+    dialog.lpstrFile = buffer;
+    dialog.nMaxFile = static_cast<DWORD>(std::size(buffer));
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (::GetOpenFileNameW(&dialog) == FALSE) return std::string();
+    return npide::path::PathToUtf8(std::filesystem::path(std::wstring(buffer)));
+}
 
 std::string ReadDiskFile(const std::string& path, std::string* error) {
     const std::filesystem::path file(npide::path::PathFromUtf8(path));
@@ -71,31 +93,50 @@ void MainWindow::toggleAgentPanel() {
         AgentPanelHost host;
 
         // fs/read_text_file: unsaved live buffer first, disk second.
+        // v1.4.1 (ACP-R10-02 / RAC-75): the ACP transport invokes this from its
+        // worker thread, but `tabs_` is UI-owned. Marshal to the UI thread and
+        // wait with a bounded timeout (inline when already on the UI thread).
         host.readTextFile =
             [this](const std::string& path,
                    std::string* error) -> std::optional<std::string> {
-            for (const TabState& tab : tabs_) {
-                if (!tab.document || tab.document->isUntitled()) continue;
-                if (!npide::path::EqualI(npide::path::PathToUtf8(tab.document->path()),
-                                         path)) {
-                    continue;
+            const auto compute = [this, path, error]() -> std::optional<std::string> {
+                for (const TabState& tab : tabs_) {
+                    if (!tab.document || tab.document->isUntitled()) continue;
+                    if (!npide::path::EqualI(npide::path::PathToUtf8(tab.document->path()),
+                                             path)) {
+                        continue;
+                    }
+                    // SR-22: the agent must see exactly what the user sees,
+                    // including unsaved edits (never a stale on-disk copy).
+                    return tab.document->buffer().text();
                 }
-                // SR-22: the agent must see exactly what the user sees, including
-                // unsaved edits (never a stale on-disk copy).
-                return tab.document->buffer().text();
-            }
-            std::string diskError;
-            const std::string content = ReadDiskFile(path, &diskError);
-            if (!diskError.empty()) {
-                if (error != nullptr) *error = diskError;
+                std::string diskError;
+                const std::string content = ReadDiskFile(path, &diskError);
+                if (!diskError.empty()) {
+                    if (error != nullptr) *error = diskError;
+                    return std::nullopt;
+                }
+                return content;
+            };
+            const DWORD uiThread = ::GetWindowThreadProcessId(hwnd(), nullptr);
+            if (::GetCurrentThreadId() == uiThread) return compute();
+            auto promise = std::make_shared<std::promise<std::optional<std::string>>>();
+            std::future<std::optional<std::string>> future = promise->get_future();
+            queueUiTask([compute, promise]() { promise->set_value(compute()); });
+            if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+                if (error != nullptr) *error = "读取实时缓冲超时";
                 return std::nullopt;
             }
-            return content;
+            return future.get();
         };
 
         // fs/write_text_file (after the permission card approval): one undo group.
+        // v1.4.1 (ACP-R10-02 / RAC-75): marshal the document mutation to the UI
+        // thread (tabs_/undo groups are UI-owned); 30 s bound, inline when the
+        // caller already runs on the UI thread.
         host.applyWrite = [this](const std::string& path, const std::string& content,
                                  std::string* error) -> bool {
+            const auto compute = [this, path, content, error]() -> bool {
             for (std::size_t index = 0; index < tabs_.size(); ++index) {
                 TabState& tab = tabs_[index];
                 if (!tab.document || tab.document->isUntitled()) continue;
@@ -136,12 +177,26 @@ void MainWindow::toggleAgentPanel() {
             }
             setTransientMessage("Agent 已写入文件（未在编辑器中打开）");
             return true;
+            };
+            const DWORD uiThread = ::GetWindowThreadProcessId(hwnd(), nullptr);
+            if (::GetCurrentThreadId() == uiThread) return compute();
+            auto promise = std::make_shared<std::promise<bool>>();
+            std::future<bool> future = promise->get_future();
+            queueUiTask([compute, promise]() { promise->set_value(compute()); });
+            if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+                if (error != nullptr) *error = "应用写入超时";
+                return false;
+            }
+            return future.get();
         };
 
         // terminal/create: trusted executable + ProcessRunner (no shell).
+        // v1.4.1 (RAC-75): returns the bounded stdout+stderr tail and exit code
+        // so AcpClient can answer terminal/output + terminal/wait_for_exit.
         host.runTerminal = [this](const std::string& command,
                                   const std::vector<std::string>& arguments,
-                                  const std::string& cwd, std::string* error) -> bool {
+                                  const std::string& cwd, std::string* output,
+                                  int* exitCode, std::string* error) -> bool {
             if (services_ == nullptr) {
                 if (error != nullptr) *error = "服务未就绪";
                 return false;
@@ -180,6 +235,13 @@ void MainWindow::toggleAgentPanel() {
                 }
                 return false;
             }
+            if (exitCode != nullptr) *exitCode = static_cast<int>(result.exitCode);
+            if (output != nullptr) {
+                // Keep the tail bounded (256 KB) and valid UTF-8; the ACP client
+                // applies its own ring-buffer limit on top.
+                *output = npide::ui::AgentPanel::BoundTerminalOutput(
+                    result.stdoutBytes + result.stderrBytes, 256u * 1024u);
+            }
             setTransientMessage(result.exitCode == 0
                                     ? "Agent 终端命令已执行"
                                     : ("Agent 终端命令退出码 " +
@@ -187,23 +249,49 @@ void MainWindow::toggleAgentPanel() {
             return true;
         };
 
-        auto trustPolicy = std::make_shared<npide::ToolchainTrustPolicy>(
-            npide::ToolchainTrustPolicy::buildContext(
-                services_->paths, {npide::path::PathToUtf8(workspaceRoot_)}));
-        // The shared_ptr is kept alive by this std::function capture for as long
-        // as the panel's host lives; AcpClientOptions only stores a raw pointer.
-        host.trustPolicy = [trustPolicy]() -> void* {
-            return static_cast<void*>(trustPolicy.get());
+        // v1.4.1 (ACP-R10-02 / RAC-75): rebuild the trust policy from the *current*
+        // workspace root on every launch/query. The old code built it once when
+        // the panel was created, so switching folders kept a stale policy.
+        host.trustPolicy = [this]() -> void* {
+            acpTrustPolicy_ = std::make_shared<npide::ToolchainTrustPolicy>(
+                npide::ToolchainTrustPolicy::buildContext(
+                    services_->paths, {npide::path::PathToUtf8(workspaceRoot_)}));
+            return static_cast<void*>(acpTrustPolicy_.get());
         };
         host.workspaceRoot = [this]() {
             return npide::path::PathToUtf8(workspaceRoot_);
         };
         host.pickExecutable = [this]() -> std::string {
-            std::filesystem::path picked;
-            if (!ShowOpenFileDialog(hwnd(), &picked) || picked.empty()) return {};
-            return npide::path::PathToUtf8(picked);
+            const std::string picked = ShowAgentProgramDialog(hwnd());
+            if (!picked.empty()) return picked;
+            std::filesystem::path fallback;
+            if (!ShowOpenFileDialog(hwnd(), &fallback) || fallback.empty()) return {};
+            return npide::path::PathToUtf8(fallback);
         };
         host.invalidate = [this]() { invalidateAll(); };
+
+        // v1.4.1 (AGENT-R10-01 / BR-87): quick settings are persisted under the
+        // config.json "acp" node through AppSettings::SaveTo; discovery stays
+        // local-only (AcpDiscovery never touches the network).
+        host.loadAcpSettings = [this]() -> npide::AcpSettings {
+            return services_ != nullptr ? services_->settings.acp : npide::AcpSettings{};
+        };
+        host.saveAcpSettings = [this](const npide::AcpSettings& acp) {
+            if (services_ == nullptr) return;
+            services_->settings.acp = acp;
+            if (services_->config == nullptr) return;
+            services_->settings.SaveTo(*services_->config);
+            std::string saveError;
+            services_->config->save(&saveError);
+        };
+        host.discoverProfiles = [this]() -> std::vector<npide::acp::AcpAgentProfile> {
+            if (services_ == nullptr) return std::vector<npide::acp::AcpAgentProfile>{};
+            return npide::acp::DiscoverAcpAgents(services_->paths.baseDir, workspaceRoot_,
+                                                 services_->settings.acp,
+                                                 services_->settings.acp.autoDiscover);
+        };
+        // ThemeManager tokens (5 built-ins incl. High Contrast) drive the dock.
+        host.theme = [this]() -> const Theme* { return &theme_.theme(); };
 
         agentPanel_->bindHost(std::move(host), &fonts_);
         agentPanel_->setCommands(&commands_);

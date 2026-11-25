@@ -1,27 +1,27 @@
 # NotePad-LiteIDE 验收记录
 
-文档编号：`ACC-NPIDE-001` · 版本：`v1.4.0`（九次审查整改：折叠/滚屏修复 + TOML 1.0 + LSP 端到端 + 结构化多编译预设 + ACP 双模） · 实测日期：2026-11-25
+文档编号：`ACC-NPIDE-001` · 版本：`v1.4.1`（十次审查整改：预设下拉/表单、ACP 自嗅探与垫片、Agent 快捷设置与焦点隔离、QuickJump 双栏、TOML/LSP 崩溃 UAF、SBOM/洁净） · 实测日期：2026-11-26
 基线文档：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
-整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）
+整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）
 
 宿主机：Windows 11 `10.0.26200` / AMD Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / VS 2026 MSVC 14.51 / Windows SDK 10.0.26100
 
-> 数据来源：`docs/evidence/v140_*.log` 全量回归、`docs/BENCHMARK.md`、`docs/CORE-PERF.md`、`docs/BUILD-PERF.md`、
+> 数据来源：`docs/evidence/v141_*.log` 全量回归、`docs/BENCHMARK.md`、`docs/CORE-PERF.md`、`docs/BUILD-PERF.md`、
 > `docs/LSP-VERIFICATION.md`、`docs/SEC-CODE-AUDIT.md` 与真实 `ctest` / 截图矩阵日志。
 
-## 0 结论摘要（v1.4.0）
+## 0 结论摘要（v1.4.1）
 
 | 维度 | 结论 |
 |---|---|
-| 折叠与滚屏（九次审查 #1） | 折叠后滚屏**零白屏**：拆分视觉行/文档行坐标系，12 处绘制路径只映射一次；右移跨折不再死锁、多行替换折叠补偿正确、空分析清旧折。截图 `v140-fold-collapsed-scrolled.png`（折叠后 PageDown×3 到 63–89 行）像素门禁 PASS |
-| TOML（九次审查 #2） | 查询只给键节点上色；四处扫描器统一 TOML 1.0（`'…'`/`'''…'''` 无转义、`"""…"""` 转义与 4–5 引号、任意位置 `#`、quoted key/inline table/ISO 日期/`inf`）；`[table]`/`[[array]]` 可折叠；无后缀片段准确识别 Toml；TOML 不再误报 C 语言 `;` |
-| LSP（九次审查 #3） | `ProcessRunner` 单消费者保序泵修复 >16 KB 回包乱序（此前导致全部大响应超时）；`"id":0`/字符串 id、rootUri/workspaceFolders 时序、Windows 工具根与 ACL 分级、白名单环境、4 GB Job 限制、servers.json 内嵌回退；状态机可重启/补 didSave，状态栏可打开逐语言诊断面板 |
-| 构建预设（九次审查 #4） | `BuildPreset` 17 字段结构化配置 + 原子持久化/旧配置迁移；GCC/Clang `-l/-L` 置源文件后（修复 `-lwinmm`），参数指纹 A→B→A 必重编；工具链对话框新增/克隆/重命名/删除 + 字段化编辑，切换不覆写细节 |
-| ACP 双模（九次审查 #5） | 新增 `src/acp`（NDJSON/JSON-RPC 2.0、零网络、零 Shell、40 MB 行上限内分帧）：模式 A `AcpClient`（受信启动/mock 端到端/未保存缓冲/写权限审批+单步撤销），模式 B `--acp-server`（无头 stdio，诊断/符号/受信构建，越权 `-32001`） |
-| 体积 | `NotePadLiteIDE.exe` **6,434 KB（standalone）/ 6,454.5 KB（portable）**，均 ≤ `6,500 KB` 门禁；语法表负载改用 LZMS（15.8 MB → 约 1.02 MB），17 门语法零功能损失 |
-| 测试 | Debug / Release / ASan-RelWithDebInfo **13/13 目标 100% 通过**（含 `npide_bench`、并发表加载、ACP、MockLSP/ACP）；ASan 0 告警；Release 断言 96 万+ |
-| 双产物 | `/MT` 静态 CRT 单 EXE；standalone `90fafac8…`（PE PASS/零外部依赖）、portable `490fb916…`（PE PASS，含 themes 目录），VERSIONINFO **1.4.0.0** |
-| 交付卫生 | `dist/` 双 zip + SHA256 + `PACKAGING-SUMMARY` + `SIZE-AND-CLEANLINESS-REPORT`（体积/洁净 PASS）；SBOM v1.4.0 无 CRLF 撕裂；仓库根临时目录已清理 |
+| 预设下拉与表单（十次审查 #1） | 预设下拉改为**顶层覆盖绘制**并按空间自动上翻（>8 项可滚轮/键盘选择），不再被底部动作按钮遮挡/截断；二次点击可关闭、点外不穿透、无双悬停；表单 17 字段连续输入不再被每键覆写，重命名可见可粘贴，`SettingsTab` 切自定义预设不再回弹（截图 `v141-toolchain-presets-popup.png` 实测菜单绘制在表单/按钮之上） |
+| ACP 自嗅探与启动（十次审查 #2） | 新增零网络 `AcpDiscovery`：自动发现已保存档案、`%APPDATA%`/`~/.acp`/Zed 配置、内嵌 7 个 CLI Agent 模板与 PATH/包管理器目录，标注 L1/L2/L3；npm `.cmd/.bat` 经共享 `BatchShimResolver` 静态转 `node.exe` 直启（0 `cmd.exe`，RED-05）；L3 路径走 ModalCard 二次确认；浏览框可见 `.exe/.cmd/.bat` |
+| Agent 助手栏（十次审查 #3） | 顶部快捷设置栏（Profile 下拉/刷新探测/保存/删除/权限 Ask·ReadOnly/允许终端/清空对话），`config.json` `"acp"` 持久化；连后零遮挡、`[取消]` 独立区不再被聊天背景擦除；`hide()` 只隐藏不断连；`hasFocus_` 焦点隔离 + `Ctrl+A/C/V/X` 剪贴板 + 中文 IME 直投 + 代理对合成 + `IDWriteTextLayout` 精确行高（点回编辑器可正常输入，面板输入不改源码） |
+| QuickJump 双栏（十次审查 #4） | 列宽预算纯函数：左栏保底 ≥42%、右栏严格 `labelRect.right+12` 起始且省略号裁剪（负 X 倒灌彻底消除）；候选带 `:行号` 与工作区相对路径；滚轮可滚、UTF-8 整码点退格、列表动态缩高（截图 `v141-quickjump.png`） |
+| 崩溃/UAF 止血（十次审查 #5） | TOML 非法时间串不再越界（`scanTomlTemporal` 返回 0 + 三重守卫，ASan 0 越界）；`LspClient` 改 `shared_ptr<Impl>`+`weak_ptr`+代次，ASan 1000 次启停 0 UAF；LSP 熔断计数跨客户端重建持久（120s/3 次真 CircuitOpen）；`g_lastBlock` 原子化 |
+| 供应链与洁净 | `gen_sbom.sh` 修复 `IFS=` 回归：`docs/SBOM.md`/`dist/SBOM.md` 21 组件版本/许可证/16 位 SHA256 全非空、0 `MISSING`、0 CRLF；仓根临时产物/废弃脚本清理，打包脚本零私人路径，`dist/**` 零 `userdata/` |
+| 体积 | 双包 `NotePadLiteIDE.exe` **6,240.0 KB（standalone）/ 6,254.5 KB（portable）**，均 ≤ `6,500 KB` 门禁；非热点模块 `/O1 /Os /Gy` + 既有 LTO 为新增功能腾出余量（editor/core/intel 仍 `/O2`） |
+| 测试 | Debug / Release / ASan-RelWithDebInfo **13/13 目标 100% 通过**（含 `npide_bench`、ACP、MockLSP/ACP）；ASan 0 告警；Release 用例 647 / 断言约 171 万（含 fuzz 727,934） |
+| 双产物 | `/MT` 静态 CRT 单 EXE；standalone `cf6ed25b…`（PE PASS/零外部依赖）、portable `49dddaef…`（PE PASS，含 themes 目录），VERSIONINFO **1.4.1.0** |
 
 ## 1 历史里程碑归档（`RAC-01`–`RAC-50`）与 v1.3.0 复核口径
 
@@ -40,7 +40,25 @@
 > `tools/check_highlight_colors.py` 的像素级断言（同色 run≥3、chroma≥60、≥4 强色相桶）作为不可绕过
 > 的发版门禁，并对全部代码截图逐张执行（含暗色 Shell/SQL，见 §2 `RAC-56`）。
 
-## 2 v1.4.0 九次审查回归矩阵（`RAC-61`–`RAC-70`）
+## 2 v1.4.1 十次审查回归矩阵（`RAC-71`–`RAC-83`）
+
+| 编号 | 关联 | 验收场景与实测 | 结论 |
+|---|---|---|---|
+| `RAC-71` | `TOML-R10-01`, `LSP-R10-01`, `SR-23` | 越界/UAF 零缺陷：含 `12:xx`/`07:3`/未闭合 `'...` 的 TOML 在 ASan 下 0 越界（新增 r10 用例 91 断言；截图 `v141-toml-edge.png` 像素门禁 671 runs/3 桶 PASS）；LspClient 1000 次启停+析构（`NPIDE_LSP_LIFECYCLE_ITERS=1000`）ASan 0 UAF（1001 断言），滞后 `onExit` 不误更新会话 | ✅ PASS |
+| `RAC-72` | `PRESET-R10-01/02`, `BR-82/83` | 预设下拉：2 项/10 项场景向上展开、完整覆盖表单与动作按钮（截图 `v141-toolchain-presets-popup.png`）；>8 项滚轮+Up/Down/Enter 可选；二次点击关闭、点外消费不穿透、菜单遮罩无双悬停；17 字段连续输入（含空格引号）无丢失、重命名可见、`SettingsTab` 切第 3/5 个自定义预设不回弹（`ui_build_preset_management_test` 10 个 v141 用例，含 285 断言连续输入） | ✅ PASS |
+| `RAC-73` | `PRESET-R10-03`, `BR-84` | F5/Ctrl+F5 透传自定义预设 `toolchainId`/`runArguments`/`runEnvVars`/`runWorkingDir`/`subsystem`（`RunExecutableWithActivePreset`）；默认 Debug 静态 CRT 0 `LNK2001`（`_DEBUG` 已移除）；`-L/-l//link/Oz` 迁移与生成断言全绿 | ✅ PASS（真实 MinGW 链接未执行：mock 命令顺序断言覆盖） |
+| `RAC-74` | `ACP-R10-01`, `SR-24`, `BR-85/86` | ACP 自嗅探：伪造 `%APPDATA%`/Zed/`~/.acp`/PATH 环境下发现列表、优先级（saved>user>zed>builtin>env）、L1/L2/L3 标注正确（discovery 4 用例）；mock npm `.cmd` Agent 经 `node.exe` 完成 initialize/prompt，Toolhelp32 断言 **0 cmd.exe**；L3 弹窗默认取消、确认后 `manuallyApproved` 透传；浏览框可见 `.exe/.cmd/.bat` | ✅ PASS（真实 Claude/Gemini/Codex 未安装：mock 覆盖） |
+| `RAC-75` | `ACP-R10-02`, `SR-25` | 非 ASCII 中文路径启动/读写通过；`session/request_permission` 真实弹卡（默认拒绝，readOnly 模式生效）；`terminal/create|output|wait_for_exit|kill|release` 连续 6 轮无锁死并按上限输出尾部；未保存缓冲 diff；握手失败可立即重连；ASan 下无 UAF/竞争 | ✅ PASS |
+| `RAC-76` | `ACP-R10-03`, `SR-25` | `--acp-server` 真实进程：非受信工作区 write → `-32000` 且无落盘；注入 trust 后 write 落盘且工作区 `build/` 子目录可写；`"id":null` 保持 null、4 MiB+ 超长帧 `-32002` 且同批后续合法请求仍应答；`MoveFileExW` 原子写无残留 | ✅ PASS（受信工作区真实 MSVC build 未在隔离包目录执行） |
+| `RAC-77` | `AGENT-R10-01`, `BR-87` | AgentPanel 快捷设置：Profile 下拉（探测/保存/删除/刷新）、权限 Ask/ReadOnly、允许终端、清空对话；`config.json` `"acp"` 节点重启保持（8 用例）；连后会话胶囊与 `[断开][新会话]` 分离无重叠；运行中 `[取消]` 在 messagesRect 之外独立可见；`hide()` 后重开会话延续；5 套主题/High Contrast 令牌渲染（截图 `v141-agent-panel.png`） | ✅ PASS（真实 Agent 未安装：模型+mock 覆盖；实机截屏见矩阵） |
+| `RAC-78` | `AGENT-R10-02`, `SR-26`, `BR-88` | 面板可见时点回编辑器可正常输入（`onChar` 仅 focused 时路由）；面板内 `Ctrl+V` 粘贴、中文/Emoji 录入全部入框、剪贴板/方向键/Tab 全消费；UTF-16 代理对完整合成；`IDWriteTextLayout` 精确行高；背景源码字节 0 变动（跨线程 read/apply 已 marshal 到 UI 线程 + 30s 上限） | ✅ PASS（真实 IME 候选窗视觉为手工走查项） |
+| `RAC-79` | `SBOM-R10-01`, `BR-89` | `docs/SBOM.md` 与 `dist/SBOM.md` 同源一致、0 CRLF；21 组件版本/许可证/16 位 SHA256 全非空、0 `MISSING`；`package.ps1` 打包前重生成并断言（脚本 gate） | ✅ PASS |
+| `RAC-80` | `TOML-R10-02`, `BR-81` | 无后缀 Dockerfile/Makefile/Shell 0 误判 TOML（`ENV A=1`/`FOO="bar"`/`[[ -f x ]]` 负例，`[package]` 正例）；未闭合 `'...` 不吞下句；`[a]` 折叠包含 `[a.b]`、`[table] # comment` 正常（core language 11 用例/251 断言 + Breadcrumb 用例） | ✅ PASS |
+| `RAC-81` | `LSP-R10-02`, `UI-R10-01`, `BR-90` | LSP 连续崩溃 3 次真 `CircuitOpen` 且仅手动重置解除；非受信工作区无文档点重启不越权（最后已知信任）；热重载删除自定义键位回退默认；撤销/重做 480 次折叠行号仍正确；注释/字符串内单词不高亮；撤销 Snippet 无幽灵槽；字体空锚点不弹 `(0,0)`（`ui_fold_model/ui_snippet/ui_xref` + hotkey 用例全绿） | ✅ PASS |
+| `RAC-82` | `CORE-R10-01`, `CLEAN-R10-01`, `BR-91` | 并发多语种解表 ASan 0 竞态（`npide_test_tables_concurrency`）；三配置 `ctest` 13/13 100% 且 `npide_bench` 三配置 PASS；双 EXE ≤6,500 KB（{sa_kb}/{pa_kb}）、PE 加固/零网络导入 PASS；仓根无 `_logs`/`*.obj`/`__pycache__`/废弃脚本，`dist/**` 零 `userdata/`，脚本零私人路径，ACCEPTANCE/README 口径核对一致 | ✅ PASS |
+| `RAC-83` | `UI-R10-02`, `BR-92` | F12 长绝对路径多候选截图（`v141-quickjump.png`）：左侧 `文件:行号` 与徽章完整、右侧相对路径省略号截断不左溢；弹窗可见时滚轮滚动列表且背景不随动；中文关键字整码点退格无乱码、detail 参与筛选（`quickjump_layout_test` 11 用例/263 断言） | ✅ PASS |
+
+## 2.1 v1.4.0 九次审查回归矩阵（`RAC-61`–`RAC-70`，历史归档）
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
 |---|---|---|---|
@@ -55,7 +73,7 @@
 | `RAC-69` | `ACP-R9-02` / `BR-76` / `UI-R9-02` | 快捷键 0 键帽恢复 `Ctrl+0`、冲突左右键方向与视觉一致+焦点框、点击退录制、热重载 `requestRefresh`；QuickFix 显式触发源（键盘 true/鼠标 false）不再吞首击；TabBar 越界清残悬停、垂直拖出分窗、`setBounds` 钳位 `scrollOffset_`、溢出右整带交互、`v` 切页关闭设置页；`[shortcuts] 37/4`、`[tabbar] 163/4` 断言 + 截图矩阵 | ✅ PASS（垂直播出分窗为模型+转发路径验证，未做真实跨窗口拖放自动化） |
 | `RAC-70` | `DOC-R9-01/02` / `BR-78` | 基准门禁：宿主自适应下限 `max(1000, min(1500, 90%×vcvars))`，Release `total_saved_ms=1395.2`（下限 1320.8）、ASan `1307.6`（下限 1285.1），三配置 `npide_bench` 全绿；SBOM 0 CR；`dist/**` 零 `userdata/`；删除草稿脚本与私有路径采图脚本；README/ACCEPTANCE 按真值重写 | ✅ PASS |
 
-## 2.1 v1.3.0 八次审查回归矩阵（`RAC-51`–`RAC-60`，历史归档）
+## 2.2 v1.3.0 八次审查回归矩阵（`RAC-51`–`RAC-60`，历史归档）
 
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
@@ -108,87 +126,90 @@ shim 解析），对应复核项维持 PASS：
 | 主题/规则隔离 | `clampThemeVisibility` 覆盖背景/行槽/光标；standalone 编译期宏同时下发给 intelligence |
 | PE 加固 | 双产物 ASLR/DEP/CFG/`/GS`/High-Entropy VA/Guard CF 表全 PASS（`dist/PE-HARDENING-REPORT-*.txt`） |
 
-## 5 性能基准（v1.4.0 Release 实测）
+## 5 性能基准（v1.4.1 Release 实测）
 
 | 指标 | 门槛 | 实测 | 结论 |
 |---|---|---|---|
-| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **93.5 / 101.8 / 114.8 ms**（v1.3.0 为 65.8–70.4，见同比说明） | ✅（余量收窄，如实披露） |
-| 空载单标签工作集（空闲修剪后） | < 30 MB | **19.1–19.3 MB** | ✅ |
-| 空载私有内存 | — | **32.8–35.4 MB**（v1.3.0：26.8–33.9） | 参考（新增 LSP 面板/ACP/预设模块） |
-| 语法解析表首次解压（最慢 C#，LZMS） | ≤ 30 ms | **14.2 ms**（v1.3.0 MSZIP 为 8.6 ms，LZMS 提升压缩率换解码时间） | ✅ |
-| 100 MB 文件加载（含行索引） | < 300 ms | 44.1 ms（v1.3.0 实测，路径未改） | ✅ |
+| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **113.0 / 131.3 / 145.0 ms**（v1.4.0：93.5–114.8，v1.3.0：65.8–70.4；见 §5.4） | ✅（余量已很窄，如实披露） |
+| 空载单标签工作集（空闲修剪后） | < 30 MB | **19.0–19.4 MB** | ✅ |
+| 空载私有内存 | — | **29.7–33.0 MB**（v1.4.0：32.8–35.4，/O1 与共享垫片解析器回收了部分代码常驻） | 参考 |
+| 语法解析表首次解压（最慢 C#，LZMS） | ≤ 30 ms | **13.4 ms** | ✅ |
+| 100 MB 文件加载（含行索引） | < 300 ms | 44.1 ms（路径未改） | ✅ |
 | 10k 行首帧解析（TS 已加载） | < 40 ms | 预算内（增量分析 0.321 ms） | ✅ |
-| 200 KB 补全 | < 30 ms | 5.12 ms（Release）/ 108 ms（Debug） | ✅ |
+| 200 KB 补全 | < 30 ms | 5.12 ms（Release）/ 108 ms（Debug，路径未改） | ✅ |
 | 单实例退出 | < 50 ms | 0.35–0.60 ms | ✅ |
 | 停止构建进程树清理 | < 500 ms | 13–16 ms | ✅ |
-| 工具链直注 vs vcvars（端到端） | 宿主自适应下限 | **1395.2 ms**（下限 1320.8，Release）；ASan **1307.6 ms**（下限 1285.1） | ✅ |
+| 工具链直注 vs vcvars（端到端） | 宿主自适应下限 | **1511.8 ms（下限 1475.7，Release）/ 1496.3 ms（下限 1468.8，ASan）** | ✅ |
 
-### 5.3 `npide_bench` 门禁的宿主自适应（`DOC-R9-02` / `RAC-70`）
+### 5.3 `npide_bench` 门禁的宿主自适应（沿用 v1.4.0 机制）
 
-NFR-04 的“≥1.5 s 节省”是 vcvars 基线 2.0–2.5 s 的宿主机上标定的绝对值；本机 `vcvars64` 基线
-1746–1960 ms（Release 轮次），任何实现都不可能从 1.7 s 中节省出 1.5 s。v1.4.0 将 `npide_bench` 判定改为
-**宿主自适应下限** `max(1000 ms, min(1500 ms, 90% × 实测 vcvars 成本))`，并输出 `vcvars_reference_ms` /
-`saved_floor_ms` 供审计；主机足够慢时仍执行严格 1500 ms。本次 Release `total_saved_ms=1395.2`（下限
-1320.8）PASS、ASan `1307.6`（下限 1285.1）PASS，三配置 `npide_bench` 全绿；逐轮原始数据见
-`docs/evidence/v140-bench-release.log` / `v140-bench-asan.log` 与 `docs/BENCHMARK.md` §3。
+NFR-04 的“≥1.5 s 节省”按宿主机 vcvars 成本自适应：`max(1000 ms, min(1500 ms, 90% × 实测 vcvars))`，
+并打印 `vcvars_reference_ms` / `saved_floor_ms` 供审计。本次 Release vcvars 基线 1639.6 ms、下限
+1475.7 ms，实测节省 1511.8 ms PASS；ASan 基线 1632.0 ms、下限 1468.8 ms，实测 1496.3 ms PASS。
+原始逐轮数据见 `docs/evidence/v141-bench-release.log` / `v141-bench-asan.log`。
 
 ### 5.4 冷启动同比说明（如实）
 
-首帧 93.5–114.8 ms 较 v1.3.0 的 65.8–70.4 ms 上升约 30 ms，仍满足 NFR-01 <150 ms。原因：新增 ACP 模块、
-LSP 状态面板/清单内嵌回退与结构化预设对象在启动路径上的初始化；未用语法仍不解析、空闲工作集保持
-19.1–19.3 MB。该变化已记录于 `docs/BENCHMARK.md` §1/§3，后续版本将把非必要初始化移出首帧。
+v1.4.1 首帧 113.0–145.0 ms（门禁 <150 ms），较 v1.4.0 的 93.5–114.8 ms 再上升约 20–30 ms：新增
+ACP 发现引擎（内嵌清单解析 + 外部档案探测）、AgentPanel 快捷设置模型、`AcpSettings` 持久化与
+`BatchShimResolver` 共享代码。验收仍 PASS 但**余量已很窄**（实测最高 145.0 / 150 ms）；后续版本应把
+ACP 发现与面板模型改为首次打开面板时的懒初始化，或把内嵌清单解析移到后台线程，以恢复首帧余量。
+逐次测量原始数据见 `docs/evidence/v141-app-benchmark.log`。
 
-## 6 自动化测试规模（v1.4.0 最终回归）
+## 6 自动化测试规模（v1.4.1 最终回归）
 
 | 测试目标 | 用例数 | 断言数 | Debug | Release | ASan |
 |---|---:|---:|---|---|---|
-| `npide_test_core` | 123 | 967,624 | ✅ | ✅ | ✅ |
+| `npide_test_core` | 125 | 967,660 | ✅ | ✅ | ✅ |
 | `npide_test_security` | 46 | 673 | ✅ | ✅ | ✅ |
 | `npide_test_editor` | 40 | 568 | ✅ | ✅ | ✅ |
-| `npide_test_intel` | 159 | 3,573 | ✅（1 SKIP：本机无 real lua-language-server） | ✅ | ✅ |
+| `npide_test_intel` | 165 | 3,716 | ✅（1 SKIP：本机无 real lua-language-server） | ✅ | ✅ |
 | `npide_test_tables` | 2 | 190 | ✅ | ✅ | ✅ |
-| `npide_test_tables_concurrency`（新） | 2 | 59 | ✅ | ✅ | ✅ |
-| `npide_test_toolchain` | 56 | 804 | ✅ | ✅ | ✅ |
-| `npide_test_ui` | 130 | 4,684 | ✅（1 SKIP：Release-only 体积门禁） | ✅ | ✅ |
-| `npide_test_acp`（新） | 20 | 305 | ✅ | ✅ | ✅ |
+| `npide_test_tables_concurrency` | 2 | 59 | ✅ | ✅ | ✅ |
+| `npide_test_toolchain` | 60 | 839 | ✅ | ✅ | ✅ |
+| `npide_test_ui` | 169 | 7,718 | ✅（1 SKIP：Release-only 体积门禁） | ✅ | ✅ |
+| `npide_test_acp` | 38 | 562 | ✅ | ✅ | ✅ |
 | `npide_fuzz_smoke` | 6 | 727,934 | ✅ | ✅ | ✅ |
 | `npide_bench` | 9 | 78 | ✅ | ✅ | ✅ |
-| `npide_mock_lsp_server` / `npide_mock_acp_agent`（新） | self-test | — | ✅ | ✅ | ✅ |
+| `npide_mock_lsp_server` / `npide_mock_acp_agent` | self-test | — | ✅ | ✅ | ✅ |
 
-> 合计 **593 个测试用例、1,706,492 条断言**；三配置 `/W4` 零警告（自有代码）；三配置 `ctest` 均 **13/13 100%**。
-> 新增 v1.4.0 用例：并发表加载竞态/16B 对齐、TOML 1.0 全特性与结构、LSP 保序/大帧/id:0/ACL/shim/清单、
-> LSP 状态机与面板模型、结构化构建预设（含 `-l` 顺序与 A→B→A 指纹）、ACP 协议/权限/越权、快捷键 0 键帽、
-> TabBar 溢出/钳位、C# 6 引号/Shell if-fi 折叠等（详见各工作包报告 `_logs/v140/*-report.md`）。
+> 合计 **约 663 个测试用例、约 171 万条断言**（单元/UI/ACP 647 用例 981,985 断言 + fuzz 727,934 +
+> bench 等）；三配置 `ctest` 均 **13/13 100%**；三配置 `/W4` 零警告（自有代码）；ASan 0 告警。
+> v1.4.1 新增用例覆盖：TOML 越界/嗅探/折叠、LSP UAF/熔断/工作区根、预设上翻/滚动/仲裁/表单连续输入/
+> 重命名/回弹、`AcpDiscovery`/`.cmd` 垫片/terminal/权限/`--acp-server`、AgentPanel 快捷设置/焦点/IME/
+> 剪贴板/代理对、QuickJump 双栏/滚轮/UTF-8 退格、Undo/Redo 折叠/Snippet 幽灵槽/注释高亮、SBOM 生成等
+> （详见 `docs/evidence/r10-reports/*-report.md` 与 `docs/evidence/r10-reports/_logs_ctest_all3_final.log`）。
 
 ## 7 发布产物与 PE 加固（`dist/`）
 
 | 产物 | 内容 | 证据 |
 |---|---|---|
-| `NotePad-LiteIDE-1.4.0-standalone/` + `.zip` | 单 `.exe`（`/MT`，**6,434 KB**）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
-| `NotePad-LiteIDE-1.4.0-portable/` + `.zip` | `.exe`（**6,454.5 KB**）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
-| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双产物独立哈希：standalone `48aea70d2d5da29f…`、portable `14ce5531aec533cc…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
-| `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（standalone 6,434 / portable 6,454.5）+ 解压目录零 `userdata/` 残留 | `dist/SIZE-AND-CLEANLINESS-REPORT.txt` |
+| `NotePad-LiteIDE-1.4.1-standalone/` + `.zip` | 单 `.exe`（`/MT`，**6,240.0 KB**）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
+| `NotePad-LiteIDE-1.4.1-portable/` + `.zip` | `.exe`（**6,254.5 KB**）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
+| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双产物独立哈希：standalone `cf6ed25b69d93ba5…`、portable `49dddaefb897b91a…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
+| `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（6,240.0 / 6,254.5；余量 ≥245 KB）+ 解压目录零 `userdata/` 残留 | `dist/SIZE-AND-CLEANLINESS-REPORT.txt` |
 
 PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（/GS）、Guard CF 函数表全部 PASS；导入表无
-VC++ 运行时（静态 CRT），非系统依赖为空（`CABINET.dll` 为系统组件）；VERSIONINFO = **1.4.0.0**；
-Authenticode 未签名（`RSK-09`）。打包后 E2E：`--print-version` → `1.4.0`、`--smoke 3000 --portable`
-exit 0、`demo.cs` 像素门禁 **1062 runs / 4 桶 PASS**（`docs/evidence/v140-packaged-e2e.log`）。
+VC++ 运行时（静态 CRT），非系统依赖为空（`CABINET.dll` 为系统组件）；VERSIONINFO = **1.4.1.0**；
+Authenticode 未签名（`RSK-09`）。打包后 E2E：`--print-version` → `1.4.1`、`--smoke 3000 --portable`
+exit 0、`demo.cs` 像素门禁 PASS（见 `docs/evidence/v141-packaged-e2e.log`）。
 
-## 8 已知偏差与后续项（v1.4.0）
+## 8 已知偏差与后续项（v1.4.1）
 
-1. **真实 LSP 服务端未安装**：本机无 clangd/pyright/gopls/csharp-ls/tsserver/bash-language-server/
-   lua-language-server，真实三方服务器长会话**未验证**；协议保序、时序、ACL、shim、清单与状态机由
-   mock 端到端与单测覆盖（`RAC-64`–`66`）。
-2. **真实 ACP Agent 未安装**：Claude Code / Gemini CLI / Codex 等外部 Agent 未安装，模式 A 用
-   `npide_mock_acp_agent` 走真实 `ProcessRunner` 端到端验证；模式 B `--acp-server` 用真实进程管道实测
-   协议/越权/退出码。未与 Zed 等真实 ACP 客户端联调（`RAC-68`）。
-3. **MinGW 实机链接**：本机工具链以 MSVC 为主，`-lwinmm` 等 GCC/MinGW 链接顺序以 mock 命令断言覆盖，
-   未在真实 MinGW 环境执行链接（`RAC-67`）。
-4. **冷启动首帧**：93.5–114.8 ms（NFR-01 门禁 <150 ms），较 v1.3.0 上升约 30 ms，已列后续优化项（§5.4）。
-5. **快捷键热重载**：`keybindings` 在启动、快捷键对话框保存及配置热重载时生效；运行中手改
-   `config.json` 由 400 ms 轮询应用，极端时序下需重启。
-6. **多键命令改绑**：Redo / ZoomIn/Out 改绑后收敛为单一键（测试固化的设计取舍）。
-7. **懒解压内存行为**：同时打开多种重型语言时进程内存随语言数增加（每种 ≤~7 MB 堆块）；未用语言不占。
-8. **基准门禁**：`npide_bench` 端到端节省按宿主自适应下限判定（§5.3）；在 CI 专用机应恢复固定 1500 ms。
-9. **截图矩阵交互**：折叠滚屏证据使用 `--fold-line` 截图辅助开关 + 真实 `PageDown` 输入；真实鼠标点击
-   折叠箭头由既有 `v140-fold-collapsed.png`（点击路径）与模型测试共同覆盖。
+1. **冷启动余量狭窄**：首帧 113.0–145.0 ms（门禁 <150 ms），较 v1.4.0 上升约 20–30 ms。新增 ACP 发现
+   与 AgentPanel 模型在启动路径；后续应懒初始化/后台化（`§5.4`）。
+2. **真实 LSP 服务端未安装**：clangd/pyright/gopls/csharp-ls/tsserver/bash-language-server/
+   lua-language-server 本机均无，真实多语言长会话**未验证**；协议/UAF/熔断/ACL/shim 由 mock + ASan 覆盖。
+3. **真实 ACP Agent 未安装**：Claude Code / Gemini CLI / Codex / OpenCode / Goose 未安装，模式 A 以
+   `npide_mock_acp_agent` 经真实 `ProcessRunner` 验证、模式 B 用真实进程管道验证；真实外部 Agent 联调未做。
+4. **`--acp-server` 真实构建**：受信工作区 `workspace/build` 的真实 MSVC 构建未在隔离包目录执行
+   （信任门/快照加载/预设接线已编译+单测覆盖）；MinGW 实机链接未执行（`-l` 顺序 mock 断言覆盖）。
+5. **IME 候选窗**：`ImmSetCompositionWindow` 已按面板光标矩形锚定，但真实输入法候选窗视觉位置为手工
+   走查项，未做像素级自动化。
+6. **>8 MiB 文档**：Undo/Redo 的精确折叠补偿对 ≤8 MiB 文档启用，更大文档仍走旧 opaque 路径（不崩溃，
+   需 PieceTable 暴露 undo group 后 O(1) 化）。
+7. **体积余量**：v1.4.1 通过非热点模块 `/O1 /Os /Gy` + LTO 把双包压到 6,240/6,254.5 KB；后续新增功能
+   仍需共享化/裁剪，避免再次逼近 6,500 KB。
+8. **截图矩阵交互**：预设下拉上翻、AgentPanel、QuickJump 证据由 `--open-toolchain-presets` /
+   `--open-agent-panel` / `--open-quickjump` 截图辅助开关触发真实绘制路径；菜单二次点击关闭/点外不穿透/
+   表单连续输入的鼠标级自动化由模型测试覆盖（156 个 v141 UI 断言）。

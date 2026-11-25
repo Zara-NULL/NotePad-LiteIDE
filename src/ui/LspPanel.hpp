@@ -23,7 +23,30 @@ namespace npide::ui {
 
 class MainWindow;
 class D2DContext;
+class ThemeManager;
+struct Theme;
 struct UiServices;
+
+// T3.3 / LSP-R10-02: the overlay palette is derived from the ACTIVE
+// ThemeManager theme (all 5 built-in themes incl. High Contrast), never from the
+// OS dark/light flag. Exposed as a pure function so tests/ui can verify every
+// theme without creating an HWND or a D2D device.
+struct LspPanelPalette {
+    D2D1_COLOR_F scrim = ColorHex(0x000000, 0.28f);
+    D2D1_COLOR_F card = ColorHex(0x20242B);
+    D2D1_COLOR_F cardBorder = ColorHex(0x3A414C);
+    D2D1_COLOR_F foreground = ColorHex(0xE8EAED);
+    D2D1_COLOR_F muted = ColorHex(0x9AA3AF);
+    D2D1_COLOR_F accent = ColorHex(0x4C9AFF);
+    D2D1_COLOR_F accentForeground = ColorHex(0xFFFFFF);
+    D2D1_COLOR_F button = ColorHex(0x2C323B);
+    D2D1_COLOR_F buttonHover = ColorHex(0x38404B);
+    D2D1_COLOR_F buttonBorder = ColorHex(0x3A414C);
+    D2D1_COLOR_F danger = ColorHex(0xF87171);
+    D2D1_COLOR_F warning = ColorHex(0xFBBF24);
+    D2D1_COLOR_F success = ColorHex(0x4ADE80);
+};
+LspPanelPalette LspPanelPaletteForTheme(const Theme& theme);
 
 // One rendered language row: everything the diagnostics card shows.
 struct LspPanelRowModel {
@@ -125,7 +148,10 @@ public:
     // v1.4.0: MainWindow binds its UiServices once when the panel is created
     // (MainWindowLspWiring.cpp), so the panel can read LspManager state and
     // persist a manual server path without any extra accessor on MainWindow.
-    void bindServices(UiServices* services);
+    // T3.3: the active ThemeManager is passed here as well; the panel palette
+    // follows all 5 built-in themes (incl. High Contrast) instead of the OS
+    // dark flag.
+    void bindServices(UiServices* services, ThemeManager* theme = nullptr);
     // Re-pulls the per-language status snapshot from the LSP manager.
     void refresh();
 

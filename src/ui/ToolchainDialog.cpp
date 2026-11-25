@@ -8,6 +8,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -50,8 +51,48 @@ constexpr float kFormRowHeight = 24.0f;
 constexpr float kFormLabelWidth = 96.0f;
 constexpr float kActionHeight = 36.0f;
 constexpr float kButtonHeight = 32.0f;
+// v1.4.1 (PRESET-R10-01/02): popup row/visible-row count and form scrolling.
+constexpr float kPresetMenuRowHeight = 24.0f;
+constexpr std::size_t kPresetMenuVisibleRows = 8;
+constexpr float kPresetMenuPadding = 3.0f;
+constexpr float kFormScrollStep = 36.0f;
 
 std::wstring Wide(std::string_view text) { return Utf8ToWide(text); }
+
+// v1.4.1 (PRESET-R10-02): UTF-16 Win32 clipboard support for the inline preset
+// editors (Ctrl+C / Ctrl+V / Ctrl+X). Failures are silent: the keyboard path
+// simply keeps working with the local edit buffer.
+std::wstring ReadClipboardText(HWND owner) {
+    std::wstring text;
+    if (::OpenClipboard(owner) == FALSE) return text;
+    if (HANDLE handle = ::GetClipboardData(CF_UNICODETEXT); handle != nullptr) {
+        if (const auto* data = static_cast<const wchar_t*>(::GlobalLock(handle)); data != nullptr) {
+            text.assign(data);
+            ::GlobalUnlock(handle);
+        }
+    }
+    ::CloseClipboard();
+    return text;
+}
+
+bool WriteClipboardText(HWND owner, std::wstring_view text) {
+    if (::OpenClipboard(owner) == FALSE) return false;
+    ::EmptyClipboard();
+    bool ok = false;
+    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    if (HANDLE handle = ::GlobalAlloc(GMEM_MOVEABLE, bytes); handle != nullptr) {
+        if (void* target = ::GlobalLock(handle); target != nullptr) {
+            std::memcpy(target, text.data(), text.size() * sizeof(wchar_t));
+            static_cast<wchar_t*>(target)[text.size()] = L'\0';
+            ::GlobalUnlock(handle);
+            if (::SetClipboardData(CF_UNICODETEXT, handle) != nullptr) ok = true;
+        }
+        if (!ok) ::GlobalFree(handle);
+    }
+    ::CloseClipboard();
+    return ok;
+}
+
 
 std::size_t PrevUtf8(std::string_view text, std::size_t position) {
     if (position == 0) return 0;
@@ -116,6 +157,7 @@ const char* PresetFieldLabelImpl(int field) {
         case ToolchainDialog::PresetField::RunEnvVars: return "运行环境变量";
         case ToolchainDialog::PresetField::RunWorkingDir: return "运行工作目录";
         case ToolchainDialog::PresetField::Subsystem: return "子系统";
+        case ToolchainDialog::PresetField::ToolchainId: return "工具链";
         default: return "";
     }
 }
@@ -161,6 +203,7 @@ std::string* PresetFieldStringFor(ToolchainDialog::PresetField field, npide::Bui
         case ToolchainDialog::PresetField::OutputName: return &preset->outputName;
         case ToolchainDialog::PresetField::RunWorkingDir: return &preset->runWorkingDir;
         case ToolchainDialog::PresetField::Subsystem: return &preset->subsystem;
+        case ToolchainDialog::PresetField::ToolchainId: return &preset->toolchainId;
         default: return nullptr;
     }
 }
@@ -312,12 +355,15 @@ void ToolchainDialog::setCustomFlags(const std::string& flags) {
     // hand us the flat string before it calls setBuildPresets(). It never
     // rewrites stored preset details (BUILD-R9-01: switching/opening must not
     // lose another preset's configuration).
+    // v1.4.1 (PRESET-R10-02): never hijack an in-progress edit buffer.
+    if (flagsFocused_) return;
     customFlags_ = flags;
     flagsCaret_ = customFlags_.size();
     if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ToolchainDialog::setFlagsText(std::string flags, bool notify) {
+    if (flagsFocused_) return;  // an in-progress edit owns the buffer
     customFlags_ = std::move(flags);
     flagsCaret_ = customFlags_.size();
     flagsSelectAll_ = false;
@@ -393,8 +439,9 @@ void ToolchainDialog::setBuildPresets(std::vector<BuildPreset> presets,
         std::any_of(presets_.begin(), presets_.end(),
                     [this](const BuildPreset& preset) { return preset.id == activePresetId_; });
     if (!found) activePresetId_ = presets_.front().id;
-    syncLegacyFlagsFromActivePreset();
-    if (focusField_ >= 0) focusPresetField(focusField_);
+    // v1.4.1 (PRESET-R10-02): never clobber an in-progress text edit with the
+    // host echo (`onBuildPresetsChanged` writes the same preset list back).
+    if (!flagsFocused_) syncLegacyFlagsFromActivePreset();
     layoutControls();
     if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -403,6 +450,9 @@ bool ToolchainDialog::selectBuildPreset(const std::string& id) {
     const bool exists = std::any_of(presets_.begin(), presets_.end(),
                                     [&id](const BuildPreset& preset) { return preset.id == id; });
     if (!exists) return false;
+    // v1.4.1 (PRESET-R10-02): switching presets is an explicit commit point for
+    // the field/rename editor (the pending text belongs to the OLD preset).
+    commitActiveEdit();
     const bool changed = id != activePresetId();
     activePresetId_ = id;  // ONLY the selection changes (BUILD-R9-01)
     presetMenuOpen_ = false;
@@ -415,6 +465,7 @@ bool ToolchainDialog::selectBuildPreset(const std::string& id) {
 }
 
 std::string ToolchainDialog::cloneActiveBuildPreset() {
+    commitActiveEdit();
     const BuildPreset* source = activePreset();
     if (source == nullptr) {
         presets_.push_back(BuildPreset::MakeDefaultRelease());
@@ -445,6 +496,7 @@ std::string ToolchainDialog::cloneActiveBuildPreset() {
 }
 
 std::string ToolchainDialog::newBuildPreset() {
+    commitActiveEdit();
     BuildPreset preset = BuildPreset::MakeDefaultRelease();
     static int newCounter = 0;
     for (;;) {
@@ -479,6 +531,7 @@ bool ToolchainDialog::renameActiveBuildPreset(std::string_view name) {
 
 bool ToolchainDialog::deleteActiveBuildPreset() {
     if (presets_.size() <= 1) return false;  // always keep one usable preset
+    commitActiveEdit();
     const auto it = std::find_if(presets_.begin(), presets_.end(),
                                  [this](const BuildPreset& preset) {
                                      return preset.id == activePresetId_;
@@ -516,8 +569,14 @@ bool ToolchainDialog::setActivePresetField(PresetField field, std::string value)
         return false;
     }
     active->Normalize();
-    syncLegacyFlagsFromActivePreset();
-    notifyPresetsChanged();
+    // v1.4.1 (PRESET-R10-02): while a text field is being edited the shared
+    // buffer/caret are owned by the editor. Re-syncing them from the canonical
+    // preset here (the v1.4.0 behaviour) erased the 2nd keystroke of every
+    // non-ExtraCompileFlags field and swallowed trailing spaces/quotes. The
+    // buffer is committed explicitly on blur / field switch / Enter / preset
+    // switch / dialog OK (commitActiveEdit()).
+    if (!flagsFocused_) syncLegacyFlagsFromActivePreset();
+    notifyPresetsChanged(flagsFocused_);
     return true;
 }
 
@@ -570,10 +629,19 @@ void ToolchainDialog::syncLegacyFlagsFromActivePreset() {
     presetDebug_ = active->debugSymbols;
 }
 
-void ToolchainDialog::notifyPresetsChanged() {
+void ToolchainDialog::notifyPresetsChanged(bool throttle) {
     layoutControls();
     if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
     if (delegate_.onBuildPresetsChanged) {
+        // v1.4.1 (PRESET-R10-02): live typing must not serialise + save
+        // config.json on every single WM_CHAR; coalesce to ~150 ms and always
+        // flush immediately at an explicit commit point.
+        const auto now = std::chrono::steady_clock::now();
+        if (throttle && lastPresetNotify_.time_since_epoch().count() != 0 &&
+            now - lastPresetNotify_ < std::chrono::milliseconds(150)) {
+            return;
+        }
+        lastPresetNotify_ = now;
         delegate_.onBuildPresetsChanged(presets_, activePresetId());
     }
 }
@@ -584,13 +652,31 @@ void ToolchainDialog::focusPresetField(int field) {
         flagsFocused_ = false;
         return;
     }
+    if (flagsFocused_ && focusField_ == field) return;  // keep the caret
+    // Switching fields is an edit commit point for the previous field.
+    commitActiveEdit();
     focusField_ = field;
     flagsFocused_ = true;
     flagsSelectAll_ = false;
     customFlags_ = activePresetField(static_cast<PresetField>(field));
+    editOriginal_ = customFlags_;
     flagsCaret_ = customFlags_.size();
+    lastPresetNotify_ = std::chrono::steady_clock::now();
     if (field < static_cast<int>(fieldRects_.size())) {
         inputRect_ = fieldRects_[static_cast<std::size_t>(field)];
+    }
+    // Keep the focused field inside the clipped form viewport: the 17-field grid
+    // overflows on a short dialog (PRESET-R10-02).
+    if (formContentHeight_ > 0.0f && formRect_.height() > 0.0f) {
+        const float rowTop = static_cast<float>(field / 2) * kFormRowHeight + 4.0f;
+        const float viewport = formRect_.height();
+        if (rowTop < formScroll_) formScroll_ = rowTop;
+        if (rowTop + kFormRowHeight > formScroll_ + viewport) {
+            formScroll_ = rowTop + kFormRowHeight - viewport;
+        }
+        formScroll_ = std::clamp(formScroll_, 0.0f,
+                                 std::max(0.0f, formContentHeight_ - viewport));
+        layoutControls();
     }
     if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -600,6 +686,124 @@ void ToolchainDialog::applyEditBufferToField() {
     if (focusField_ == kFocusRename) return;  // committed on Tab/Enter/click-away
     if (focusField_ < 0 || focusField_ >= static_cast<int>(PresetField::Count)) return;
     setActivePresetField(static_cast<PresetField>(focusField_), customFlags_);
+}
+
+void ToolchainDialog::commitActiveEdit() {
+    if (!flagsFocused_) {
+        focusField_ = kFocusFieldNone;
+        return;
+    }
+    const int field = focusField_;
+    if (field == kFocusRename) {
+        const BuildPreset* active = activePreset();
+        if (str::TrimCopy(customFlags_).empty()) {
+            if (active != nullptr) customFlags_ = active->name;
+            statusMessage_ = "预设名称不能为空，已保留原名";
+        } else {
+            renameActiveBuildPreset(customFlags_);  // trims + notifies the host
+        }
+        flagsFocused_ = false;
+        focusField_ = kFocusFieldNone;
+        flagsSelectAll_ = false;
+        syncLegacyFlagsFromActivePreset();
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (field >= 0 && field < static_cast<int>(PresetField::Count)) {
+        applyEditBufferToField();  // final field value (no legacy overwrite yet)
+    }
+    flagsFocused_ = false;
+    focusField_ = kFocusFieldNone;
+    flagsSelectAll_ = false;
+    // v1.4.1 (PRESET-R10-02): the explicit commit is where the canonical
+    // JoinFlagText() view and the throttled host serialisation are flushed.
+    syncLegacyFlagsFromActivePreset();
+    lastPresetNotify_ = std::chrono::steady_clock::now();
+    notifyPresetsChanged(false);
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ToolchainDialog::cancelActiveEdit() {
+    if (!flagsFocused_) return;
+    const int field = focusField_;
+    flagsFocused_ = false;
+    focusField_ = kFocusFieldNone;
+    flagsSelectAll_ = false;
+    if (field >= 0 && field < static_cast<int>(PresetField::Count)) {
+        // Esc restores the value that was in the field when it gained focus.
+        setActivePresetField(static_cast<PresetField>(field), editOriginal_);
+    }
+    syncLegacyFlagsFromActivePreset();
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ToolchainDialog::insertEditText(std::string_view utf8) {
+    if (!flagsFocused_ || utf8.empty()) return;
+    if (flagsSelectAll_) {
+        customFlags_.clear();
+        flagsCaret_ = 0;
+        flagsSelectAll_ = false;
+    }
+    flagsCaret_ = std::min(flagsCaret_, customFlags_.size());
+    customFlags_.insert(flagsCaret_, utf8);
+    flagsCaret_ += utf8.size();
+    notifyLiveEditChanged();
+}
+
+void ToolchainDialog::notifyLiveEditChanged() {
+    if (!flagsFocused_) return;
+    if (focusField_ == kFocusRename) {
+        // The rename is committed atomically on Enter/Tab/click-away; the stored
+        // preset name (and therefore the host settings) is untouched meanwhile.
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (focusField_ >= 0 && focusField_ < static_cast<int>(PresetField::Count)) {
+        applyEditBufferToField();  // keeps the live form value in sync
+        if (focusField_ == static_cast<int>(PresetField::ExtraCompileFlags) &&
+            delegate_.onCustomFlagsChanged) {
+            delegate_.onCustomFlagsChanged(customFlags_);
+        }
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool ToolchainDialog::handleClipboardShortcut(int key) {
+    if (!flagsFocused_) return false;
+    switch (key) {
+        case 'C': {
+            if (customFlags_.empty()) return true;
+            // The inline editor only tracks "select all"; copy that selection.
+            const std::wstring wide = Utf8ToWide(customFlags_);
+            WriteClipboardText(hwnd_, wide);
+            return true;
+        }
+        case 'X': {
+            if (customFlags_.empty()) return true;
+            const std::wstring wide = Utf8ToWide(customFlags_);
+            if (WriteClipboardText(hwnd_, wide)) {
+                customFlags_.clear();
+                flagsCaret_ = 0;
+                flagsSelectAll_ = false;
+                notifyLiveEditChanged();
+            }
+            return true;
+        }
+        case 'V': {
+            const std::wstring wide = ReadClipboardText(hwnd_);
+            if (wide.empty()) return true;
+            // Clipboard text never goes through WM_CHAR; strip control chars.
+            std::wstring filtered;
+            filtered.reserve(wide.size());
+            for (const wchar_t ch : wide) {
+                if (ch == L'\r' || ch == L'\n') filtered.push_back(L' ');
+                else if (ch >= 0x20 && ch != 0x7F) filtered.push_back(ch);
+            }
+            if (!filtered.empty()) insertEditText(Utf16ToUtf8(filtered));
+            return true;
+        }
+        default: return false;
+    }
 }
 
 std::string ToolchainDialog::presetFieldDisplay(PresetField field) const {
@@ -654,9 +858,25 @@ void ToolchainDialog::layoutControls() {
     if (hwnd_ == nullptr) return;
     RECT client{};
     ::GetClientRect(hwnd_, &client);
-    const float width = static_cast<float>(client.right - client.left) / scale_;
-    const float height = static_cast<float>(client.bottom - client.top) / scale_;
+    layoutControlsForSize(static_cast<float>(client.right - client.left) / scale_,
+                          static_cast<float>(client.bottom - client.top) / scale_);
+}
 
+void ToolchainDialog::layoutForTest(float width, float height) {
+    testLayoutWidth_ = width;
+    testLayoutHeight_ = height;
+    layoutControlsForSize(width, height);
+}
+
+void ToolchainDialog::refreshTestLayout() {
+    if (testLayoutWidth_ > 0.0f && testLayoutHeight_ > 0.0f) {
+        layoutControlsForSize(testLayoutWidth_, testLayoutHeight_);
+    }
+}
+
+// v1.4.1 (PRESET-R10-01): the geometry is now a pure function of the client
+// size so the popup placement/scroll rules are unit-testable without a window.
+void ToolchainDialog::layoutControlsForSize(float width, float height) {
     headerRect_ = RectF::FromXYWH(kPadding, 10.0f, std::max(80.0f, width - kPadding * 2.0f),
                                   kHeaderHeight - 16.0f);
     actionRowRect_ = RectF::FromXYWH(kPadding, height - kPadding - kActionHeight,
@@ -667,19 +887,22 @@ void ToolchainDialog::layoutControls() {
                                      kPresetBarHeight);
     const int fieldCount = static_cast<int>(PresetField::Count);
     const int formRows = (fieldCount + 1) / 2;
-    float formHeight = static_cast<float>(formRows) * kFormRowHeight + 8.0f;
-    RectF form = RectF::FromXYWH(kPadding, presetBarRect_.top - 6.0f - formHeight,
-                                 std::max(80.0f, width - kPadding * 2.0f), formHeight);
+    formContentHeight_ = static_cast<float>(formRows) * kFormRowHeight + 8.0f;
     // Never let the form collide with the header on a very small window.
     const float minimumListHeight = 96.0f;
     const float available = presetBarRect_.top - 6.0f - (headerRect_.bottom + 4.0f) -
                             minimumListHeight - 8.0f;
-    if (available < formHeight) {
-        formHeight = std::max(72.0f, available);
-        form = RectF::FromXYWH(kPadding, presetBarRect_.top - 6.0f - formHeight,
-                               std::max(80.0f, width - kPadding * 2.0f), formHeight);
-    }
-    formRect_ = form;
+    // v1.4.1 (PRESET-R10-02): the 17-field two-column grid can exceed the
+    // available height; the form viewport then scrolls vertically instead of
+    // rendering fields on top of the header / action row.
+    const float formHeight = std::min(formContentHeight_, std::max(72.0f, available));
+    formRect_ = RectF::FromXYWH(kPadding, presetBarRect_.top - 6.0f - formHeight,
+                                std::max(80.0f, width - kPadding * 2.0f), formHeight);
+    const float formViewport = std::max(1.0f, formRect_.height());
+    formScroll_ = std::clamp(formScroll_, 0.0f,
+                             std::max(0.0f, formContentHeight_ - formViewport));
+    formTrack_ = RectF::FromXYWH(formRect_.right - 6.0f, formRect_.top + 4.0f, 4.0f,
+                                 std::max(8.0f, formRect_.height() - 8.0f));
     const float listTop = headerRect_.bottom + 4.0f;
     const float listBottom = formRect_.top - 8.0f;
     listRect_ = RectF::FromXYWH(kPadding, listTop, std::max(80.0f, width - kPadding * 2.0f),
@@ -702,22 +925,41 @@ void ToolchainDialog::layoutControls() {
     addPresetButton(kBtnPresetClone, 62.0f);
     addPresetButton(kBtnPresetRename, 76.0f);
     addPresetButton(kBtnPresetDelete, 62.0f);
-    // Preset dropdown menu rows (only while open).
+    // ---- v1.4.1 preset dropdown (PRESET-R10-01) ---------------------------
+    // Auto flip: `top = max(padding, combo.top - 2 - menuHeight)` when the space
+    // below the combo cannot host the popup (the v1.4.0 code always opened
+    // downwards and was painted UNDER the action row). All preset rows are
+    // materialised with the scroll offset applied so >8 presets stay selectable.
     presetMenuRows_.clear();
     presetMenuRect_ = RectF{};
     if (presetMenuOpen_ && !presets_.empty()) {
-        const std::size_t visibleCount = std::min<std::size_t>(presets_.size(), 8);
-        presetMenuRect_ = RectF::FromXYWH(
-            presetComboRect_.left, presetComboRect_.bottom + 2.0f, 240.0f,
-            static_cast<float>(visibleCount) * 24.0f + 6.0f);
-        for (std::size_t index = 0; index < visibleCount; ++index) {
-            presetMenuRows_.push_back(RectF::FromXYWH(
-                presetMenuRect_.left + 3.0f, presetMenuRect_.top + 3.0f +
-                                                 static_cast<float>(index) * 24.0f,
-                presetMenuRect_.width() - 6.0f, 24.0f));
+        const std::size_t total = presets_.size();
+        const std::size_t visibleCount = std::min(total, kPresetMenuVisibleRows);
+        const float menuHeight =
+            static_cast<float>(visibleCount) * kPresetMenuRowHeight + 6.0f;
+        const float belowTop = presetComboRect_.bottom + 2.0f;
+        float top = belowTop;
+        if (belowTop + menuHeight + kPadding > height) {
+            top = std::max(kPadding, presetComboRect_.top - 2.0f - menuHeight);
         }
+        const float contentHeight = static_cast<float>(total) * kPresetMenuRowHeight + 6.0f;
+        const float maxScroll = std::max(0.0f, contentHeight - menuHeight);
+        presetMenuScroll_ = std::clamp(presetMenuScroll_, 0.0f, maxScroll);
+        presetMenuRect_ = RectF::FromXYWH(presetComboRect_.left, top, 240.0f, menuHeight);
+        for (std::size_t index = 0; index < total; ++index) {
+            presetMenuRows_.push_back(RectF::FromXYWH(
+                presetMenuRect_.left + 3.0f,
+                presetMenuRect_.top + kPresetMenuPadding +
+                    static_cast<float>(index) * kPresetMenuRowHeight - presetMenuScroll_,
+                presetMenuRect_.width() - 6.0f, kPresetMenuRowHeight));
+        }
+        if (presetMenuCursor_ >= static_cast<int>(total)) {
+            presetMenuCursor_ = static_cast<int>(total) - 1;
+        }
+    } else {
+        presetMenuScroll_ = 0.0f;
     }
-    // Two-column field grid: row = index / 2, column = index % 2.
+    // Two-column field grid (scroll offset applied; drawPresetForm clips it).
     fieldRects_.assign(static_cast<std::size_t>(fieldCount), RectF{});
     const float columnGap = 14.0f;
     const float columnWidth = std::max(60.0f, (formRect_.width() - columnGap - 8.0f) * 0.5f);
@@ -726,7 +968,7 @@ void ToolchainDialog::layoutControls() {
         const int column = index % 2;
         fieldRects_[static_cast<std::size_t>(index)] = RectF::FromXYWH(
             formRect_.left + 4.0f + static_cast<float>(column) * (columnWidth + columnGap),
-            formRect_.top + 4.0f + static_cast<float>(row) * kFormRowHeight,
+            formRect_.top + 4.0f - formScroll_ + static_cast<float>(row) * kFormRowHeight,
             columnWidth, kFormRowHeight - 2.0f);
     }
     if (focusField_ >= 0 && focusField_ < static_cast<int>(fieldRects_.size())) {
@@ -1063,26 +1305,83 @@ void ToolchainDialog::paint() {
         }
     }
 
+    // ---- v1.4.1 top layer: preset dropdown overlay (PRESET-R10-01) --------
+    // MUST stay the last thing painted before endDraw(): Direct2D paints in
+    // submission order, so this is what keeps the popup above the form and the
+    // Region-3 action row (the reported screenshot bug).
+    drawPresetMenuOverlay(ctx);
+
     if (!ctx.endDraw()) ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void ToolchainDialog::drawPresetBar(D2DContext& context) {
-    if (fonts_ == nullptr || theme_ == nullptr) return;
-    const Theme& theme = theme_->theme();
+std::string ToolchainDialog::presetComboDisplayText() const {
     const BuildPreset* active = activePreset();
-    const std::string comboText = active != nullptr ? "预设: " + active->name + "  ▼"
-                                                    : std::string("预设: (无)  ▼");
-    context.fillRoundedRect(presetComboRect_, 5.0f, theme.controlBackground);
-    context.strokeRoundedRect(presetComboRect_, 5.0f,
-                              (hoverPresetCombo_ || presetMenuOpen_) ? theme.focusRing
-                                                                     : theme.controlBorder,
-                              1.0f);
-    context.drawTextEllipsis(comboText, fonts_->uiSmall(),
+    if (flagsFocused_ && focusField_ == kFocusRename) {
+        return customFlags_;  // the inline rename editor owns the combo text
+    }
+    return active != nullptr ? "预设: " + active->name + "  ▼"
+                             : std::string("预设: (无)  ▼");
+}
+
+void ToolchainDialog::drawPresetComboText(D2DContext& context) {
+    const Theme& theme = theme_->theme();
+    if (flagsFocused_ && focusField_ == kFocusRename) {
+        // v1.4.1 (PRESET-R10-02): v1.4.0 kept drawing the STORED name while the
+        // user typed blind. The combo now behaves like a real text box: live
+        // string, select-all highlight, insertion caret and IME composition.
+        const RectF textRect =
+            RectF::FromXYWH(presetComboRect_.left + 10.0f, presetComboRect_.top,
+                            std::max(20.0f, presetComboRect_.width() - 20.0f),
+                            presetComboRect_.height());
+        if (flagsSelectAll_ && !customFlags_.empty()) {
+            const float textWidth =
+                std::min(textRect.width() - 4.0f,
+                         fonts_->measureWidth(Utf8ToWide(customFlags_), fonts_->uiSmall()) + 6.0f);
+            context.fillRoundedRect(
+                RectF::FromXYWH(textRect.left - 2.0f, textRect.top + 3.0f, textWidth,
+                                textRect.height() - 6.0f),
+                3.0f, WithAlpha(theme.accent, 0.35f));
+        }
+        context.drawTextEllipsis(customFlags_, fonts_->uiSmall(), textRect,
+                                 theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (!flagsSelectAll_) {
+            const std::wstring prefix = Utf8ToWide(
+                customFlags_.substr(0, std::min(flagsCaret_, customFlags_.size())));
+            const float caretX = textRect.left + fonts_->measureWidth(prefix, fonts_->uiSmall());
+            context.drawLine({caretX, textRect.top + 5.0f}, {caretX, textRect.bottom - 5.0f},
+                             theme.code.caret, 1.3f);
+        }
+        if (!composition_.empty()) {
+            const float compositionX = textRect.left + 10.0f;
+            context.drawText(
+                composition_, fonts_->uiSmall(),
+                RectF::FromXYWH(compositionX, textRect.top,
+                                std::max(10.0f, textRect.right - compositionX - 4.0f),
+                                textRect.height()),
+                theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false);
+        }
+        return;
+    }
+    context.drawTextEllipsis(presetComboDisplayText(), fonts_->uiSmall(),
                              RectF::FromXYWH(presetComboRect_.left + 10.0f, presetComboRect_.top,
                                              presetComboRect_.width() - 16.0f,
                                              presetComboRect_.height()),
                              theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
                              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+void ToolchainDialog::drawPresetBar(D2DContext& context) {
+    if (fonts_ == nullptr || theme_ == nullptr) return;
+    const Theme& theme = theme_->theme();
+    const bool renaming = flagsFocused_ && focusField_ == kFocusRename;
+    context.fillRoundedRect(presetComboRect_, 5.0f, theme.controlBackground);
+    context.strokeRoundedRect(presetComboRect_, 5.0f,
+                              (hoverPresetCombo_ || presetMenuOpen_ || renaming) ? theme.focusRing
+                                                                                : theme.controlBorder,
+                              1.0f);
+    drawPresetComboText(context);
     for (const ButtonRect& button : presetButtons_) {
         const bool hovered = hoverPresetButton_ == button.id;
         const bool disabled = button.id == kBtnPresetDelete && presets_.size() <= 1;
@@ -1103,29 +1402,99 @@ void ToolchainDialog::drawPresetBar(D2DContext& context) {
                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
                          true);
     }
-    if (presetMenuOpen_ && !presetMenuRows_.empty()) {
-        context.fillRoundedRect(presetMenuRect_, 6.0f, theme.popupBackground);
-        context.strokeRoundedRect(presetMenuRect_, 6.0f, theme.controlBorder, 1.0f);
-        const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
-        for (std::size_t index = 0; index < count; ++index) {
-            const RectF row = presetMenuRows_[index];
-            const bool hovered = hoverPresetMenu_ == static_cast<int>(index);
-            if (hovered) context.fillRoundedRect(row, 4.0f, theme.menuHoverBackground);
-            const bool isActive = presets_[index].id == activePresetId();
-            context.drawText(presets_[index].name, fonts_->uiSmall(),
-                             RectF::FromXYWH(row.left + 8.0f, row.top, row.width() - 26.0f,
-                                             row.height()),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            if (isActive) {
-                context.drawText("✓", fonts_->uiSmall(),
-                                 RectF::FromXYWH(row.right - 22.0f, row.top, 18.0f,
+    // NOTE (PRESET-R10-01): the dropdown is NOT painted here. It is an overlay
+    // painted as the very last step of paint() so it can never be covered by the
+    // form or the Region-3 action buttons.
+}
+
+// v1.4.1 (PRESET-R10-01): top-layer popup painter, called at the end of paint().
+void ToolchainDialog::drawPresetMenuOverlay(D2DContext& context) {
+    if (!presetMenuOpen_ || presetMenuRows_.empty() || fonts_ == nullptr ||
+        theme_ == nullptr) {
+        return;
+    }
+    const Theme& theme = theme_->theme();
+    // 4 DIP translucent drop shadow + focus border for real depth above the
+    // dialog content (the reported screenshot showed the menu literally sliced
+    // by the bottom action-row buttons).
+    const RectF shadow =
+        RectF::FromXYWH(presetMenuRect_.left + 4.0f, presetMenuRect_.top + 5.0f,
+                        presetMenuRect_.width(), presetMenuRect_.height());
+    context.fillRoundedRect(shadow, 8.0f, theme.popupShadow);
+    context.fillRoundedRect(presetMenuRect_, 6.0f, theme.popupBackground);
+    context.strokeRoundedRect(presetMenuRect_, 6.0f, theme.focusRing, 1.0f);
+    context.pushClip(presetMenuRect_);
+    const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const RectF row = presetMenuRows_[index];
+        if (row.bottom < presetMenuRect_.top || row.top > presetMenuRect_.bottom) continue;
+        const bool hovered = hoverPresetMenu_ == static_cast<int>(index);
+        const bool cursor = presetMenuCursor_ == static_cast<int>(index);
+        if (hovered || cursor) context.fillRoundedRect(row, 4.0f, theme.menuHoverBackground);
+        const bool isActive = presets_[index].id == activePresetId();
+        context.drawTextEllipsis(presets_[index].name, fonts_->uiSmall(),
+                                 RectF::FromXYWH(row.left + 8.0f, row.top, row.width() - 26.0f,
                                                  row.height()),
-                                 theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER,
-                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            }
+                                 theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (isActive) {
+            context.drawText("✓", fonts_->uiSmall(),
+                             RectF::FromXYWH(row.right - 22.0f, row.top, 18.0f, row.height()),
+                             theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
         }
     }
+    context.popClip();
+    // Thin scrollbar for > 8 presets: v1.4.0 hard-truncated at 8 rows, so the
+    // 9th+ preset could never be selected.
+    if (presets_.size() > kPresetMenuVisibleRows) {
+        const float contentHeight =
+            static_cast<float>(presets_.size()) * kPresetMenuRowHeight + 6.0f;
+        const float viewport = presetMenuRect_.height();
+        const RectF track = RectF::FromXYWH(presetMenuRect_.right - 5.0f,
+                                            presetMenuRect_.top + 3.0f, 3.0f,
+                                            std::max(8.0f, viewport - 6.0f));
+        context.fillRoundedRect(track, 1.5f, WithAlpha(theme.scrollbarTrack, 0.7f));
+        const float thumbHeight = std::max(14.0f, track.height() * viewport / contentHeight);
+        const float maxScroll = std::max(1.0f, contentHeight - viewport);
+        const float thumbTop =
+            track.top + (track.height() - thumbHeight) *
+                            std::clamp(presetMenuScroll_ / maxScroll, 0.0f, 1.0f);
+        context.fillRoundedRect(RectF::FromXYWH(track.left, thumbTop, track.width(), thumbHeight),
+                                1.5f, theme.scrollbarThumb);
+    }
+}
+
+std::string ToolchainDialog::toolchainDisplayName(const std::string& id) const {
+    if (id.empty()) return "跟随活动工具链";
+    if (snapshot_ != nullptr) {
+        for (const ToolchainInfo& info : snapshot_->toolchains) {
+            if (info.id == id) return info.name;
+        }
+    }
+    return id;
+}
+
+std::vector<std::string> ToolchainDialog::toolchainChoiceIds() const {
+    std::vector<std::string> ids;
+    ids.emplace_back();  // empty -> follow the active toolchain
+    if (snapshot_ != nullptr) {
+        for (const ToolchainInfo& info : snapshot_->toolchains) ids.push_back(info.id);
+    }
+    return ids;
+}
+
+bool ToolchainDialog::cycleToolchainField(int delta) {
+    const std::vector<std::string> choices = toolchainChoiceIds();
+    if (choices.empty()) return false;
+    const std::string current = activePresetField(PresetField::ToolchainId);
+    int index = 0;
+    for (std::size_t i = 0; i < choices.size(); ++i) {
+        if (choices[i] == current) index = static_cast<int>(i);
+    }
+    const int count = static_cast<int>(choices.size());
+    index = ((index + (delta >= 0 ? 1 : -1)) % count + count) % count;
+    return setActivePresetField(PresetField::ToolchainId, choices[static_cast<std::size_t>(index)]);
 }
 
 void ToolchainDialog::drawPresetForm(D2DContext& context) {
@@ -1133,12 +1502,17 @@ void ToolchainDialog::drawPresetForm(D2DContext& context) {
     const Theme& theme = theme_->theme();
     context.fillRoundedRect(formRect_, 6.0f, theme.panelBackground);
     context.strokeRoundedRect(formRect_, 6.0f, theme.panelBorder, 1.0f);
+    // v1.4.1 (PRESET-R10-02): clip the 17-field grid to the form viewport so a
+    // short window never paints fields over the header or the action row.
+    context.pushClip(formRect_);
     const int fieldCount = static_cast<int>(PresetField::Count);
     for (int index = 0; index < fieldCount; ++index) {
         if (static_cast<std::size_t>(index) >= fieldRects_.size()) break;
         const RectF row = fieldRects_[static_cast<std::size_t>(index)];
+        if (row.bottom < formRect_.top || row.top > formRect_.bottom) continue;
         const PresetField field = static_cast<PresetField>(index);
-        const bool isEnum = IsEnumPresetField(field);
+        const bool isEnum =
+            IsEnumPresetField(field) || field == PresetField::ToolchainId;
         context.drawText(PresetFieldLabel(field), fonts_->uiSmall(),
                          RectF::FromXYWH(row.left + 4.0f, row.top, kFormLabelWidth,
                                          row.height()),
@@ -1158,18 +1532,39 @@ void ToolchainDialog::drawPresetForm(D2DContext& context) {
                                           : (hovered ? theme.controlHoverBackground
                                                      : theme.controlBorder),
                                   1.0f);
-        const std::string value = activePresetField(field);
+        std::string value;
+        bool placeholder = false;
+        if (field == PresetField::ToolchainId) {
+            const std::string stored = activePresetField(field);
+            value = toolchainDisplayName(stored);
+            placeholder = stored.empty();
+        } else if (focused && !isEnum) {
+            // Live edit buffer: shows spaces / quotes / intermediate tokens the
+            // canonical JoinFlagText() view would hide mid-keystroke.
+            value = customFlags_;
+            placeholder = value.empty();
+        } else {
+            value = activePresetField(field);
+            placeholder = value.empty();
+        }
+        if (focused && flagsSelectAll_ && !isEnum && !value.empty()) {
+            context.fillRoundedRect(
+                RectF::FromXYWH(valueRect.left + 4.0f, valueRect.top + 3.0f,
+                                valueRect.width() - 10.0f, valueRect.height() - 6.0f),
+                3.0f, WithAlpha(theme.accent, 0.35f));
+        }
         const D2D1_COLOR_F textColor =
-            value.empty() ? theme.panelMutedForeground : theme.panelForeground;
-        context.drawTextEllipsis(value.empty() ? std::string("（未设置）") : value,
-                                 fonts_->uiSmall(),
+            placeholder ? theme.panelMutedForeground : theme.panelForeground;
+        const std::string shown = placeholder ? std::string("（未设置）")
+                                              : (isEnum ? value + "  ▼" : value);
+        context.drawTextEllipsis(shown, fonts_->uiSmall(),
                                  RectF::FromXYWH(valueRect.left + 8.0f, valueRect.top,
                                                  valueRect.width() - 14.0f, valueRect.height()),
                                  textColor, DWRITE_TEXT_ALIGNMENT_LEADING,
                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         if (focused && !isEnum && !flagsSelectAll_) {
-            const std::wstring prefix = Utf8ToWide(customFlags_.substr(
-                0, std::min(flagsCaret_, customFlags_.size())));
+            const std::wstring prefix = Utf8ToWide(
+                customFlags_.substr(0, std::min(flagsCaret_, customFlags_.size())));
             const float caretX =
                 valueRect.left + 8.0f + fonts_->measureWidth(prefix, fonts_->uiSmall());
             context.drawLine({caretX, valueRect.top + 4.0f},
@@ -1184,21 +1579,34 @@ void ToolchainDialog::drawPresetForm(D2DContext& context) {
             }
         }
     }
+    context.popClip();
+    // Vertical scrollbar: the 17-field two-column grid can be taller than the
+    // viewport on a short dialog (the reported "fields run under the header").
+    if (formContentHeight_ > formRect_.height() + 1.0f) {
+        context.fillRoundedRect(formTrack_, 2.0f, WithAlpha(theme.scrollbarTrack, 0.7f));
+        const float thumbHeight = std::max(
+            18.0f, formTrack_.height() * formRect_.height() / formContentHeight_);
+        const float maxScroll = std::max(1.0f, formContentHeight_ - formRect_.height());
+        const float thumbTop =
+            formTrack_.top + (formTrack_.height() - thumbHeight) *
+                                 std::clamp(formScroll_ / maxScroll, 0.0f, 1.0f);
+        context.fillRoundedRect(
+            RectF::FromXYWH(formTrack_.left, thumbTop, formTrack_.width(), thumbHeight), 2.0f,
+            theme.scrollbarThumb);
+    }
 }
 
 
 void ToolchainDialog::handleClick(PointF point) {
-    // Commit an in-progress rename before anything else.
-    if (flagsFocused_ && focusField_ == kFocusRename) {
-        renameActiveBuildPreset(customFlags_);
-        focusField_ = kFocusFieldNone;
-        flagsFocused_ = false;
-    }
+    // v1.4.1 (PRESET-R10-01): popup-first hit arbitration. While the dropdown is
+    // open EVERY click is consumed by clickPresetBar() (select item / close /
+    // swallow the outside click) so it can never leak into a button or a text
+    // field underneath.
     if (clickPresetBar(point)) return;
     if (clickPresetForm(point)) return;
+    // Anywhere else is a blur: commit the pending edit before the new action.
+    commitActiveEdit();
     presetMenuOpen_ = false;
-    flagsFocused_ = false;
-    focusField_ = kFocusFieldNone;
     // Header refresh shortcut.
     const RectF headerRefresh = RectF::FromXYWH(headerRect_.right - 92.0f,
                                                 headerRect_.top + 8.0f, 92.0f, 24.0f);
@@ -1227,6 +1635,7 @@ void ToolchainDialog::handleClick(PointF point) {
                 browseManualToolchain();
                 break;
             case kBtnClose:
+                commitActiveEdit();
                 close();
                 if (delegate_.onClosed) delegate_.onClosed();
                 break;
@@ -1252,22 +1661,66 @@ void ToolchainDialog::handleClick(PointF point) {
     }
 }
 
+void ToolchainDialog::beginPresetRename() {
+    const BuildPreset* active = activePreset();
+    if (active == nullptr) return;
+    commitActiveEdit();
+    presetMenuOpen_ = false;
+    focusField_ = kFocusRename;
+    flagsFocused_ = true;
+    flagsSelectAll_ = true;
+    customFlags_ = active->name;
+    editOriginal_ = customFlags_;
+    flagsCaret_ = customFlags_.size();
+    inputRect_ = presetComboRect_;
+    statusMessage_ = "输入新的预设名称，回车确认";
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 bool ToolchainDialog::clickPresetBar(PointF point) {
     if (presetMenuOpen_) {
-        const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
-        for (std::size_t index = 0; index < count; ++index) {
-            if (presetMenuRows_[index].contains(point)) {
-                selectBuildPreset(presets_[index].id);
-                return true;
+        // Option A: an item row inside the popup selects + closes it.
+        if (presetMenuRect_.contains(point)) {
+            const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
+            for (std::size_t index = 0; index < count; ++index) {
+                if (presetMenuRows_[index].contains(point)) {
+                    selectBuildPreset(presets_[index].id);
+                    return true;
+                }
             }
+            return true;  // click on the popup chrome/scrollbar: consumed
         }
+        // Option B: a second click on the combo CLOSES it (v1.4.0 toggled it
+        // back to true -> the dropdown could never be dismissed) and returns
+        // true so it does not re-open / fall through.
+        if (presetComboRect_.contains(point)) {
+            presetMenuOpen_ = false;
+            layoutControls();
+            if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        }
+        // Option C: any click outside the popup closes it AND is consumed
+        // (popup-first) - it must not activate the button/field underneath.
         presetMenuOpen_ = false;
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        layoutControls();
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
     }
     if (presetComboRect_.contains(point)) {
-        presetMenuOpen_ = !presetMenuOpen_;
+        commitActiveEdit();
+        presetMenuOpen_ = true;
+        // Keyboard cursor starts on the active preset so Up/Down/Enter is useful
+        // immediately; scroll it into view for >8 presets.
+        presetMenuCursor_ = 0;
+        for (std::size_t index = 0; index < presets_.size(); ++index) {
+            if (presets_[index].id == activePresetId()) {
+                presetMenuCursor_ = static_cast<int>(index);
+                break;
+            }
+        }
+        ensurePresetMenuCursorVisible();
         layoutControls();
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
         return true;
     }
     for (const ButtonRect& button : presetButtons_) {
@@ -1279,19 +1732,9 @@ bool ToolchainDialog::clickPresetBar(PointF point) {
             case kBtnPresetClone:
                 cloneActiveBuildPreset();
                 break;
-            case kBtnPresetRename: {
-                const BuildPreset* active = activePreset();
-                presetMenuOpen_ = false;
-                focusField_ = kFocusRename;
-                flagsFocused_ = true;
-                flagsSelectAll_ = true;
-                customFlags_ = active != nullptr ? active->name : std::string();
-                flagsCaret_ = customFlags_.size();
-                inputRect_ = presetComboRect_;
-                statusMessage_ = "输入新的预设名称，回车确认";
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            case kBtnPresetRename:
+                beginPresetRename();
                 break;
-            }
             case kBtnPresetDelete:
                 if (!deleteActiveBuildPreset()) {
                     statusMessage_ = "至少保留一个预设，无法删除";
@@ -1301,7 +1744,7 @@ bool ToolchainDialog::clickPresetBar(PointF point) {
                 break;
         }
         layoutControls();
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
         return true;
     }
     return presetBarRect_.contains(point);
@@ -1312,11 +1755,19 @@ bool ToolchainDialog::clickPresetForm(PointF point) {
     for (std::size_t index = 0; index < fieldRects_.size(); ++index) {
         if (!fieldRects_[index].contains(point)) continue;
         const PresetField field = static_cast<PresetField>(static_cast<int>(index));
+        // v1.4.1: the toolchainId row is a selector (follow active / any probed
+        // toolchain) so a non-empty preset.toolchainId can be chosen here.
+        if (field == PresetField::ToolchainId) {
+            commitActiveEdit();
+            cycleToolchainField(1);
+            return true;
+        }
         if (IsEnumPresetField(field)) {
+            commitActiveEdit();
             cyclePresetField(field, 1);
             return true;
         }
-        focusPresetField(static_cast<int>(index));
+        focusPresetField(static_cast<int>(index));  // commits the previous field
         // Place the caret nearest the click.
         const RectF valueRect = RectF::FromXYWH(
             fieldRects_[index].left + kFormLabelWidth, fieldRects_[index].top,
@@ -1329,7 +1780,10 @@ bool ToolchainDialog::clickPresetForm(PointF point) {
         while (true) {
             const std::wstring prefix = Utf8ToWide(customFlags_.substr(0, offset));
             const float distance =
-                std::fabs(textLeft + fonts_->measureWidth(prefix, fonts_->uiSmall()) - point.x);
+                std::fabs(textLeft + (fonts_ != nullptr
+                                          ? fonts_->measureWidth(prefix, fonts_->uiSmall())
+                                          : 0.0f) -
+                          point.x);
             if (distance < bestDistance) {
                 bestDistance = distance;
                 best = offset;
@@ -1338,14 +1792,234 @@ bool ToolchainDialog::clickPresetForm(PointF point) {
             offset = NextUtf8(customFlags_, offset);
         }
         flagsCaret_ = best;
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
         return true;
     }
+    // Clicks inside the form panel but outside a value row still blur the edit.
+    commitActiveEdit();
     return true;  // clicks inside the form panel never fall through
 }
 
 void ToolchainDialog::cyclePresetField(PresetField field, int delta) {
     cycleActivePresetField(field, delta);
+}
+
+// ---- v1.4.1 popup scroll / keyboard (PRESET-R10-01) ------------------------
+void ToolchainDialog::clampPresetMenuScroll() {
+    if (presets_.empty()) {
+        presetMenuScroll_ = 0.0f;
+        return;
+    }
+    const std::size_t visible = std::min(presets_.size(), kPresetMenuVisibleRows);
+    const float menuHeight = static_cast<float>(visible) * kPresetMenuRowHeight + 6.0f;
+    const float contentHeight =
+        static_cast<float>(presets_.size()) * kPresetMenuRowHeight + 6.0f;
+    presetMenuScroll_ =
+        std::clamp(presetMenuScroll_, 0.0f, std::max(0.0f, contentHeight - menuHeight));
+}
+
+void ToolchainDialog::ensurePresetMenuCursorVisible() {
+    if (presets_.empty()) return;
+    if (presetMenuCursor_ < 0) presetMenuCursor_ = 0;
+    if (presetMenuCursor_ >= static_cast<int>(presets_.size())) {
+        presetMenuCursor_ = static_cast<int>(presets_.size()) - 1;
+    }
+    const std::size_t visible = std::min(presets_.size(), kPresetMenuVisibleRows);
+    const float viewport = static_cast<float>(visible) * kPresetMenuRowHeight;
+    const float rowTop = static_cast<float>(presetMenuCursor_) * kPresetMenuRowHeight;
+    if (rowTop < presetMenuScroll_) presetMenuScroll_ = rowTop;
+    if (rowTop + kPresetMenuRowHeight > presetMenuScroll_ + viewport) {
+        presetMenuScroll_ = rowTop + kPresetMenuRowHeight - viewport;
+    }
+    clampPresetMenuScroll();
+}
+
+void ToolchainDialog::scrollPresetMenu(float deltaPixels) {
+    presetMenuScroll_ += deltaPixels;
+    clampPresetMenuScroll();
+    layoutControls();
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool ToolchainDialog::handlePresetMenuKey(int key) {
+    if (!presetMenuOpen_) return false;
+    switch (key) {
+        case VK_UP:
+            if (presetMenuCursor_ > 0) --presetMenuCursor_;
+            ensurePresetMenuCursorVisible();
+            layoutControls();
+            if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        case VK_DOWN:
+            if (presetMenuCursor_ + 1 < static_cast<int>(presets_.size())) {
+                ++presetMenuCursor_;
+            }
+            ensurePresetMenuCursorVisible();
+            layoutControls();
+            if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        case VK_RETURN:
+            if (presetMenuCursor_ >= 0 &&
+                presetMenuCursor_ < static_cast<int>(presets_.size())) {
+                selectBuildPreset(presets_[static_cast<std::size_t>(presetMenuCursor_)].id);
+            }
+            presetMenuOpen_ = false;
+            layoutControls();
+            if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ---- v1.4.1 headless test seams -------------------------------------------
+void ToolchainDialog::setPresetMenuOpenForTest(bool open) {
+    presetMenuOpen_ = open && !presets_.empty();
+    if (!presetMenuOpen_) {
+        presetMenuScroll_ = 0.0f;
+        layoutControls();
+        refreshTestLayout();
+        return;
+    }
+    presetMenuScroll_ = 0.0f;
+    presetMenuCursor_ = 0;
+    for (std::size_t index = 0; index < presets_.size(); ++index) {
+        if (presets_[index].id == activePresetId()) {
+            presetMenuCursor_ = static_cast<int>(index);
+            break;
+        }
+    }
+    ensurePresetMenuCursorVisible();
+    layoutControls();
+    refreshTestLayout();
+}
+
+void ToolchainDialog::scrollPresetMenuForTest(float deltaPixels) {
+    scrollPresetMenu(deltaPixels);
+    refreshTestLayout();
+}
+
+bool ToolchainDialog::clickPresetBarForTest(PointF point) {
+    const bool handled = clickPresetBar(point);
+    refreshTestLayout();  // refresh geometry even when there is no window
+    return handled;
+}
+
+void ToolchainDialog::focusPresetFieldForTest(int field) { focusPresetField(field); }
+
+bool ToolchainDialog::typeEditCharacterForTest(wchar_t character) {
+    if (!flagsFocused_ || character < 0x20 || character == 0x7F) return false;
+    std::string utf8;
+    AppendUtf8(utf8, static_cast<char32_t>(character));
+    insertEditText(utf8);
+    return true;
+}
+
+void ToolchainDialog::commitEditForTest() { commitActiveEdit(); }
+
+void ToolchainDialog::cancelEditForTest() { cancelActiveEdit(); }
+
+void ToolchainDialog::beginPresetRenameForTest() { beginPresetRename(); }
+
+std::string ToolchainDialog::presetComboTextForTest() const {
+    return presetComboDisplayText();
+}
+
+void ToolchainDialog::openPresetMenuForCapture() {
+    if (presets_.empty()) return;
+    commitActiveEdit();
+    presetMenuOpen_ = true;
+    presetMenuScroll_ = 0.0f;
+    presetMenuCursor_ = 0;
+    for (std::size_t index = 0; index < presets_.size(); ++index) {
+        if (presets_[index].id == activePresetId()) {
+            presetMenuCursor_ = static_cast<int>(index);
+            break;
+        }
+    }
+    ensurePresetMenuCursorVisible();
+    layoutControls();
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool ToolchainDialog::clipboardActionForTest(int key) {
+    return handleClipboardShortcut(key);
+}
+
+bool ToolchainDialog::presetMenuKeyForTest(int key) { return handlePresetMenuKey(key); }
+
+void ToolchainDialog::updateHoverForTest(PointF point) { updateHoverState(point); }
+
+// v1.4.1 (PRESET-R10-01): hover arbitration. While the dropdown is open it masks
+// the whole dialog: every underlying hover (action buttons, form fields, preset
+// buttons, toolchain cards, combo) is cleared so the menu and the control below
+// it can never be highlighted at the same time.
+void ToolchainDialog::updateHoverState(PointF point) {
+    if (presetMenuOpen_) {
+        int menuRow = -1;
+        if (presetMenuRect_.contains(point)) {
+            const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
+            for (std::size_t index = 0; index < count; ++index) {
+                if (presetMenuRows_[index].contains(point)) {
+                    menuRow = static_cast<int>(index);
+                    break;
+                }
+            }
+        }
+        const bool changed = hoverButton_ != -1 || hoverCard_ != -1 || hoverField_ != -1 ||
+                             hoverPresetButton_ != -1 || hoverPresetCombo_ || hoverInput_ ||
+                             hoverPresetMenu_ != menuRow;
+        hoverButton_ = -1;
+        hoverCard_ = -1;
+        hoverField_ = -1;
+        hoverPresetButton_ = -1;
+        hoverPresetCombo_ = false;
+        hoverInput_ = false;
+        hoverPresetMenu_ = menuRow;
+        if (menuRow >= 0) presetMenuCursor_ = menuRow;
+        if (changed && hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    int hoverButton = -1;
+    for (const auto& button : buttons_) {
+        if (button.rect.contains(point)) hoverButton = button.id;
+    }
+    if (hoverButton == -1) {
+        const RectF headerRefresh =
+            RectF::FromXYWH(headerRect_.right - 92.0f, headerRect_.top + 8.0f, 92.0f, 24.0f);
+        if (headerRefresh.contains(point)) hoverButton = kBtnRefresh;
+    }
+    int hoverPresetButton = -1;
+    for (const ButtonRect& button : presetButtons_) {
+        if (button.rect.contains(point)) hoverPresetButton = button.id;
+    }
+    const bool hoverPresetCombo = presetComboRect_.contains(point);
+    int hoverField = -1;
+    for (std::size_t index = 0; index < fieldRects_.size(); ++index) {
+        if (fieldRects_[index].contains(point)) hoverField = static_cast<int>(index);
+    }
+    int hoverCard = -1;
+    for (const auto& card : cards_) {
+        if (card.rect.contains(point)) {
+            hoverCard = static_cast<int>(card.index);
+            break;
+        }
+    }
+    const bool hoverInput = inputRect_.contains(point);
+    if (hoverButton != hoverButton_ || hoverCard != hoverCard_ ||
+        hoverInput != hoverInput_) {
+        hoverButton_ = hoverButton;
+        hoverCard_ = hoverCard;
+        hoverInput_ = hoverInput;
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (hoverPresetButton != hoverPresetButton_ || hoverPresetCombo != hoverPresetCombo_ ||
+        hoverField != hoverField_) {
+        hoverPresetButton_ = hoverPresetButton;
+        hoverPresetCombo_ = hoverPresetCombo;
+        hoverField_ = hoverField;
+        if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 LRESULT CALLBACK ToolchainDialog::StaticWndProc(HWND hwnd, UINT message, WPARAM wParam,
@@ -1430,57 +2104,7 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            int hoverButton = -1;
-            for (const auto& button : buttons_) {
-                if (button.rect.contains(point)) hoverButton = button.id;
-            }
-            if (hoverButton == -1) {
-                const RectF headerRefresh = RectF::FromXYWH(headerRect_.right - 92.0f,
-                                                            headerRect_.top + 8.0f, 92.0f, 24.0f);
-                if (headerRefresh.contains(point)) hoverButton = kBtnRefresh;
-            }
-            int hoverPresetButton = -1;
-            for (const ButtonRect& button : presetButtons_) {
-                if (button.rect.contains(point)) hoverPresetButton = button.id;
-            }
-            const bool hoverPresetCombo = presetComboRect_.contains(point);
-            int hoverPresetMenu = -1;
-            if (presetMenuOpen_) {
-                const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
-                for (std::size_t index = 0; index < count; ++index) {
-                    if (presetMenuRows_[index].contains(point)) {
-                        hoverPresetMenu = static_cast<int>(index);
-                    }
-                }
-            }
-            int hoverField = -1;
-            for (std::size_t index = 0; index < fieldRects_.size(); ++index) {
-                if (fieldRects_[index].contains(point)) hoverField = static_cast<int>(index);
-            }
-            int hoverCard = -1;
-            for (const auto& card : cards_) {
-                if (card.rect.contains(point)) {
-                    hoverCard = static_cast<int>(card.index);
-                    break;
-                }
-            }
-            const bool hoverInput = inputRect_.contains(point);
-            if (hoverButton != hoverButton_ || hoverCard != hoverCard_ ||
-                hoverInput != hoverInput_) {
-                hoverButton_ = hoverButton;
-                hoverCard_ = hoverCard;
-                hoverInput_ = hoverInput;
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            if (hoverPresetButton != hoverPresetButton_ ||
-                hoverPresetCombo != hoverPresetCombo_ ||
-                hoverPresetMenu != hoverPresetMenu_ || hoverField != hoverField_) {
-                hoverPresetButton_ = hoverPresetButton;
-                hoverPresetCombo_ = hoverPresetCombo;
-                hoverPresetMenu_ = hoverPresetMenu;
-                hoverField_ = hoverField;
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
-            }
+            updateHoverState(point);
             return 0;
         }
         case WM_LBUTTONUP:
@@ -1497,6 +2121,28 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
         }
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            POINT cursorPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ::ScreenToClient(hwnd, &cursorPoint);
+            const PointF wheelPoint{static_cast<float>(cursorPoint.x) / scale_,
+                                    static_cast<float>(cursorPoint.y) / scale_};
+            // v1.4.1 (PRESET-R10-01): the open dropdown scrolls itself, so the
+            // 9th+ preset is reachable (v1.4.0 hard-truncated them away).
+            if (presetMenuOpen_ && presetMenuRect_.contains(wheelPoint)) {
+                scrollPresetMenu(-static_cast<float>(delta) / WHEEL_DELTA *
+                                 kPresetMenuRowHeight);
+                return 0;
+            }
+            // v1.4.1 (PRESET-R10-02): scroll the clipped form when it overflows.
+            if (formRect_.contains(wheelPoint) &&
+                formContentHeight_ > formRect_.height() + 1.0f) {
+                formScroll_ -= static_cast<float>(delta) / WHEEL_DELTA * kFormScrollStep;
+                formScroll_ = std::clamp(
+                    formScroll_, 0.0f,
+                    std::max(0.0f, formContentHeight_ - formRect_.height()));
+                layoutControls();
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             listScroll_ -= static_cast<float>(delta) / WHEEL_DELTA * 48.0f;
             layoutControls();
             ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -1505,12 +2151,32 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
         case WM_KEYDOWN: {
             const int key = static_cast<int>(wParam);
             const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            // v1.4.1 (PRESET-R10-01): Esc priority is popup > inline edit > the
+            // whole window. v1.4.0 closed the dialog even with a menu open.
             if (key == VK_ESCAPE) {
+                if (presetMenuOpen_) {
+                    presetMenuOpen_ = false;
+                    layoutControls();
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (flagsFocused_) {
+                    cancelActiveEdit();  // discard the pending rename/field edit
+                    return 0;
+                }
+                commitActiveEdit();
                 close();
                 if (delegate_.onClosed) delegate_.onClosed();
                 return 0;
             }
+            // v1.4.1: Up/Down/Enter drive the open dropdown (keyboard select).
+            if (presetMenuOpen_ && handlePresetMenuKey(key)) return 0;
             if (flagsFocused_) {
+                // v1.4.1 (PRESET-R10-02): Win32 UTF-16 clipboard hotkeys.
+                if (ctrl && handleClipboardShortcut(key)) {
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 switch (key) {
                     case VK_BACK:
                         if (flagsSelectAll_) {
@@ -1522,15 +2188,20 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                             customFlags_.erase(previous, flagsCaret_ - previous);
                             flagsCaret_ = previous;
                         }
-                        notifyFlagsChanged();
+                        notifyLiveEditChanged();
                         ::InvalidateRect(hwnd, nullptr, FALSE);
                         return 0;
                     case VK_DELETE:
-                        if (flagsCaret_ < customFlags_.size()) {
+                        if (flagsSelectAll_) {
+                            // Select-all + Delete clears the whole field.
+                            customFlags_.clear();
+                            flagsCaret_ = 0;
+                            flagsSelectAll_ = false;
+                        } else if (flagsCaret_ < customFlags_.size()) {
                             const std::size_t next = NextUtf8(customFlags_, flagsCaret_);
                             customFlags_.erase(flagsCaret_, next - flagsCaret_);
-                            notifyFlagsChanged();
                         }
+                        notifyLiveEditChanged();
                         ::InvalidateRect(hwnd, nullptr, FALSE);
                         return 0;
                     case VK_LEFT:
@@ -1563,12 +2234,25 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                     default: break;
                 }
                 if (key == VK_TAB || key == VK_RETURN) {
-                    // Commit a pending rename, then leave inline editing. Text
-                    // field edits are applied per keystroke (notifyFlagsChanged),
-                    // so no extra flush is required here.
-                    if (focusField_ == kFocusRename) renameActiveBuildPreset(customFlags_);
-                    focusField_ = kFocusFieldNone;
-                    flagsFocused_ = false;
+                    // v1.4.1 (PRESET-R10-02): Tab/Enter are explicit commit
+                    // points; Tab then advances to the next text field.
+                    const int previousField = focusField_;
+                    const bool renaming = focusField_ == kFocusRename;
+                    commitActiveEdit();
+                    if (!renaming && key == VK_TAB && previousField >= 0) {
+                        int next = previousField + 1;
+                        while (next < static_cast<int>(PresetField::Count)) {
+                            const PresetField candidate = static_cast<PresetField>(next);
+                            if (!IsEnumPresetField(candidate) &&
+                                candidate != PresetField::ToolchainId) {
+                                break;
+                            }
+                            ++next;
+                        }
+                        if (next < static_cast<int>(PresetField::Count)) {
+                            focusPresetField(next);
+                        }
+                    }
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -1610,17 +2294,11 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
         case WM_CHAR: {
             const wchar_t character = static_cast<wchar_t>(wParam);
             if (!flagsFocused_ || character < 0x20 || character == 0x7F) return 0;
-            if (flagsSelectAll_) {
-                customFlags_.clear();
-                flagsCaret_ = 0;
-                flagsSelectAll_ = false;
-            }
+            // v1.4.1 (PRESET-R10-02): append to the protected edit buffer (no
+            // per-key syncLegacyFlagsFromActivePreset overwrite).
             std::string utf8;
             AppendUtf8(utf8, static_cast<char32_t>(character));
-            flagsCaret_ = std::min(flagsCaret_, customFlags_.size());
-            customFlags_.insert(flagsCaret_, utf8);
-            flagsCaret_ += utf8.size();
-            notifyFlagsChanged();
+            insertEditText(utf8);
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1632,9 +2310,17 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                 form.dwStyle = CFS_POINT;
                 const std::wstring prefix = Utf8ToWide(customFlags_.substr(
                     0, std::min(flagsCaret_, customFlags_.size())));
+                // v1.4.1 (PRESET-R10-02): anchor the IME at the editable text
+                // column (inputRect_.left + label width + 8) instead of the label
+                // text; the inline rename editor uses its own 10 DIP inset.
+                const float anchorX =
+                    focusField_ == kFocusRename ? inputRect_.left + 10.0f
+                                                : inputRect_.left + kFormLabelWidth + 8.0f;
                 form.ptCurrentPos.x = static_cast<LONG>(
-                    (inputRect_.left + 10.0f +
-                     fonts_->measureWidth(prefix, fonts_->uiSmall())) * scale_);
+                    (anchorX + (fonts_ != nullptr
+                                    ? fonts_->measureWidth(prefix, fonts_->uiSmall())
+                                    : 0.0f)) *
+                    scale_);
                 form.ptCurrentPos.y = static_cast<LONG>((inputRect_.bottom - 6.0f) * scale_);
                 ::ImmSetCompositionWindow(context, &form);
                 ::ImmReleaseContext(hwnd, context);
@@ -1650,16 +2336,7 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                         std::wstring wide(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
                         ::ImmGetCompositionStringW(context, GCS_RESULTSTR, wide.data(),
                                                    static_cast<DWORD>(bytes));
-                        if (flagsSelectAll_) {
-                            customFlags_.clear();
-                            flagsCaret_ = 0;
-                            flagsSelectAll_ = false;
-                        }
-                        const std::string utf8 = Utf16ToUtf8(wide);
-                        flagsCaret_ = std::min(flagsCaret_, customFlags_.size());
-                        customFlags_.insert(flagsCaret_, utf8);
-                        flagsCaret_ += utf8.size();
-                        notifyFlagsChanged();
+                        insertEditText(Utf16ToUtf8(wide));
                     }
                     composition_.clear();
                 }
@@ -1683,6 +2360,8 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             composition_.clear();
             return 0;
         case WM_CLOSE:
+            // v1.4.1 (PRESET-R10-02): closing the dialog is an explicit commit.
+            commitActiveEdit();
             close();
             if (delegate_.onClosed) delegate_.onClosed();
             return 0;

@@ -401,16 +401,24 @@ std::size_t scanTomlBasicString(std::string_view text, std::size_t quote) {
             continue;
         }
         if (c == '"') return end + 1;
-        if (c == '\n') return end;  // unterminated basic string: stop at EOL
+        if (c == '\n' || c == '\r') return end;  // unterminated basic string: EOL
         ++end;
     }
     return text.size();
 }
 
 std::size_t scanTomlLiteralString(std::string_view text, std::size_t quote) {
-    const std::size_t close = text.find('\'', quote + 1);
-    if (close == std::string_view::npos) return text.size();
-    return close + 1;
+    // TOML-R10-02 / T0.1: a single-line literal string can never cross a line
+    // terminator. The old `text.find('\'', quote+1)` scanned the whole document
+    // and made an unterminated `'...` swallow every following line.
+    std::size_t end = quote + 1;
+    while (end < text.size()) {
+        const char c = text[end];
+        if (c == '\'') return end + 1;
+        if (c == '\n' || c == '\r') return end;  // unterminated literal string: EOL
+        ++end;
+    }
+    return text.size();
 }
 
 std::size_t scanTomlMultilineLiteral(std::string_view text, std::size_t quote) {
@@ -469,6 +477,12 @@ void emitSpan(std::vector<StyledSpan>& out, std::string_view text, std::size_t s
               std::size_t end, std::size_t line, std::size_t column, StyleId style,
               std::size_t firstLine, std::size_t lastLine) {
     if (style == StyleId::Plain || start >= end) return;
+    // TOML-R10-01 / T0.1: defensive upper-bound clamp. A scanner bug must never
+    // turn into an out-of-bounds `text[i]` read in the span splitter (the old
+    // `scanTomlTemporal()` leaked `std::string_view::npos` = SIZE_MAX here).
+    if (start >= text.size()) return;
+    if (end > text.size()) end = text.size();
+    if (start >= end) return;
     std::size_t segmentStart = column;
     std::size_t currentLine = line;
     std::size_t currentColumn = column;
@@ -655,8 +669,13 @@ std::size_t scanTomlTemporal(std::string_view text, std::size_t start, std::size
         return p;
     };
     // Local time only: `07:32:00`.
-    if (asciiIsDigit(text[start]) && start + 2 < end && text[start + 2] == ':') {
-        return scanTime(start);
+    if (start + 2 < end && asciiIsDigit(text[start]) && text[start + 2] == ':') {
+        // TOML-R10-01 / T0.1: `scanTime` returns npos for an invalid clock
+        // (`12:xx`, `07:3`) and npos is SIZE_MAX. Returning it made the caller
+        // emit a span with end=SIZE_MAX and read past the buffer. A non-temporal
+        // prefix must return 0 ("no temporal token here").
+        const std::size_t timeEnd = scanTime(start);
+        return timeEnd == std::string_view::npos ? 0 : timeEnd;
     }
     // Local date: `YYYY-MM-DD` (+ optional time and offset).
     if (start + 4 <= end && asciiIsDigit(text[start]) && asciiIsDigit(text[start + 1]) &&
@@ -1291,7 +1310,11 @@ std::vector<StyledSpan> scanLexicalText(std::string_view text, LanguageId langua
                 lineEndPos == std::string_view::npos ? text.size() : lineEndPos;
             if (asciiIsDigit(c)) {
                 const std::size_t temporalEnd = scanTomlTemporal(text, i, lineEnd);
-                if (temporalEnd > i) {
+                // TOML-R10-01 / T0.1: never trust the scanner alone - a npos
+                // (SIZE_MAX) end must not reach emitSpan(), and the token may
+                // never leave the current line.
+                if (temporalEnd != std::string_view::npos && temporalEnd > i &&
+                    temporalEnd <= lineEnd) {
                     emitSpan(out, text, i, temporalEnd, line, i - lineStart, StyleId::String,
                              firstLine, lastLine);
                     i = temporalEnd;

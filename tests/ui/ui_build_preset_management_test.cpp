@@ -11,15 +11,29 @@
 //     overwrites the remembered hand-written custom family, and
 //     fontDropdownRect_ is rebuilt/clipped every paint pass (no stale anchor);
 //   * ThemeManager::clampThemeVisibility() floors gutterActiveForeground alpha.
+//
+// v1.4.1 (PRESET-R10-01/02 / BR-82/83, UI-R10-01 / T4.1) additions:
+//   * the preset dropdown flips UP when the action row leaves no room and is
+//     painted as the topmost layer; >8 presets scroll instead of being dropped;
+//   * popup-first click arbitration (2nd click closes, outside click consumed),
+//     keyboard Up/Down/Enter and the hover mask (no double highlight);
+//   * the field editor keeps every keystroke (spaces/quotes), the inline rename
+//     is visible and commits atomically, Ctrl+C/V/X use the Win32 clipboard;
+//   * SettingsTab switching to a custom preset no longer fires the legacy
+//     onBuildPresetChanged rebound, and all preset pills wrap instead of being
+//     capped at 4;
+//   * SettingsTab never opens the font dropdown against an empty anchor.
 #include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "core/Encoding.hpp"
 #include "core/Settings.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
@@ -71,6 +85,56 @@ std::vector<std::string> Specifications(const std::vector<BuildPreset>& presets)
     specs.reserve(presets.size());
     for (const BuildPreset& preset : presets) specs.push_back(preset.SpecificationText());
     return specs;
+}
+
+// v1.4.1 (PRESET-R10-01): N presets (2 built-in + N-2 custom) for the dropdown
+// geometry/scroll tests.
+std::vector<BuildPreset> MakePresets(int count) {
+    std::vector<BuildPreset> presets;
+    presets.push_back(BuildPreset::MakeDefaultDebug());
+    presets.push_back(BuildPreset::MakeDefaultRelease());
+    for (int index = 2; index < count; ++index) {
+        BuildPreset custom;
+        custom.id = "custom-" + std::to_string(index);
+        custom.name = "自定义 " + std::to_string(index);
+        custom.optimization = "O2";
+        custom.Normalize();
+        presets.push_back(custom);
+    }
+    return presets;
+}
+
+std::wstring Widen(const std::string& text) { return npide::Utf8ToWide(text); }
+
+// v1.4.1 (PRESET-R10-02): real Win32 UTF-16 clipboard helpers for Ctrl+C/V/X.
+bool SetClipboardUtf16(const std::wstring& text) {
+    if (::OpenClipboard(nullptr) == FALSE) return false;
+    ::EmptyClipboard();
+    bool ok = false;
+    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    if (HANDLE handle = ::GlobalAlloc(GMEM_MOVEABLE, bytes); handle != nullptr) {
+        if (void* data = ::GlobalLock(handle); data != nullptr) {
+            std::memcpy(data, text.c_str(), bytes);
+            ::GlobalUnlock(handle);
+            if (::SetClipboardData(CF_UNICODETEXT, handle) != nullptr) ok = true;
+        }
+        if (!ok) ::GlobalFree(handle);
+    }
+    ::CloseClipboard();
+    return ok;
+}
+
+std::wstring GetClipboardUtf16() {
+    std::wstring text;
+    if (::OpenClipboard(nullptr) == FALSE) return text;
+    if (HANDLE handle = ::GetClipboardData(CF_UNICODETEXT); handle != nullptr) {
+        if (const auto* data = static_cast<const wchar_t*>(::GlobalLock(handle)); data != nullptr) {
+            text.assign(data);
+            ::GlobalUnlock(handle);
+        }
+    }
+    ::CloseClipboard();
+    return text;
 }
 
 class SettingsFixture {
@@ -259,8 +323,10 @@ TEST_CASE("SettingsTab preset pills switch only the active preset id",
     CHECK(after.effectiveActivePresetId() == "avx2-winmm");
     CHECK(changed == 1);
     CHECK(lastPresetId == "avx2-winmm");
-    CHECK(presetCalls == 1);
-    CHECK_FALSE(lastDebug);  // the custom preset has no debug symbols
+    // v1.4.1 (PRESET-R10-02 / BR-83): the legacy onBuildPresetChanged rebound is
+    // GONE. In v1.4.0 this callback made MainWindow execute BuildDebugPreset,
+    // which force-selected the built-in "debug" preset and undid the click.
+    CHECK(presetCalls == 0);
     // No stored preset detail changed (only activePresetId).
     CHECK(Specifications(after.presets) == before);
     CHECK(after.activePreset()->libraries.size() == 1);
@@ -372,4 +438,405 @@ TEST_CASE("ThemeManager clamps gutterActiveForeground alpha",
     opaque.code.gutterActiveForeground = npide::ui::ColorRGBA(0xFFFFFFFF);
     ThemeManager::clampThemeVisibility(&opaque);
     CHECK(opaque.code.gutterActiveForeground.a >= 0.99f);
+}
+
+// ===========================================================================
+// v1.4.1 (PRESET-R10-01 / BR-82) preset dropdown: top layer, up-flip, scroll
+// ===========================================================================
+
+TEST_CASE("ToolchainDialog preset dropdown flips upwards above the action row",
+          "[ui][preset][toolchain][dropdown][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    dialog.setPresetMenuOpenForTest(true);
+    const RectF combo = dialog.presetComboRectForTest();
+    const RectF menu = dialog.presetMenuRectForTest();
+    REQUIRE_FALSE(combo.empty());
+    REQUIRE_FALSE(menu.empty());
+    // v1.4.0 opened at combo.bottom + 2 (y = 502) and painted the popup BEFORE
+    // the Region-3 action row (top = 510), so the buttons sliced the menu. The
+    // fixed geometry flips the popup up above the combo.
+    CHECK(menu.top < combo.top);
+    CHECK(menu.bottom <= combo.top);
+    CHECK(menu.bottom < 510.0f);       // action-row top of a 560 DIP client
+    CHECK(menu.top >= 14.0f - 0.01f);  // clamped to kPadding
+    REQUIRE(dialog.presetMenuRowsForTest().size() == 2);
+    for (const RectF& row : dialog.presetMenuRowsForTest()) {
+        CHECK(row.bottom <= menu.bottom + 0.01f);
+    }
+}
+
+TEST_CASE("ToolchainDialog preset dropdown scrolls instead of dropping the 9th+ preset",
+          "[ui][preset][toolchain][dropdown][scroll][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(10), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    dialog.setPresetMenuOpenForTest(true);
+    const RectF menu = dialog.presetMenuRectForTest();
+    REQUIRE_FALSE(menu.empty());
+    // At most 8 rows are visible, but all 10 preset rows exist (v1.4.0 hard
+    // truncated the list to min(size, 8) and the 9th+ could never be selected).
+    CHECK(menu.height() <= 8.0f * 24.0f + 6.0f + 0.01f);
+    REQUIRE(dialog.presetMenuRowsForTest().size() == 10);
+    CHECK(dialog.presetMenuRowsForTest()[9].top >= menu.bottom);
+    CHECK(dialog.presetMenuScrollForTest() == 0.0f);
+    // Wheel scrolling brings the 9th/10th rows inside the viewport.
+    dialog.scrollPresetMenuForTest(48.0f);
+    CHECK(dialog.presetMenuScrollForTest() == 48.0f);
+    const RectF scrolledMenu = dialog.presetMenuRectForTest();
+    std::vector<RectF> rows = dialog.presetMenuRowsForTest();
+    REQUIRE(rows.size() == 10);
+    CHECK(rows[9].bottom <= scrolledMenu.bottom + 0.01f);
+    // Selecting the 10th preset by click actually works now.
+    CHECK(dialog.clickPresetBarForTest(rows[9].center()));
+    CHECK(dialog.activePresetId() == "custom-9");
+    // Overscroll clamps to the content end (no empty gap below the last row).
+    CHECK(dialog.clickPresetBarForTest(dialog.presetComboRectForTest().center()));
+    dialog.scrollPresetMenuForTest(1000.0f);
+    const float clamped = dialog.presetMenuScrollForTest();
+    CHECK(clamped <= 48.0f + 0.01f);
+    // Keyboard Up/Enter also selects (cursor starts on the active preset).
+    CHECK(dialog.presetMenuKeyForTest(VK_UP));
+    CHECK(dialog.presetMenuKeyForTest(VK_RETURN));
+    CHECK(dialog.activePresetId() == "custom-8");
+}
+
+TEST_CASE("ToolchainDialog preset dropdown click arbitration never leaks or self-locks",
+          "[ui][preset][toolchain][dropdown][arbitration][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(3), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    int refreshes = 0;
+    ToolchainDialog::Delegate delegate;
+    delegate.onRefreshRequested = [&refreshes]() { ++refreshes; };
+    dialog.setDelegate(std::move(delegate));
+    // "刷新探测" action button centre for a 560 DIP client (action row top=510).
+    const PointF actionButton{69.0f, 528.0f};
+
+    // Open the popup by clicking the combo.
+    CHECK(dialog.clickPresetBarForTest(dialog.presetComboRectForTest().center()));
+    CHECK(dialog.presetMenuOpenForTest());
+    // Clicking the Region-3 button below only CLOSES the popup and is consumed:
+    // the refresh delegate must not fire and the preset bar reports handled.
+    CHECK(dialog.clickPresetBarForTest(actionButton));
+    CHECK_FALSE(dialog.presetMenuOpenForTest());
+    CHECK(refreshes == 0);
+    // Without the popup the same point is NOT consumed by the preset bar, so the
+    // host dispatch can reach the real button (proves the swallow above).
+    CHECK_FALSE(dialog.clickPresetBarForTest(actionButton));
+
+    // v1.4.0 regression: clicking the combo a second time toggled menuOpen back
+    // to true (self-lock). It must only close now.
+    CHECK(dialog.clickPresetBarForTest(dialog.presetComboRectForTest().center()));
+    CHECK(dialog.presetMenuOpenForTest());
+    CHECK(dialog.clickPresetBarForTest(dialog.presetComboRectForTest().center()));
+    CHECK_FALSE(dialog.presetMenuOpenForTest());
+
+    // Item hit selects and closes.
+    CHECK(dialog.clickPresetBarForTest(dialog.presetComboRectForTest().center()));
+    REQUIRE(dialog.presetMenuRowsForTest().size() == 3);
+    CHECK(dialog.clickPresetBarForTest(dialog.presetMenuRowsForTest()[2].center()));
+    CHECK(dialog.activePresetId() == "custom-2");
+    CHECK_FALSE(dialog.presetMenuOpenForTest());
+}
+
+TEST_CASE("ToolchainDialog popup clears every underlying hover (no double highlight)",
+          "[ui][preset][toolchain][dropdown][hover][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    // Hover a preset manager button ("新建": combo.right + 10 + 31).
+    const RectF combo = dialog.presetComboRectForTest();
+    const PointF presetButton{combo.right + 41.0f, combo.top + 15.0f};
+    dialog.updateHoverForTest(presetButton);
+    CHECK(dialog.hoverPresetButtonForTest() >= 0);
+    // Hover the action row button too.
+    dialog.updateHoverForTest(PointF{69.0f, 528.0f});
+    CHECK(dialog.hoverButtonForTest() >= 0);
+    // Open the dropdown and hover a menu row: every underlying hover is cleared.
+    dialog.setPresetMenuOpenForTest(true);
+    const RectF row = dialog.presetMenuRowsForTest()[0];
+    dialog.updateHoverForTest(row.center());
+    CHECK(dialog.hoverButtonForTest() == -1);
+    CHECK(dialog.hoverFieldForTest() == -1);
+    CHECK(dialog.hoverCardForTest() == -1);
+    CHECK(dialog.hoverPresetButtonForTest() == -1);
+    CHECK(dialog.hoverPresetMenuForTest() == 0);
+}
+
+// ===========================================================================
+// v1.4.1 (PRESET-R10-02 / BR-83) non-destructive field editor + rename
+// ===========================================================================
+
+TEST_CASE("ToolchainDialog field editor keeps every keystroke (spaces, quotes)",
+          "[ui][preset][toolchain][editor][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+
+    struct FieldCase {
+        ToolchainDialog::PresetField field;
+        std::string text;
+    };
+    // All 11 editable text/list fields of the 17-field form.
+    const std::vector<FieldCase> cases = {
+        {ToolchainDialog::PresetField::Defines, "A=1 B=\"c d\""},
+        {ToolchainDialog::PresetField::IncludeDirs, "-I\"C:\\Program Files\\SDK\" -Iinc"},
+        {ToolchainDialog::PresetField::LibraryDirs, "-L\"C:\\Program Files\\SDK\\lib\""},
+        {ToolchainDialog::PresetField::Libraries, "winmm user32 lib with space"},
+        {ToolchainDialog::PresetField::ExtraCompileFlags, "-mavx2 -DNAME=\"a b\""},
+        {ToolchainDialog::PresetField::ExtraLinkFlags, "-Wl,--as-needed /DEBUG"},
+        {ToolchainDialog::PresetField::OutputDirectory, "out/my dir"},
+        {ToolchainDialog::PresetField::OutputName, "my app.exe"},
+        {ToolchainDialog::PresetField::RunArguments, "--arg \"two words\""},
+        {ToolchainDialog::PresetField::RunEnvVars, "NPIDE_TEST=1 PATH=C:\\extra"},
+        {ToolchainDialog::PresetField::RunWorkingDir, "work dir"},
+    };
+    for (const FieldCase& item : cases) {
+        INFO("field " << ToolchainDialog::PresetFieldLabel(item.field) << " text "
+                      << item.text);
+        dialog.focusPresetFieldForTest(static_cast<int>(item.field));
+        REQUIRE(dialog.editFocusedForTest());
+        const std::wstring wide = Widen(item.text);
+        REQUIRE_FALSE(wide.empty());
+        // First keystroke.
+        CHECK(dialog.typeEditCharacterForTest(wide[0]));
+        CHECK(dialog.editBufferForTest() == item.text.substr(0, 1));
+        // ... and the buffer must survive every following key (v1.4.0 wiped it
+        // on the 2nd keystroke via syncLegacyFlagsFromActivePreset()).
+        for (std::size_t index = 1; index < wide.size(); ++index) {
+            REQUIRE(dialog.typeEditCharacterForTest(wide[index]));
+        }
+        CHECK(dialog.editBufferForTest() == item.text);
+        // The live form value follows (spaces/quotes never lost).
+        CHECK_FALSE(dialog.activePresetField(item.field).empty());
+        dialog.commitEditForTest();
+        CHECK_FALSE(dialog.editFocusedForTest());
+        CHECK_FALSE(dialog.activePresetField(item.field).empty());
+    }
+}
+
+TEST_CASE("ToolchainDialog inline rename is visible and commits atomically",
+          "[ui][preset][toolchain][rename][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(3), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    const BuildPreset* active = dialog.activePreset();
+    REQUIRE(active != nullptr);
+    const std::string storedName = active->name;  // "Debug"
+    CHECK(dialog.presetComboTextForTest().find(storedName) != std::string::npos);
+
+    dialog.beginPresetRenameForTest();
+    REQUIRE(dialog.editFocusedForTest());
+    const std::string typed = "我的 构建 Preset";
+    for (const wchar_t character : Widen(typed)) {
+        REQUIRE(dialog.typeEditCharacterForTest(character));
+    }
+    // The combo text shows the LIVE edit string (v1.4.0 kept drawing the stored
+    // name: the user was typing blind) and the stored name is still untouched.
+    CHECK(dialog.presetComboTextForTest() == typed);
+    CHECK(dialog.activePreset()->name == storedName);
+    dialog.commitEditForTest();
+    CHECK_FALSE(dialog.editFocusedForTest());
+    CHECK(dialog.activePreset()->name == typed);
+    CHECK(dialog.presetComboTextForTest().find(typed) != std::string::npos);
+
+    // Esc-like cancel restores the stored name without committing.
+    dialog.beginPresetRenameForTest();
+    CHECK(dialog.typeEditCharacterForTest(L'Z'));
+    dialog.cancelEditForTest();
+    CHECK_FALSE(dialog.editFocusedForTest());
+    CHECK(dialog.activePreset()->name == typed);
+    CHECK(dialog.presetComboTextForTest().find(typed) != std::string::npos);
+
+    // An all-whitespace rename keeps the previous name (no empty preset names).
+    dialog.beginPresetRenameForTest();
+    for (const wchar_t character : std::wstring(L"   ")) {
+        CHECK(dialog.typeEditCharacterForTest(character));
+    }
+    dialog.commitEditForTest();
+    CHECK(dialog.activePreset()->name == typed);
+}
+
+TEST_CASE("ToolchainDialog inline editor clipboard hotkeys keep UTF-16 text",
+          "[ui][preset][toolchain][clipboard][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    const std::wstring clip = L"C:\\Program Files\\我的 工具\\a.exe";
+    const std::string expected = npide::Utf16ToUtf8(clip);
+    // The clipboard is a MACHINE-WIDE resource; concurrent test processes (other
+    // build directories, CI shards) may own it at any moment. Retry briefly and
+    // SKIP instead of failing when another process keeps it locked.
+    const auto ownsClipboard = [&clip]() {
+        if (!SetClipboardUtf16(clip)) return false;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (GetClipboardUtf16() == clip) return true;
+            ::Sleep(10);
+        }
+        return false;
+    };
+    if (!ownsClipboard()) SKIP("clipboard is contended by another process");
+
+    bool pasted = false;
+    for (int attempt = 0; attempt < 10 && !pasted; ++attempt) {
+        if (!ownsClipboard()) continue;
+        dialog.focusPresetFieldForTest(
+            static_cast<int>(ToolchainDialog::PresetField::OutputName));
+        dialog.clipboardActionForTest('V');  // Ctrl+V
+        pasted = dialog.editBufferForTest() == expected;
+    }
+    if (!pasted) SKIP("clipboard changed by another process during paste");
+    CHECK(dialog.editBufferForTest() == expected);
+
+    // Ctrl+C writes the buffer back as real UTF-16 (no mojibake / lost CJK).
+    const std::wstring bufferWide = Widen(dialog.editBufferForTest());
+    bool copied = false;
+    for (int attempt = 0; attempt < 10 && !copied; ++attempt) {
+        dialog.clipboardActionForTest('C');
+        copied = GetClipboardUtf16() == bufferWide;
+        if (!copied) ::Sleep(10);
+    }
+    if (!copied) SKIP("clipboard changed by another process during copy");
+
+    // Ctrl+X copies then clears the edit buffer.
+    if (!ownsClipboard()) SKIP("clipboard is contended by another process");
+    REQUIRE(dialog.clipboardActionForTest('X'));
+    if (!dialog.editBufferForTest().empty()) SKIP("clipboard was contended during cut");
+    CHECK(dialog.editBufferForTest().empty());
+    CHECK(GetClipboardUtf16() == clip);
+}
+
+TEST_CASE("ToolchainDialog preset toolchainId row selects a per-preset toolchain",
+          "[ui][preset][toolchain][toolchainid][v141]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    // Empty = follow the active toolchain (the v1.4.0 default).
+    CHECK(dialog.activePresetField(ToolchainDialog::PresetField::ToolchainId).empty());
+    CHECK(dialog.setActivePresetField(ToolchainDialog::PresetField::ToolchainId,
+                                      "msvc-19.51-x64"));
+    CHECK(dialog.activePresetField(ToolchainDialog::PresetField::ToolchainId) ==
+          "msvc-19.51-x64");
+    CHECK(dialog.activePreset()->toolchainId == "msvc-19.51-x64");
+    // Switching preset keeps each preset's own selection.
+    CHECK(dialog.selectBuildPreset("release"));
+    CHECK(dialog.activePresetField(ToolchainDialog::PresetField::ToolchainId).empty());
+    CHECK(dialog.selectBuildPreset("debug"));
+    CHECK(dialog.activePresetField(ToolchainDialog::PresetField::ToolchainId) ==
+          "msvc-19.51-x64");
+    // Clearing it restores "follow the active toolchain".
+    CHECK(dialog.setActivePresetField(ToolchainDialog::PresetField::ToolchainId, ""));
+    CHECK(dialog.activePresetField(ToolchainDialog::PresetField::ToolchainId).empty());
+}
+
+// ===========================================================================
+// v1.4.1 (PRESET-R10-02 / BR-83) SettingsTab: no rebound, wrapped pills
+// ===========================================================================
+
+TEST_CASE("SettingsTab wraps every preset pill and never rebounds to Debug/Release",
+          "[ui][preset][settings][pills][v141]") {
+    SettingsFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    // Eight presets: more than the v1.4.0 maxPills = 4 hard cap.
+    AppSettings settings = MakeSettingsWithPresets();
+    for (int index = 3; index < 8; ++index) {
+        BuildPreset preset;
+        preset.id = "p" + std::to_string(index);
+        preset.name = "Preset " + std::to_string(index);
+        preset.Normalize();
+        settings.presets.push_back(preset);
+    }
+    fixture.tab().setSettings(settings, fixture.tab().settingsForTest().codeTheme);
+    const RectF area = RectF::FromXYWH(0.0f, 0.0f, 700.0f, 900.0f);  // narrow -> wrap
+    NavigateTo(fixture, area, 3 /*Toolchain*/);
+
+    int presetCalls = 0;
+    int activeCalls = 0;
+    std::string lastPresetId;
+    SettingsTab::Delegate delegate;
+    delegate.onBuildPresetChanged = [&presetCalls](bool) { ++presetCalls; };
+    delegate.onActivePresetChanged = [&activeCalls, &lastPresetId](const std::string& id) {
+        ++activeCalls;
+        lastPresetId = id;
+    };
+    fixture.tab().setDelegate(std::move(delegate));
+    fixture.tab().paint(fixture.context(), area);
+
+    // Every preset has a pill (the 5th..8th used to be hidden behind "+N").
+    std::vector<RectF> pills(8);
+    for (int index = 0; index < 8; ++index) {
+        REQUIRE(fixture.tab().hitRectForTest(fixture.tab().presetPillActionForTest(index),
+                                             &pills[static_cast<std::size_t>(index)]));
+        CHECK_FALSE(pills[static_cast<std::size_t>(index)].empty());
+    }
+    // Narrow content forces a second row: later pills start lower than the 1st.
+    CHECK(pills[7].top > pills[0].top);
+
+    // Clicking the 6th custom preset must not fire onBuildPresetChanged (that
+    // callback used to force the built-in Debug/Release preset back in).
+    CHECK(ClickLeft(fixture.tab(), pills[5].center()));
+    CHECK(fixture.tab().settingsForTest().effectiveActivePresetId() == "p5");
+    CHECK(lastPresetId == "p5");
+    CHECK(activeCalls == 1);
+    CHECK(presetCalls == 0);
+    // ... switching again still works (no rebound loop).
+    CHECK(ClickLeft(fixture.tab(), pills[2].center()));
+    CHECK(fixture.tab().settingsForTest().effectiveActivePresetId() == "avx2-winmm");
+    CHECK(presetCalls == 0);
+}
+
+// ===========================================================================
+// v1.4.1 (UI-R10-01 / T4.1) font dropdown never opens against an empty anchor
+// ===========================================================================
+
+TEST_CASE("SettingsTab never opens the font dropdown against an empty anchor",
+          "[ui][preset][font][dropdown][v141]") {
+    SettingsFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    const RectF area = RectF::FromXYWH(0.0f, 0.0f, 1200.0f, 900.0f);
+    NavigateTo(fixture, area, 1 /*Editor*/);
+
+    int requests = 0;
+    RectF requestedAnchor{};
+    SettingsTab::Delegate delegate;
+    delegate.onRequestFontDropdown = [&](RectF anchor, const std::vector<std::string>&,
+                                         const std::string&) {
+        ++requests;
+        requestedAnchor = anchor;
+    };
+    fixture.tab().setDelegate(std::move(delegate));
+
+    bool sawEmptyAnchorHit = false;
+    for (int step = 0; step < 40; ++step) {
+        fixture.tab().paint(fixture.context(), area);
+        RectF row{};
+        const bool hit = fixture.tab().hitRectForTest(402 /*ActionFontDropdown*/, &row);
+        if (!hit) {
+            fixture.tab().onMouseWheel(area.center(), -120.0f);
+            continue;
+        }
+        const RectF anchor = fixture.tab().fontDropdownRectForTest();
+        if (anchor.empty()) {
+            // v1.4.1 T4.1: a clipped-to-empty row sliver must be inert.
+            sawEmptyAnchorHit = true;
+            CHECK(ClickLeft(fixture.tab(), row.center()));
+            CHECK(requests == 0);
+            CHECK(fixture.tab().fontDropdownRectForTest().empty());
+        } else {
+            CHECK(ClickLeft(fixture.tab(), row.center()));
+            REQUIRE(requests == 1);
+            CHECK_FALSE(requestedAnchor.empty());
+            break;
+        }
+        fixture.tab().onMouseWheel(area.center(), -120.0f);
+    }
+    // The scan must have exercised at least one real dropdown opening OR the
+    // empty-anchor sliver (both are valid depending on the scroll position).
+    CHECK((sawEmptyAnchorHit || requests == 1));
 }

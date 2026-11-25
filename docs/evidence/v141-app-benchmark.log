@@ -1,0 +1,3 @@
+NPIDE_BENCHMARK startup_first_frame_ms=113.03 ws_mb_initial=44.66 ws_mb_idle=19.11 private_mb_idle=29.73 renderer=hwnd
+NPIDE_BENCHMARK startup_first_frame_ms=144.97 ws_mb_initial=44.72 ws_mb_idle=19.00 private_mb_idle=32.96 renderer=hwnd
+NPIDE_BENCHMARK startup_first_frame_ms=131.31 ws_mb_initial=44.88 ws_mb_idle=19.37 private_mb_idle=32.50 renderer=hwnd

@@ -1,0 +1,48 @@
+NotePad-LiteIDE v1.4.1 — 十次审查整改验证摘要（2026-11-26）
+================================================================
+
+[范围] VULN/ADV/RTASK/CR-NPIDE-009：17 项问题（P0×8/P1×6/P2×3）/ 19 项任务 / RAC-71–RAC-83
+[方式] 6 个并行工作包（preset-ui / acp-core / agent-panel / lsp-toml / quickjump / editor-fix）
+       + lead 预置与集成（Settings/AcpSettings、CMake ACP 清单嵌入、BatchShimResolver 迁移、
+       MainWindow 焦点/IME/滚轮/快捷接线、体积与洁净、验证与签发）
+
+[1] 三配置 CTest（全部真实执行，日志 docs/evidence/v141_ctest_*.log）
+    Debug / Release / ASan-RelWithDebInfo：13/13 目标 100% PASS，ASan 0 告警。
+    ASan 期间发现并修复一个测试夹具缺陷：`acp_client_test` 把 ASan 版 mock agent 复制成 node.exe 时
+    未带 clang_rt.asan_dynamic-x86_64.dll，导致 Windows 弹系统错误框且 initialize 失败；夹具已复制
+    ASan 运行时 DLL，ASan 全量恢复 13/13。
+[2] npide_bench（宿主自适应门禁沿用 v1.4.0）
+    Release：saved_ms=1511.8，floor=1475.7（vcvars_reference 1639.6）PASS
+    ASan   ：saved_ms=1496.3，floor=1468.8（vcvars_reference 1632.0）PASS
+[3] 性能（docs/evidence/v141-app-benchmark.log）
+    启动首帧 113.0 / 131.3 / 145.0 ms（NFR-01 <150 ms，余量已窄，如实披露）；
+    空闲工作集 19.0–19.4 MB（<30 MB）；私有内存 29.7–33.0 MB；最慢语法表首解压 13.4 ms（预算 30）。
+[4] 截图矩阵（tools/capture_v141_matrix.sh，日志 v141-screenshot-matrix.log）
+    51 张截图全像素门禁 PASS、failed=0；新增证据：
+      v141-toolchain-presets-popup.png（预设下拉顶层绘制+上翻，不再被底部按钮遮挡）
+      v141-agent-panel.png（Agent 快捷设置栏/无重叠/独立取消区）
+      v141-quickjump.png（双栏预算：左栏完整 + 右侧相对路径省略号裁剪）
+      v141-toml-edge.png（12:xx / 07:3 / 未闭合引号高亮，671 runs/3 桶 PASS）
+[5] 打包（dist/，日志 _logs/v141_package.log + PACKAGING-SUMMARY.txt）
+    standalone 6,240.0 KB sha256 cf6ed25b69d93ba5800b3ce19425c57e1e00397bdf2396a1f9a63fbecbfbce1d
+    portable   6,254.5 KB sha256 49dddaefb897b91a30dc2eb5b590391f02c04c1628540758e96da19f579541fe
+    VERSIONINFO 1.4.1.0；PE 加固 PASS；体积门禁 PASS（≤6,500 KB，余量 ≥245 KB）；洁净 PASS
+    SBOM：docs/SBOM.md 与 dist/SBOM.md 同源一致，21 组件版本/许可证/16 位 SHA256 全非空、0 MISSING
+    打包后 E2E：--print-version=1.4.1、--smoke 3000 --portable exit 0、demo.cs 像素门禁 PASS（1062 runs/4 桶）
+[6] 关键修复证据
+    - TOML 越界：ASan 下 12:xx / 07:3 / 未闭合单引号 0 越界（r10 用例 91 断言）
+    - LspClient UAF：ASan 1000 次启停+析构（NPIDE_LSP_LIFECYCLE_ITERS=1000）0 UAF（1001 断言）
+    - ACP 自嗅探：伪造 %APPDATA%/Zed/~/.acp/PATH 环境发现与优先级/L1-L3 标注（discovery 4 用例）
+    - npm .cmd 直启：mock agent 经 node.exe 完成 initialize/prompt，Toolhelp32 断言 0 cmd.exe 子进程
+    - --acp-server 真实进程：非受信 write -32000 无落盘；null id 保持 null；4MiB+ 超长帧 -32002 后仍可应答
+    - 预设下拉：10 项场景上翻+滚动、二次点击关闭、点外不穿透（ui_build_preset_management_test 15+ 断言）
+    - 表单连续输入：11 字段 285 断言无丢失、重命名 28、回弹 26
+    - QuickJump 双栏：11 用例/263 断言（左栏≥42%、detailLeft≥labelRight+12、不越界）
+    - Agent 面板焦点/IME/剪贴板/代理对：模型与 UI 用例（[agentpanel] 16 用例/181 断言）
+    - 体积：/O1 /Os /Gy（UI/ACP/toolchain/security/platform）+ LTO 把双包从 6,454.5/6,434 降至 6,254.5/6,240 KB
+[7] 未验证项（如实）
+    - 真实 clangd/pyright/gopls/csharp-ls/tsserver 未安装：真实 LSP 长会话未验证（mock + ASan 覆盖）
+    - 真实 Claude Code/Gemini CLI/Codex/OpenCode/Goose 未安装：ACP 以 mock agent + 真实进程管道验证
+    - --acp-server 受信工作区真实 MSVC 构建未在隔离包目录执行；MinGW 实机链接未执行
+    - IME 候选窗视觉位置为手工走查项；>8 MiB 文档 Undo/Redo 折叠仍走旧 opaque 路径
+    - 冷启动首帧余量已很窄（最高 145.0/150 ms），后续应懒初始化 ACP 发现与面板模型

@@ -90,6 +90,39 @@ std::filesystem::path PathFromUtf8(const std::string& text) {
     return std::filesystem::path(Utf8ToWide(text));
 }
 
+// v1.4.1 (PRESET-R10-03 / BR-84): run a built artifact with the ACTIVE preset's
+// runArguments / runEnvVars / runWorkingDir / subsystem through
+// BuildManager::runExecutableWithOptions(). This is the exact same passthrough
+// BuildManager::runBuiltArtifact() uses for the automatic runAfterBuild path; a
+// relative runWorkingDir is resolved against the executable directory.
+bool RunExecutableWithActivePreset(BuildManager* manager, const AppSettings& settings,
+                                   const std::filesystem::path& executable,
+                                   BuildManager::RunExitListener onExit, std::string* error) {
+    if (manager == nullptr) {
+        if (error != nullptr) *error = "构建服务未初始化";
+        return false;
+    }
+    std::vector<std::string> arguments;
+    std::vector<std::string> environment;
+    std::filesystem::path workingDirectory;
+    std::string subsystem = "Console";
+    if (const BuildPreset* preset = settings.activePreset(); preset != nullptr) {
+        arguments = preset->runArguments;
+        environment = preset->runEnvVars;
+        subsystem = preset->subsystem;
+        if (!preset->runWorkingDir.empty()) {
+            std::filesystem::path configured = PathFromUtf8(preset->runWorkingDir);
+            if (configured.is_relative() && executable.has_parent_path()) {
+                configured = executable.parent_path() / configured;
+            }
+            workingDirectory = configured;
+        }
+    }
+    return manager->runExecutableWithOptions(executable, arguments, environment,
+                                             workingDirectory, subsystem, std::move(onExit),
+                                             error);
+}
+
 // ---- v1.2.0 xref helpers (T2.1 / T2.2 / T2.3) ----------------------------
 
 std::string ShortPathLabel(const std::string& file) {
@@ -348,6 +381,12 @@ void MainWindow::bindCommands() {
         sidebarVisible_ = false;
         fileTree_.clear();
         fileTreeLoaded_ = false;
+        // v1.4.1 (LSP-R10-02 / RAC-81): the LSP trust policy caches the workspace
+        // roots; clearing them here keeps an untrusted restart from re-using the
+        // previous folder's policy.
+        if (services_ != nullptr && services_->lsp != nullptr) {
+            services_->lsp->setWorkspaceRoots({});
+        }
         updateTrustBanner();
         updateStatusBar();
         relayoutAndPaint();
@@ -590,8 +629,10 @@ void MainWindow::bindCommands() {
             return;
         }
         std::string error;
-        const bool started = services_->buildManager->runExecutable(
-            lastBuiltExecutable_,
+        // v1.4.1 (PRESET-R10-03 / BR-84): run through the active preset's run
+        // options instead of the bare no-argument runExecutable().
+        const bool started = RunExecutableWithActivePreset(
+            services_->buildManager, services_->settings, lastBuiltExecutable_,
             [this](int exitCode, bool cancelled) {
                 queueBuildEvent(BuildEvent{BuildEvent::Kind::RunFinished, {}, false, exitCode,
                                            cancelled, false, {}, 0, 0, 0, {}, {}, {}, 0, {}});
@@ -610,6 +651,15 @@ void MainWindow::bindCommands() {
         if (const BuildPreset* active = services_->settings.activePreset()) {
             if (active->id == "debug") buildDebugPreset_ = true;
             customBuildFlags_ = active->legacyFlagsText();
+            // v1.4.1 (PRESET-R10-03 / BR-84): a preset with an explicit
+            // toolchainId is authoritative for the following F5/Ctrl+F5 run.
+            if (!active->toolchainId.empty()) {
+                activeToolchainId_ = active->toolchainId;
+                services_->settings.toolchainActiveId = activeToolchainId_;
+                if (services_->buildManager != nullptr) {
+                    services_->buildManager->setActiveToolchainId(activeToolchainId_);
+                }
+            }
         }
         if (settingsTab_) settingsTab_->setBuildDebugPreset(buildDebugPreset_);
         if (toolchainDialog_.visible()) {
@@ -628,6 +678,14 @@ void MainWindow::bindCommands() {
         if (const BuildPreset* active = services_->settings.activePreset()) {
             if (active->id == "release") buildDebugPreset_ = false;
             customBuildFlags_ = active->legacyFlagsText();
+            // v1.4.1 (PRESET-R10-03 / BR-84): honour the preset's toolchainId.
+            if (!active->toolchainId.empty()) {
+                activeToolchainId_ = active->toolchainId;
+                services_->settings.toolchainActiveId = activeToolchainId_;
+                if (services_->buildManager != nullptr) {
+                    services_->buildManager->setActiveToolchainId(activeToolchainId_);
+                }
+            }
         }
         if (settingsTab_) settingsTab_->setBuildDebugPreset(buildDebugPreset_);
         if (toolchainDialog_.visible()) {
@@ -1741,7 +1799,9 @@ void MainWindow::startBuild(bool runAfter) {
     const BuildPreset* activePreset = services_->settings.activePreset();
     if (activePreset != nullptr) {
         target = BuildManager::makePresetTarget(tab->document->path(), *activePreset, false);
-        target.toolchainId = activeToolchainId_;
+        // v1.4.1 (PRESET-R10-03 / BR-84): makePresetTarget() already carries
+        // preset.toolchainId. v1.4.0 overwrote it with activeToolchainId_ here,
+        // so a non-empty per-preset toolchain was silently ignored by F5/F7.
         buildDebugPreset_ = activePreset->id == "debug";
         customBuildFlags_ = activePreset->legacyFlagsText();
     } else {
@@ -1868,7 +1928,11 @@ void MainWindow::onBuildEventQueueMessage() {
                     buildRunAfter_ = false;
                     if (!lastBuiltExecutable_.empty()) {
                         std::string runError;
-                        services_->buildManager->runExecutable(
+                        // v1.4.1 (PRESET-R10-03 / BR-84): F5/Ctrl+F5 must apply
+                        // the active preset's runArguments / runEnvVars /
+                        // runWorkingDir / subsystem to the freshly built binary.
+                        RunExecutableWithActivePreset(
+                            services_->buildManager, services_->settings,
                             lastBuiltExecutable_,
                             [this](int exitCode, bool cancelled) {
                                 if (hwnd_ == nullptr) return;
@@ -2008,9 +2072,9 @@ void MainWindow::goToDefinition() {
     // setPreferredFiles) > plain project symbol. Multiple results ask the user
     // instead of blindly jumping to the first one.
     std::vector<PopupItem> localCandidates;
-    const auto appendCandidate = [&localCandidates](const std::string& file, Position position,
+    const auto appendCandidate = [this, &localCandidates](const std::string& file, Position position,
                                                     const std::string& kind,
-                                                    const std::string& detail) {
+                                                    const std::string& container) {
         if (file.empty()) return;
         for (const auto& existing : localCandidates) {
             if (existing.position.line == position.line &&
@@ -2020,8 +2084,13 @@ void MainWindow::goToDefinition() {
             }
         }
         PopupItem item;
-        item.label = ShortPathLabel(file);
-        item.detail = detail;
+        // v1.4.1 T3.4 / BR-92: same-file definitions get ":line"; the detail
+        // column shows the workspace-relative directory (container prefix
+        // allowed) with a middle ellipsis instead of the absolute path.
+        item.label = ShortPathLabel(file) + ":" +
+                     std::to_string(static_cast<long long>(position.line) + 1);
+        item.detail = QuickJumpPopup::CompactDetailPath(
+            file, npide::path::PathToUtf8(workspaceRoot_), container);
         item.kind = kind;
         item.file = PathFromUtf8(file);
         item.position = position;
@@ -2029,9 +2098,7 @@ void MainWindow::goToDefinition() {
     };
     if (services_->symbolIndex != nullptr) {
         for (const auto& record : services_->symbolIndex->findDefinitions(word)) {
-            appendCandidate(record.file, record.range.start, record.kind,
-                            record.container.empty() ? record.file
-                                                     : record.container + " · " + record.file);
+            appendCandidate(record.file, record.range.start, record.kind, record.container);
             if (localCandidates.size() >= 32) break;
         }
     }
@@ -2068,9 +2135,14 @@ void MainWindow::goToDefinition() {
                         const std::string path = npide::path::UriToPath(location.uri);
                         if (path.empty()) continue;
                         PopupItem item;
-                        item.label = ShortPathLabel(path);
+                        // v1.4.1 T3.4 / BR-92: line suffix + relative directory
+                        // (the v1.4.0 absolute path overflowed the detail column).
+                        item.label = ShortPathLabel(path) + ":" +
+                                     std::to_string(static_cast<long long>(
+                                                        location.range.start.line) + 1);
                         item.kind = "lsp";
-                        item.detail = path;
+                        item.detail = QuickJumpPopup::CompactDetailPath(
+                            path, npide::path::PathToUtf8(workspaceRoot_), std::string());
                         item.file = PathFromUtf8(path);
                         item.position = Position{
                             static_cast<Size>(location.range.start.line),
@@ -2455,6 +2527,11 @@ void MainWindow::applyHotReloadedSettings() {
     services_->settings = AppSettings::FromConfig(*services_->config);
     // v1.4.0 (UI-R9-01): a hot-reloaded config may change keybindings; re-apply
     // the overrides, refresh the open shortcut map and rebuild the menu labels.
+    // v1.4.1 (UI-R10-01 / BR-90): a hot-reloaded config must be able to *remove*
+    // a custom binding again. installOverrides() only adds/overwrites entries, so
+    // restore the built-in defaults first; an explicit empty override (unbind)
+    // still survives because installOverrides applies it afterwards.
+    commands_.restoreDefaultShortcuts();
     commands_.installOverrides(services_->settings.keybindings);
     if (shortcutDialog_) shortcutDialog_->requestRefresh();
     buildMenus();

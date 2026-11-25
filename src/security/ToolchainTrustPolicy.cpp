@@ -685,6 +685,15 @@ void ToolchainTrustPolicy::addOfficialRoot(const std::filesystem::path& root,
     if (reason != nullptr) *reason = "official root registered";
 }
 
+ToolchainTrustContext ToolchainTrustPolicy::buildContextForDiscovery(
+    const std::vector<std::string>& workspaceRoots) {
+    // The regular builder intentionally ignores AppPaths for trust decisions
+    // (see the (void)paths line below), so an empty instance is equivalent and
+    // cannot widen L1/L2.
+    const AppPaths unusedPaths;
+    return buildContext(unusedPaths, workspaceRoots);
+}
+
 ToolchainTrustContext ToolchainTrustPolicy::buildContext(
     const AppPaths& paths, const std::vector<std::string>& workspaceRoots) {
     ToolchainTrustContext context;
@@ -793,6 +802,24 @@ ToolchainTrustContext ToolchainTrustPolicy::buildContext(
         // npm global prefix (`npm i -g pyright`) and nvm-windows roots.
         accumulator.add(JoinUtf8(roamingAppData, "\\npm"));
         accumulator.add(JoinUtf8(roamingAppData, "\\nvm"));
+        // v1.4.1 (ACP-R10-01 / SR-24 / T2.1): ACP CLI agents (claude-code-acp,
+        // gemini, codex-acp, opencode, ...) install through pnpm / bun / volta /
+        // fnm / winget / Zed external agents / Claude / OpenCode local bins. The
+        // discovery engine probes these roots, so the trust policy must classify
+        // them as L2 (ACL chain is still audited by classify()).
+        accumulator.add(JoinUtf8(roamingAppData, "\\fnm"));
+        accumulator.add(JoinUtf8(localAppData, "\\pnpm"));
+        accumulator.add(JoinUtf8(localAppData, "\\fnm"));
+        accumulator.add(JoinUtf8(localAppData, "\\fnm_multishells"));
+        accumulator.add(JoinUtf8(localAppData, "\\Microsoft\\WinGet\\Links"));
+        accumulator.add(JoinUtf8(localAppData, "\\Zed\\external_agents"));
+        if (!userProfile.empty()) {
+            accumulator.add(JoinUtf8(userProfile, "\\.bun\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\.volta\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\.claude\\local"));
+            accumulator.add(JoinUtf8(userProfile, "\\.opencode\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\.local\\bin"));
+        }
         // pip --user / Python.org per-user installs.
         AddEnumeratedChildRoots(accumulator, JoinUtf8(roamingAppData, "\\Python"), "\\Scripts");
         accumulator.add(JoinUtf8(roamingAppData, "\\Python"));

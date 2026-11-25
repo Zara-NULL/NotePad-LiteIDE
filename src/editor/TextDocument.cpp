@@ -130,6 +130,72 @@ std::string ApplyEditsToText(std::string text, std::vector<TextEdit> edits) {
     return text;
 }
 
+// v1.4.1 T4.1 (UI-R10-01 / BR-90): undo()/redo() used to report an opaque
+// {0,0,0} change, so the editor viewport compensated code folds as if every
+// restore started on document line 0 and lost the collapsed regions. The
+// PieceTable undo group is not exposed here, so the restored byte range is
+// recovered as the minimal single replacement between the pre-restore and
+// post-restore buffers (common prefix / suffix). Restores of oversized buffers
+// keep the legacy opaque change instead of paying two full-buffer copies.
+constexpr Size kMaxRestoreRangeBytes = 8u * 1024u * 1024u;
+
+// Line breaks counted like the PieceTable line index: '\n' and lone '\r'.
+Size CountLineBreaks(std::string_view text, Size start, Size end) {
+    end = std::min(end, text.size());
+    Size breaks = 0;
+    for (Size i = std::min(start, end); i < end; ++i) {
+        if (text[i] == '\n') {
+            ++breaks;
+        } else if (text[i] == '\r' && (i + 1 >= text.size() || text[i + 1] != '\n')) {
+            ++breaks;
+        }
+    }
+    return breaks;
+}
+
+// Fills offset/removedLength/insertedLength with the minimal restored range.
+// Returns false when nothing changed or the buffers are above the diff cap.
+bool ComputeRestoreRange(const std::string& before, const std::string& after,
+                         DocumentChange* change) {
+    if (before.size() > kMaxRestoreRangeBytes || after.size() > kMaxRestoreRangeBytes) {
+        return false;
+    }
+    Size prefix = 0;
+    const Size common = std::min(before.size(), after.size());
+    while (prefix < common && before[prefix] == after[prefix]) ++prefix;
+    Size suffix = 0;
+    while (suffix < common - prefix &&
+           before[before.size() - 1 - suffix] == after[after.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    const Size removed = before.size() - prefix - suffix;
+    const Size inserted = after.size() - prefix - suffix;
+    if (removed == 0 && inserted == 0) return false;
+    change->offset = prefix;
+    change->removedLength = removed;
+    change->insertedLength = inserted;
+    return true;
+}
+
+// Fills the pre-restore line span + net line delta for an undo/redo change. The
+// first line is supplied by the caller (the unchanged prefix keeps the same line
+// number in both buffers, so it can be resolved after the restore).
+void FillRestoreLineRange(const std::string& before, Size beforeLineCount, Size afterLineCount,
+                          Size firstRestoredLine, DocumentChange* change) {
+    change->lineDelta =
+        static_cast<long long>(afterLineCount) - static_cast<long long>(beforeLineCount);
+    change->firstRestoredLine = firstRestoredLine;
+    Size lastLine = firstRestoredLine;
+    if (change->removedLength > 0) {
+        // The last removed byte belongs to the last affected line; count the line
+        // breaks that come strictly before it.
+        lastLine += CountLineBreaks(before, change->offset,
+                                    change->offset + change->removedLength - 1);
+    }
+    change->lastRestoredLine = lastLine;
+    change->restoreRangeValid = true;
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -621,10 +687,28 @@ bool TextDocument::undo() {
     state.closeAutoGroup();
     if (state.readOnly || !state.buffer.canUndo()) return false;
     const std::uint64_t oldRevision = state.buffer.revision();
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): capture the pre-restore buffer so the
+    // change listener learns the exact restored range (see ComputeRestoreRange).
+    const bool trackRestoreRange = state.buffer.length() <= kMaxRestoreRangeBytes;
+    std::string beforeText;
+    Size beforeLineCount = 0;
+    if (trackRestoreRange) {
+        beforeLineCount = state.buffer.lineCount();
+        beforeText = state.buffer.text();
+    }
     if (!state.buffer.undo()) return false;
     state.dropSnapshot();
-    notifyChange(
-        DocumentChange{0, 0, 0, oldRevision, state.buffer.revision(), true});
+    DocumentChange change{0, 0, 0, oldRevision, state.buffer.revision(), true};
+    if (trackRestoreRange) {
+        const std::string afterText = state.buffer.text();
+        if (ComputeRestoreRange(beforeText, afterText, &change)) {
+            const Size afterLineCount = state.buffer.lineCount();
+            const Size firstLine =
+                state.buffer.lineOfOffset(std::min<Size>(change.offset, state.buffer.length()));
+            FillRestoreLineRange(beforeText, beforeLineCount, afterLineCount, firstLine, &change);
+        }
+    }
+    notifyChange(change);
     notifyStateChanged();
     return true;
 }
@@ -634,10 +718,26 @@ bool TextDocument::redo() {
     state.closeAutoGroup();
     if (state.readOnly || !state.buffer.canRedo()) return false;
     const std::uint64_t oldRevision = state.buffer.revision();
+    const bool trackRestoreRange = state.buffer.length() <= kMaxRestoreRangeBytes;
+    std::string beforeText;
+    Size beforeLineCount = 0;
+    if (trackRestoreRange) {
+        beforeLineCount = state.buffer.lineCount();
+        beforeText = state.buffer.text();
+    }
     if (!state.buffer.redo()) return false;
     state.dropSnapshot();
-    notifyChange(
-        DocumentChange{0, 0, 0, oldRevision, state.buffer.revision(), true});
+    DocumentChange change{0, 0, 0, oldRevision, state.buffer.revision(), true};
+    if (trackRestoreRange) {
+        const std::string afterText = state.buffer.text();
+        if (ComputeRestoreRange(beforeText, afterText, &change)) {
+            const Size afterLineCount = state.buffer.lineCount();
+            const Size firstLine =
+                state.buffer.lineOfOffset(std::min<Size>(change.offset, state.buffer.length()));
+            FillRestoreLineRange(beforeText, beforeLineCount, afterLineCount, firstLine, &change);
+        }
+    }
+    notifyChange(change);
     notifyStateChanged();
     return true;
 }

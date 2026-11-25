@@ -109,6 +109,26 @@ struct EditorSettings {
     double scrollSensitivity = 1.0;
 };
 
+// v1.4.1 (AGENT-R10-01 / BR-87): ACP agent profile persisted in config.json
+// under the "acp" node. AgentPanel uses these as the quick-settings model.
+struct AcpProfileSettings {
+    std::string id;
+    std::string name;
+    std::string program;                 // absolute path (or bare discovered command)
+    std::vector<std::string> arguments;  // forwarded CLI arguments
+    std::string permissionMode = "ask";  // "ask" | "readOnly"
+};
+
+struct AcpSettings {
+    std::string activeProfileId;         // empty -> first discovered profile
+    std::vector<AcpProfileSettings> savedProfiles;
+    bool autoDiscover = true;
+    bool confirmWrite = true;            // fs/write_text_file needs the permission card
+    bool allowTerminal = true;           // terminal/create allowed with workspace scope
+    std::string permissionMode = "ask";  // global default for new sessions
+    int maxSessionUpdates = 0;           // 0 -> security/Limits kAcpMaxSessionUpdates
+};
+
 struct AppSettings {
     ThemeMode theme = ThemeMode::System;
     std::string codeTheme = "auto";   // "auto" | "Notepad Light" | "IDE Dark"
@@ -152,6 +172,9 @@ struct AppSettings {
     // and are freely cloneable / deletable down to one). `activePresetId` is
     // persisted as "build.activePresetId" and resolved through
     // effectiveActivePresetId() so an unknown id can never crash the build path.
+    // v1.4.1 (BR-87): ACP agent quick-settings / saved profiles.
+    AcpSettings acp;
+
     std::vector<BuildPreset> presets;
     std::string activePresetId;
 

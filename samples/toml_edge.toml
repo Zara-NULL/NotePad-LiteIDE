@@ -1,0 +1,13 @@
+# v1.4.1 (TOML-R10-01) highlighter robustness sample.
+# Every line below used to trigger either an out-of-bounds read (the
+# scanTomlTemporal SIZE_MAX bug) or a cross-line literal-string scan in v1.4.0.
+invalid_time = 12:xx
+invalid_time2 = 07:3
+valid_time = 07:30:00
+valid_datetime = 2026-11-25T07:30:00Z
+literal_winpath = 'C:\Users\name\'
+basic_escaped = "C:\\Users\\name\\"
+triple = """
+multi line
+"""
+unterminated = 'oops

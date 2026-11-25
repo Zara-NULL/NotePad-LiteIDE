@@ -73,6 +73,18 @@ struct DocumentChange {
     std::uint64_t oldRevision = 0;
     std::uint64_t newRevision = 0;
     bool undoRedo = false;
+    // v1.4.1 T4.1 (UI-R10-01 / BR-90): undo()/redo() additionally report the
+    // exact range they restored (recovered from the pre/post buffer with a
+    // common-prefix / common-suffix diff). Views remap their collapsed fold
+    // regions and snippet placeholders through this instead of treating every
+    // restore as an edit on line 0. The line fields describe the affected span
+    // in the *pre-restore* document; `lineDelta` is the net line-count change
+    // (new - old). `restoreRangeValid` is false for oversized buffers, where the
+    // restore stays opaque (old behaviour).
+    bool restoreRangeValid = false;
+    Size firstRestoredLine = 0;
+    Size lastRestoredLine = 0;
+    long long lineDelta = 0;
 };
 
 struct Diagnostic {

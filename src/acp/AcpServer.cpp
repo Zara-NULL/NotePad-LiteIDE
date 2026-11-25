@@ -2,7 +2,13 @@
 // v1.4.0 (SR-22 / ACP-R9-01): ACP server (mode B, `--acp-server`) implementation.
 #include "acp/AcpServer.hpp"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -82,6 +88,10 @@ std::optional<std::string> ReadFileBounded(const std::filesystem::path& path,
     return content;
 }
 
+// v1.4.1 (ACP-R10-03 / T2.4 / RAC-76): atomic replacement. The content is
+// written to a sibling temp file and swapped in with MoveFileExW, so a crash or
+// a concurrent reader never observes a half-written / truncated file (the
+// editor's own save path has the same guarantee).
 bool WriteFile(const std::filesystem::path& path, std::string_view content,
                std::string* error) {
     std::error_code ec;
@@ -89,15 +99,34 @@ bool WriteFile(const std::filesystem::path& path, std::string_view content,
         if (error != nullptr) *error = "target path is a directory";
         return false;
     }
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output.is_open()) {
-        if (error != nullptr) *error = "target file cannot be created";
-        return false;
+    static std::atomic<unsigned long> counter{0};
+    const std::filesystem::path directory =
+        path.has_parent_path() ? path.parent_path() : std::filesystem::path(L".");
+    wchar_t tempName[64] = {};
+    ::swprintf_s(tempName, L".npide-acp-%lu-%lu.tmp",
+                 ::GetCurrentProcessId(), counter.fetch_add(1) + 1);
+    const std::filesystem::path tempPath = directory / tempName;
+    {
+        std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
+        if (!output.is_open()) {
+            if (error != nullptr) *error = "target file cannot be created";
+            return false;
+        }
+        output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        output.flush();
+        if (!output) {
+            output.close();
+            std::error_code removeError;
+            std::filesystem::remove(tempPath, removeError);
+            if (error != nullptr) *error = "file write failed";
+            return false;
+        }
     }
-    output.write(content.data(), static_cast<std::streamsize>(content.size()));
-    output.flush();
-    if (!output) {
-        if (error != nullptr) *error = "file write failed";
+    if (!::MoveFileExW(tempPath.c_str(), path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code removeError;
+        std::filesystem::remove(tempPath, removeError);
+        if (error != nullptr) *error = "file replacement failed";
         return false;
     }
     return true;
@@ -175,7 +204,7 @@ struct AcpServer::Impl {
         std::string cwd;
         if (GetString(params, "cwd", &cwd) && !cwd.empty()) {
             std::filesystem::path resolvedCwd;
-            if (!ResolveWorkspacePath(WorkspaceRootUtf8(), cwd, &resolvedCwd, error)) {
+            if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRootUtf8()), cwd, &resolvedCwd, error)) {
                 return Json();
             }
             std::error_code ec;
@@ -213,7 +242,7 @@ struct AcpServer::Impl {
             return Json();
         }
         std::filesystem::path resolved;
-        if (!ResolveWorkspacePath(WorkspaceRootUtf8(), requested, &resolved, error)) {
+        if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRootUtf8()), requested, &resolved, error)) {
             return Json();
         }
         std::error_code ec;
@@ -224,43 +253,17 @@ struct AcpServer::Impl {
         const std::optional<std::string> content =
             ReadFileBounded(resolved, limits::kAcpMaxFileBytes, error);
         if (!content.has_value()) return Json();
-        // ACP optional `line` (1-based) / `limit` line window.
+        // ACP optional `line` (1-based) / `limit` line window: the same pure
+        // helper is used by AcpClient (T2.3 / SR-25).
         std::int64_t lineStart = 0;
         std::int64_t lineLimit = 0;
         if (params.contains("line") && params["line"].is_number_integer()) {
-            lineStart = std::max<std::int64_t>(0, params["line"].get<std::int64_t>() - 1);
+            lineStart = params["line"].get<std::int64_t>();
         }
         if (params.contains("limit") && params["limit"].is_number_integer()) {
             lineLimit = params["limit"].get<std::int64_t>();
         }
-        std::string window = *content;
-        if (lineStart > 0 || lineLimit > 0) {
-            std::size_t offset = 0;
-            for (std::int64_t skipped = 0; skipped < lineStart && offset < content->size();
-                 ++skipped) {
-                const std::size_t newline = content->find('\n', offset);
-                if (newline == std::string::npos) {
-                    offset = content->size();
-                    break;
-                }
-                offset = newline + 1;
-            }
-            std::size_t end = content->size();
-            if (lineLimit > 0) {
-                std::size_t cursor = offset;
-                for (std::int64_t consumed = 0; consumed < lineLimit; ++consumed) {
-                    const std::size_t newline = content->find('\n', cursor);
-                    if (newline == std::string::npos) {
-                        end = content->size();
-                        break;
-                    }
-                    cursor = newline + 1;
-                    end = cursor;
-                }
-            }
-            window = content->substr(offset, end - offset);
-        }
-        return Json{{"content", window}};
+        return Json{{"content", ApplyLineWindow(*content, lineStart, lineLimit)}};
     }
 
     Json HandleWriteTextFile(const Json& params, std::string* error) {
@@ -283,7 +286,7 @@ struct AcpServer::Impl {
             return Json();
         }
         std::filesystem::path resolved;
-        if (!ResolveWorkspacePath(WorkspaceRootUtf8(), requested, &resolved, error)) {
+        if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRootUtf8()), requested, &resolved, error)) {
             return Json();
         }
         if (!WriteFile(resolved, content, error)) return Json();
@@ -297,7 +300,7 @@ struct AcpServer::Impl {
             return Json();
         }
         std::filesystem::path resolved;
-        if (!ResolveWorkspacePath(WorkspaceRootUtf8(), requested, &resolved, error)) {
+        if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRootUtf8()), requested, &resolved, error)) {
             return Json();
         }
         std::error_code ec;
@@ -423,7 +426,7 @@ struct AcpServer::Impl {
         std::string cwd;
         if (GetString(params, "cwd", &cwd) && !cwd.empty()) {
             std::filesystem::path resolvedCwd;
-            if (!ResolveWorkspacePath(WorkspaceRootUtf8(), cwd, &resolvedCwd, error)) {
+            if (!ResolveWorkspacePath(npide::path::PathFromUtf8(WorkspaceRootUtf8()), cwd, &resolvedCwd, error)) {
                 return Json();
             }
             std::error_code ec;
@@ -457,13 +460,15 @@ const AcpServerOptions& AcpServer::options() const { return impl_->options; }
 
 bool AcpServer::ResolvePath(std::string_view requested, std::filesystem::path* resolved,
                             std::string* error) const {
-    return ResolveWorkspacePath(impl_->options.workspaceDirectory, requested, resolved, error);
+    return ResolveWorkspacePath(npide::path::PathFromUtf8(impl_->options.workspaceDirectory),
+                                requested, resolved, error);
 }
 
 bool AcpServer::workspaceTrusted() const { return impl_->options.workspaceTrusted; }
 
 std::string AcpServer::workspaceRelativePath(const std::filesystem::path& path) const {
-    return WorkspaceRelativePath(impl_->options.workspaceDirectory, path);
+    return WorkspaceRelativePath(npide::path::PathFromUtf8(impl_->options.workspaceDirectory),
+                                 path);
 }
 
 std::size_t AcpServer::sessionCount() const {
@@ -660,13 +665,14 @@ int runAcpServer(const AcpServerOptions& options) {
         }
         std::vector<std::string> lines;
         std::string frameError;
-        if (!framer.feed(std::string_view(buffer.data(), read), &lines, &frameError)) {
-            const std::string reply =
-                encodeError(JsonRpcId{}, kLimitExceeded, frameError);
+        // An over-limit frame is reported, but complete frames that followed it
+        // in the same chunk are still dispatched (T2.4: never drop the tail).
+        const bool framerOk = framer.feed(std::string_view(buffer.data(), read), &lines,
+                                          &frameError);
+        if (!framerOk) {
+            const std::string reply = encodeError(JsonRpcId{}, kLimitExceeded, frameError);
             std::fwrite(reply.data(), 1, reply.size(), stdout);
             std::fflush(stdout);
-            framer.reset();
-            continue;
         }
         std::string handlerError;
         for (const std::string& line : lines) {

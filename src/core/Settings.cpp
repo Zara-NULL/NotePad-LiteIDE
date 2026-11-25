@@ -215,6 +215,95 @@ void WriteKeybindings(ConfigStore& config,
     }
 }
 
+// ---- v1.4.1 (AGENT-R10-01 / BR-87) ACP settings ---------------------------
+// Persisted as the "acp" object: active profile, saved profiles, permission
+// preferences. Tolerant of malformed entries (never throws, bounded lists).
+AcpSettings ReadAcpSettings(const ConfigStore& config) {
+    AcpSettings settings;
+    const nlohmann::json& root = config.root();
+    if (!root.is_object()) return settings;
+    const auto acpIt = root.find("acp");
+    if (acpIt == root.end() || !acpIt->is_object()) return settings;
+    const nlohmann::json& acp = *acpIt;
+    if (const auto it = acp.find("activeProfileId"); it != acp.end() && it->is_string()) {
+        settings.activeProfileId = str::TrimCopy(it->get<std::string>());
+    }
+    if (const auto it = acp.find("autoDiscover"); it != acp.end() && it->is_boolean()) {
+        settings.autoDiscover = it->get<bool>();
+    }
+    if (const auto it = acp.find("confirmWrite"); it != acp.end() && it->is_boolean()) {
+        settings.confirmWrite = it->get<bool>();
+    }
+    if (const auto it = acp.find("allowTerminal"); it != acp.end() && it->is_boolean()) {
+        settings.allowTerminal = it->get<bool>();
+    }
+    if (const auto it = acp.find("permissionMode"); it != acp.end() && it->is_string()) {
+        const std::string mode = it->get<std::string>();
+        settings.permissionMode = mode == "readOnly" ? "readOnly" : "ask";
+    }
+    if (const auto it = acp.find("maxSessionUpdates"); it != acp.end() && it->is_number_integer()) {
+        settings.maxSessionUpdates = std::clamp(it->get<int>(), 0, 100000);
+    }
+    const auto savedIt = acp.find("savedProfiles");
+    if (savedIt == acp.end() || !savedIt->is_array()) return settings;
+    for (const auto& entry : *savedIt) {
+        if (!entry.is_object()) continue;
+        AcpProfileSettings profile;
+        if (const auto it = entry.find("id"); it != entry.end() && it->is_string()) {
+            profile.id = str::TrimCopy(it->get<std::string>());
+        }
+        if (const auto it = entry.find("name"); it != entry.end() && it->is_string()) {
+            profile.name = str::TrimCopy(it->get<std::string>());
+        }
+        if (const auto it = entry.find("program"); it != entry.end() && it->is_string()) {
+            profile.program = it->get<std::string>();
+        }
+        if (const auto it = entry.find("permissionMode"); it != entry.end() && it->is_string()) {
+            const std::string mode = it->get<std::string>();
+            profile.permissionMode = mode == "readOnly" ? "readOnly" : "ask";
+        }
+        if (const auto it = entry.find("arguments"); it != entry.end() && it->is_array()) {
+            for (const auto& argument : *it) {
+                if (!argument.is_string()) continue;
+                profile.arguments.push_back(argument.get<std::string>());
+                if (profile.arguments.size() >= 32) break;
+            }
+        }
+        if (profile.id.empty() || profile.program.empty()) continue;
+        if (profile.name.empty()) profile.name = profile.id;
+        settings.savedProfiles.push_back(std::move(profile));
+        if (settings.savedProfiles.size() >= 32) break;
+    }
+    return settings;
+}
+
+void WriteAcpSettings(ConfigStore& config, const AcpSettings& settings) {
+    nlohmann::json acp = nlohmann::json::object();
+    acp["activeProfileId"] = settings.activeProfileId;
+    acp["autoDiscover"] = settings.autoDiscover;
+    acp["confirmWrite"] = settings.confirmWrite;
+    acp["allowTerminal"] = settings.allowTerminal;
+    acp["permissionMode"] = settings.permissionMode == "readOnly" ? "readOnly" : "ask";
+    acp["maxSessionUpdates"] = settings.maxSessionUpdates;
+    nlohmann::json saved = nlohmann::json::array();
+    for (const AcpProfileSettings& profile : settings.savedProfiles) {
+        nlohmann::json entry = nlohmann::json::object();
+        entry["id"] = profile.id;
+        entry["name"] = profile.name;
+        entry["program"] = profile.program;
+        entry["arguments"] = profile.arguments;
+        entry["permissionMode"] = profile.permissionMode == "readOnly" ? "readOnly" : "ask";
+        saved.push_back(std::move(entry));
+    }
+    acp["savedProfiles"] = std::move(saved);
+    nlohmann::json& root = config.root();
+    if (!root.is_object()) root = nlohmann::json::object();
+    if (root["acp"] != acp) {
+        root["acp"] = std::move(acp);
+        config.markDirty();
+    }
+}
+
 // ---- v1.4.0 (BUILD-R9-01 / BR-74) structured compile presets -------------
 // Bounds keep a hand-edited / hostile config.json from materialising unbounded
 // preset lists (SB-O05 config hardening); malformed entries are skipped, never
@@ -334,16 +423,33 @@ void AppendLegacyFlag(BuildPreset* preset, const std::string& token) {
             list->push_back(value);
         }
     };
-    if (token.size() > 2 && token[0] == '-' && (token[1] == 'l' || token[1] == 'L')) {
+    // v1.4.1 (BR-84): lowercase -lfoo is a library, uppercase -Ldir is a search
+    // directory. The v1.4.0 code merged both into `libraries`, making the
+    // libraryDirs branch dead code and emitting -l<dir> for -L entries.
+    if (token.size() > 2 && token[0] == '-' && token[1] == 'l') {
         append(&preset->libraries, token.substr(2));
         return;
     }
-    if (token.size() > 2 && token[0] == '-' && (token[1] == 'I' || token[1] == 'i')) {
-        append(&preset->includeDirs, token.substr(2));
+    if (token.size() > 2 && token[0] == '-' && token[1] == 'L') {
+        append(&preset->libraryDirs, token.substr(2));
         return;
     }
-    if (token.size() > 2 && token[0] == '-' && (token[1] == 'L' || token[1] == 'l')) {
-        append(&preset->libraryDirs, token.substr(2));
+    // `/link` is a driver separator, never a stored flag.
+    if (token == "/link" || token == "/LINK" || token == "/Link" || token == "-link") return;
+    if (token.size() > 1 && token[0] == '/') {
+        std::string lowered = token;
+        for (char& ch : lowered) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (lowered.rfind("/link", 0) == 0 || lowered.rfind("/libpath:", 0) == 0) {
+            // Linker switches live in the dedicated link-flag list only, so the
+            // MSVC driver emits them exactly once.
+            append(&preset->extraLinkFlags, token);
+            return;
+        }
+    }
+    if (token.size() > 2 && token[0] == '-' && (token[1] == 'I' || token[1] == 'i')) {
+        append(&preset->includeDirs, token.substr(2));
         return;
     }
     if (token.size() > 2 && token[0] == '-' && (token[1] == 'D' || token[1] == 'd')) {
@@ -530,6 +636,7 @@ std::vector<std::string> SplitFlagText(std::string_view text) {
     bool tokenStarted = false;
     bool inSingleQuote = false;
     bool inDoubleQuote = false;
+    bool escaped = false;
     const auto flush = [&tokens, &current, &tokenStarted]() {
         if (tokenStarted) {
             tokens.push_back(current);
@@ -539,7 +646,22 @@ std::vector<std::string> SplitFlagText(std::string_view text) {
     };
     for (const char ch : text) {
         if (inDoubleQuote) {
-            if (ch == '"') {
+            // v1.4.1 (BR-84): JoinFlagText only escapes an embedded `"` (Windows
+            // argv keeps backslashes literal), so the unescape must be symmetric:
+            // `\"` -> `"` while `\P`/`\S` style Windows paths keep their slashes.
+            if (escaped) {
+                escaped = false;
+                if (ch == '"') {
+                    current.push_back('"');
+                } else {
+                    current.push_back('\\');
+                    current.push_back(ch);
+                }
+                continue;
+            }
+            if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
                 inDoubleQuote = false;
             } else {
                 current.push_back(ch);
@@ -610,7 +732,11 @@ BuildPreset BuildPreset::MakeDefaultDebug() {
     preset.optimization = "O0";
     preset.warningLevel = "W4";
     preset.debugSymbols = true;
-    preset.defines = {"_DEBUG"};
+    // v1.4.1 (BR-84): the single-file build links the static /MT CRT; a legacy
+    // `_DEBUG` define turns on the debug CRT declarations and triggers
+    // LNK2001 (_malloc_dbg and friends). Debug info comes from /Zi-style flags,
+    // never from the _DEBUG macro.
+    preset.defines = {};
     preset.subsystem = "Console";
     preset.Normalize();
     return preset;
@@ -900,6 +1026,7 @@ AppSettings AppSettings::FromConfig(const ConfigStore& config) {
     settings.toolchainActiveId = ReadToolchainActiveId(config);
     settings.manualToolchainPaths = ReadManualToolchainPaths(config);
     settings.keybindings = ReadKeybindings(config);
+    settings.acp = ReadAcpSettings(config);
     // v1.4.0 (BR-74): structured presets + active id (with the v1.3.0 flat
     // build.debugPreset/build.customFlags migration folded in).
     settings.presets =
@@ -1008,6 +1135,7 @@ void AppSettings::SaveTo(ConfigStore& config) const {
         WriteManualToolchainPaths(config, manualToolchainPaths);
     }
     WriteKeybindings(config, keybindings);
+    WriteAcpSettings(config, acp);
     // v1.4.0 (BR-74): presets are persisted atomically under "build.presets" +
     // "build.activePresetId"; the legacy flat keys are completed once so an
     // older build can still read a meaningful Debug/Release choice.
