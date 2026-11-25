@@ -195,6 +195,7 @@ struct LexerTraits {
     bool rustLifetimes = false;        // 'a / 'static are lifetimes, not char literals
     bool yamlKeys = false;             // key: / - key:
     bool tomlKeys = false;             // key = / [section]
+    bool tomlStrings = false;          // TOML 1.0 strings ('...' no escapes, """..."""/'''...''')
     bool yamlTomlHash = false;         // '#' is only a comment at line start / after space
     bool pythonPrefixes = false;       // r/f/b/u""" prefixes
     bool pythonDecorators = false;     // @decorator
@@ -285,7 +286,10 @@ LexerTraits traitsFor(LanguageId language) {
             traits.family = Family::Toml;
             traits.lineHash = true;
             traits.tomlKeys = true;
-            traits.yamlTomlHash = true;
+            traits.tomlStrings = true;
+            // TOML '#' is a comment anywhere outside a string (`a = 1#note`),
+            // unlike YAML where it needs leading whitespace (TOML-R9-02 / BR-72).
+            traits.yamlTomlHash = false;
             break;
         case LanguageId::Markdown:
             traits.family = Family::Markdown;
@@ -346,6 +350,11 @@ std::size_t scanRawString(std::string_view text, std::size_t quote) {
         if (close != std::string_view::npos) return close + delimiter;
         if (delimiter == 3) break;
     }
+    // Degenerate empty raw literal `""""""` (6+ opening quotes with no matching
+    // closing run): the opening run itself is opener + closer. Treat the whole
+    // run as the literal instead of swallowing the rest of the document
+    // (HL-R9-01 / BR-78).
+    if (opening >= 6) return quote + opening;
     return text.size();
 }
 
@@ -371,6 +380,72 @@ std::size_t scanQuoted(std::string_view text, std::size_t quote, bool allowNewli
 std::size_t scanTripleQuoted(std::string_view text, std::size_t quote) {
     const std::size_t close = text.find(std::string(3, text[quote]), quote + 3);
     return close == std::string_view::npos ? text.size() : close + 3;
+}
+
+// ---------------------------------------------------------------------------
+// TOML 1.0 string scanners (TOML-R9-01 / BR-71 / RAC-62).
+//
+// * `'...'` and `'''...'''` are literal strings: a backslash is ALWAYS plain
+//   text, so `'C:\Users\name\'` ends exactly at the second quote and never eats
+//   the rest of the line or the document.
+// * `"..."` / `"""..."""` are basic strings and do honour `\"` / `\\`.
+// * A multi-line literal/basic string may close with 3-5 quotes; the extra
+//   quotes (beyond the opening delimiter length) are content.
+// ---------------------------------------------------------------------------
+std::size_t scanTomlBasicString(std::string_view text, std::size_t quote) {
+    std::size_t end = quote + 1;
+    while (end < text.size()) {
+        const char c = text[end];
+        if (c == '\\' && end + 1 < text.size()) {
+            end += 2;
+            continue;
+        }
+        if (c == '"') return end + 1;
+        if (c == '\n') return end;  // unterminated basic string: stop at EOL
+        ++end;
+    }
+    return text.size();
+}
+
+std::size_t scanTomlLiteralString(std::string_view text, std::size_t quote) {
+    const std::size_t close = text.find('\'', quote + 1);
+    if (close == std::string_view::npos) return text.size();
+    return close + 1;
+}
+
+std::size_t scanTomlMultilineLiteral(std::string_view text, std::size_t quote) {
+    std::size_t end = quote + 3;
+    while (end < text.size()) {
+        if (text[end] != '\'') {
+            ++end;
+            continue;
+        }
+        std::size_t run = 0;
+        while (end + run < text.size() && text[end + run] == '\'') ++run;
+        if (run >= 3) return end + run;  // 3-5 closing quotes, no escapes
+        end += run;
+    }
+    return text.size();
+}
+
+std::size_t scanTomlMultilineBasic(std::string_view text, std::size_t quote) {
+    std::size_t end = quote + 3;
+    while (end < text.size()) {
+        const char c = text[end];
+        if (c == '\\' && end + 1 < text.size()) {
+            end += 2;
+            continue;
+        }
+        if (c != '"') {
+            ++end;
+            continue;
+        }
+        std::size_t run = 0;
+        while (end + run < text.size() && text[end + run] == '"') ++run;
+        if (run >= 3) return end + run;  // 3-5 closing quotes
+        end += run;
+    }
+    return text.size();
 }
 
 // JavaScript / TypeScript template literal `...${expr}...`.
@@ -420,9 +495,201 @@ std::size_t skipSpace(std::string_view text, std::size_t offset) {
     return offset;
 }
 
+// ---------------------------------------------------------------------------
+// TOML key / value recognition helpers (TOML-R9-02 / BR-72 / RAC-63).
+// ---------------------------------------------------------------------------
+
+bool isTomlBareKeyChar(char c) { return asciiIsAlnum(c) || c == '_' || c == '-'; }
+
+struct TomlKeyScan {
+    bool ok = false;
+    std::size_t keyEnd = 0;   // just past the last key character
+    std::size_t equals = 0;   // offset of the '=' separator
+};
+
+// Parses `bare|"quoted"|'literal'` segments joined with `.` and confirms the
+// next non-space character is '='. Used both for `a.b.c = 1` (all three levels
+// property) and for inline-table keys (`{ foo-bar = 1 }`).
+TomlKeyScan scanTomlKey(std::string_view text, std::size_t start, std::size_t lineEnd) {
+    TomlKeyScan scan;
+    std::size_t p = start;
+    while (p < lineEnd) {
+        if (text[p] == '"' || text[p] == '\'') {
+            const char quote = text[p];
+            std::size_t s = p + 1;
+            bool closed = false;
+            while (s < lineEnd) {
+                if (quote == '"' && text[s] == '\\' && s + 1 < lineEnd) {
+                    s += 2;
+                    continue;
+                }
+                if (text[s] == quote) {
+                    closed = true;
+                    ++s;
+                    break;
+                }
+                ++s;
+            }
+            if (!closed) return scan;
+            p = s;
+        } else {
+            const std::size_t segmentStart = p;
+            while (p < lineEnd && isTomlBareKeyChar(text[p])) ++p;
+            if (p == segmentStart) return scan;
+        }
+        scan.keyEnd = p;
+        std::size_t after = p;
+        while (after < lineEnd && isSpace(text[after])) ++after;
+        if (after < lineEnd && text[after] == '.' && after + 1 < lineEnd) {
+            p = after + 1;
+            while (p < lineEnd && isSpace(text[p])) ++p;
+            continue;
+        }
+        if (after < lineEnd && text[after] == '=' &&
+            (after + 1 >= lineEnd || text[after + 1] != '=')) {
+            scan.ok = true;
+            scan.equals = after;
+        }
+        return scan;
+    }
+    return scan;
+}
+
+// A TOML key only starts the line (after indentation), an inline table (`{`),
+// or another inline-table entry (`,`). This never turns a bare value into a key.
+bool isTomlKeyPosition(std::string_view text, std::size_t start, std::size_t lineStart) {
+    std::size_t back = start;
+    while (back > lineStart && isSpace(text[back - 1])) --back;
+    if (back == lineStart) return true;
+    const char previous = text[back - 1];
+    return previous == '{' || previous == ',';
+}
+
+// Scans a `[table]` / `[[array]]` header at `start` (points at the first '[').
+// Quoted keys may themselves contain ']' (`["a]b"]`). Returns the offset past
+// the closing bracket(s), or npos when the line is not a TOML header.
+std::size_t scanTomlTableHeader(std::string_view text, std::size_t start, std::size_t lineEnd) {
+    std::size_t p = start + 1;
+    const bool arrayTable = p < lineEnd && text[p] == '[';
+    if (arrayTable) ++p;
+    bool sawSegment = false;
+    while (true) {
+        while (p < lineEnd && isSpace(text[p])) ++p;
+        if (p >= lineEnd) return std::string_view::npos;
+        if (text[p] == '"' || text[p] == '\'') {
+            const char quote = text[p];
+            std::size_t s = p + 1;
+            bool closed = false;
+            while (s < lineEnd) {
+                if (quote == '"' && text[s] == '\\' && s + 1 < lineEnd) {
+                    s += 2;
+                    continue;
+                }
+                if (text[s] == quote) {
+                    closed = true;
+                    ++s;
+                    break;
+                }
+                ++s;
+            }
+            if (!closed) return std::string_view::npos;
+            p = s;
+        } else {
+            const std::size_t segmentStart = p;
+            while (p < lineEnd && isTomlBareKeyChar(text[p])) ++p;
+            if (p == segmentStart) return std::string_view::npos;
+        }
+        sawSegment = true;
+        while (p < lineEnd && isSpace(text[p])) ++p;
+        if (p < lineEnd && text[p] == '.') {
+            ++p;
+            continue;
+        }
+        break;
+    }
+    if (!sawSegment) return std::string_view::npos;
+    if (arrayTable) {
+        if (p + 1 < lineEnd && text[p] == ']' && text[p + 1] == ']') return p + 2;
+        return std::string_view::npos;
+    }
+    if (p < lineEnd && text[p] == ']') return p + 1;
+    return std::string_view::npos;
+}
+
+std::size_t matchDigits(std::string_view text, std::size_t start, std::size_t end, std::size_t count) {
+    if (start + count > end) return std::string_view::npos;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!asciiIsDigit(text[start + i])) return std::string_view::npos;
+    }
+    return start + count;
+}
+
+// Scans an ISO-8601 TOML date / time / date-time
+// (`2026-01-01T00:00:00Z`, `2026-01-01 00:00:00.123+08:00`, `07:32:00`) and
+// returns its exclusive end offset (0 when the token is not temporal).
+std::size_t scanTomlTemporal(std::string_view text, std::size_t start, std::size_t end) {
+    const auto scanTime = [&](std::size_t p) -> std::size_t {
+        p = matchDigits(text, p, end, 2);
+        if (p == std::string_view::npos || p >= end || text[p] != ':') return std::string_view::npos;
+        p = matchDigits(text, p + 1, end, 2);
+        if (p == std::string_view::npos || p >= end || text[p] != ':') return std::string_view::npos;
+        p = matchDigits(text, p + 1, end, 2);
+        if (p == std::string_view::npos) return std::string_view::npos;
+        if (p < end && text[p] == '.') {
+            std::size_t fraction = p + 1;
+            while (fraction < end && asciiIsDigit(text[fraction])) ++fraction;
+            if (fraction > p + 1) p = fraction;
+        }
+        return p;
+    };
+    const auto scanOffset = [&](std::size_t p) -> std::size_t {
+        if (p < end && (text[p] == 'Z' || text[p] == 'z')) return p + 1;
+        if (p < end && (text[p] == '+' || text[p] == '-')) {
+            std::size_t cursor = matchDigits(text, p + 1, end, 2);
+            if (cursor == std::string_view::npos || cursor >= end || text[cursor] != ':') {
+                return std::string_view::npos;
+            }
+            cursor = matchDigits(text, cursor + 1, end, 2);
+            return cursor;
+        }
+        return p;
+    };
+    // Local time only: `07:32:00`.
+    if (asciiIsDigit(text[start]) && start + 2 < end && text[start + 2] == ':') {
+        return scanTime(start);
+    }
+    // Local date: `YYYY-MM-DD` (+ optional time and offset).
+    if (start + 4 <= end && asciiIsDigit(text[start]) && asciiIsDigit(text[start + 1]) &&
+        asciiIsDigit(text[start + 2]) && asciiIsDigit(text[start + 3])) {
+        std::size_t p = start + 4;
+        if (p >= end || text[p] != '-') return 0;
+        p = matchDigits(text, p + 1, end, 2);
+        if (p == std::string_view::npos || p >= end || text[p] != '-') return 0;
+        p = matchDigits(text, p + 1, end, 2);
+        if (p == std::string_view::npos) return 0;
+        if (p < end && (text[p] == 'T' || text[p] == 't' || text[p] == ' ')) {
+            const std::size_t timeEnd = scanTime(p + 1);
+            if (timeEnd != std::string_view::npos) {
+                const std::size_t offsetEnd = scanOffset(timeEnd);
+                if (offsetEnd != std::string_view::npos) return offsetEnd;
+            }
+        }
+        return p;
+    }
+    return 0;
+}
+
+bool matchesTomlSpecialFloat(std::string_view text, std::size_t start, std::size_t end) {
+    const std::string_view rest = text.substr(start, end - start);
+    return rest.size() >= 3 && (rest.substr(0, 3) == "inf" || rest.substr(0, 3) == "nan") &&
+           (rest.size() == 3 || !isTomlBareKeyChar(rest[3]));
+}
+
 StyleId classifyIdentifier(std::string_view word, LanguageId language, std::string_view text,
                            std::size_t afterWord) {
     if (langdata::isKeyword(language, word)) return StyleId::Keyword;
+    // TOML special floats are numbers, never identifiers (TOML-R9-02 / RAC-63).
+    if (language == LanguageId::Toml && (word == "inf" || word == "nan")) return StyleId::Number;
     if (language == LanguageId::PlainText) return StyleId::Plain;
     bool allUpper = word.size() > 1;
     for (char c : word) {
@@ -755,6 +1022,42 @@ std::vector<StyledSpan> scanLexicalText(std::string_view text, LanguageId langua
             }
         }
 
+        // ---- TOML sections and keys ---------------------------------------
+        // Must run before the generic string scanner: a quoted key
+        // (`["a]b"]`, `"a.b" = 2`) is header/key text, not a string literal,
+        // and dotted keys must paint every level (TOML-R9-01/02, RAC-62/63).
+        if (traits.tomlKeys) {
+            const std::size_t lineEndPos = text.find('\n', i);
+            const std::size_t lineEnd =
+                lineEndPos == std::string_view::npos ? text.size() : lineEndPos;
+            bool atLineStart = true;
+            for (std::size_t k = lineStart; k < i; ++k) {
+                if (!isSpace(text[k])) {
+                    atLineStart = false;
+                    break;
+                }
+            }
+            if (atLineStart && c == '[') {
+                const std::size_t headerEnd = scanTomlTableHeader(text, i, lineEnd);
+                if (headerEnd != std::string_view::npos) {
+                    // Unified section style with toml.syntax.json (`type`).
+                    emitSpan(out, text, i, headerEnd, line, i - lineStart, StyleId::Type, firstLine,
+                             lastLine);
+                    i = headerEnd;
+                    continue;
+                }
+            }
+            if (isTomlKeyPosition(text, i, lineStart)) {
+                const TomlKeyScan key = scanTomlKey(text, i, lineEnd);
+                if (key.ok && key.keyEnd > i) {
+                    emitSpan(out, text, i, key.keyEnd, line, i - lineStart, StyleId::Property,
+                             firstLine, lastLine);
+                    i = key.keyEnd;
+                    continue;
+                }
+            }
+        }
+
         // ---- strings ------------------------------------------------------
         // C# 逐字/原始/插值字符串（T1.1）以及 Python 三引号、JS/TS 模板串、
         // Rust 生命周期（T1.2）必须先于通用单/双引号扫描处理。
@@ -885,6 +1188,27 @@ std::vector<StyledSpan> scanLexicalText(std::string_view text, LanguageId langua
             i = end;
             continue;
         }
+        // TOML strings: literal `'...'`/`'''...'''` never honour backslash
+        // escapes; basic `"..."`/`"""..."""` do. Multi-line strings accept the
+        // 3-5 quote closing run (TOML-R9-01 / BR-71 / RAC-62).
+        if (traits.tomlStrings && (c == '"' || c == '\'')) {
+            const bool triple = i + 2 < text.size() && text[i + 1] == c && text[i + 2] == c;
+            std::size_t stringEnd = 0;
+            if (triple) {
+                stringEnd = c == '"' ? scanTomlMultilineBasic(text, i) : scanTomlMultilineLiteral(text, i);
+            } else {
+                stringEnd = c == '"' ? scanTomlBasicString(text, i) : scanTomlLiteralString(text, i);
+            }
+            emitSpan(out, text, i, stringEnd, line, i - lineStart, StyleId::String, firstLine, lastLine);
+            for (std::size_t k = i; k < stringEnd; ++k) {
+                if (text[k] == '\n') {
+                    ++line;
+                    lineStart = k + 1;
+                }
+            }
+            i = stringEnd;
+            continue;
+        }
         if (c == '"' || c == '\'') {
             const char quote = c;
             std::size_t end = i + 1;
@@ -958,8 +1282,39 @@ std::vector<StyledSpan> scanLexicalText(std::string_view text, LanguageId langua
             continue;
         }
 
-        // ---- YAML / TOML keys & sections ---------------------------------
-        if (traits.yamlKeys || traits.tomlKeys) {
+        // ---- TOML temporal values / special floats -----------------------
+        // ISO-8601 date/times must not be shredded into number fragments and
+        // `inf`/`nan`/`+inf`/`-nan` are numbers, not variables (TOML-R9-02).
+        if (traits.tomlStrings) {
+            const std::size_t lineEndPos = text.find('\n', i);
+            const std::size_t lineEnd =
+                lineEndPos == std::string_view::npos ? text.size() : lineEndPos;
+            if (asciiIsDigit(c)) {
+                const std::size_t temporalEnd = scanTomlTemporal(text, i, lineEnd);
+                if (temporalEnd > i) {
+                    emitSpan(out, text, i, temporalEnd, line, i - lineStart, StyleId::String,
+                             firstLine, lastLine);
+                    i = temporalEnd;
+                    continue;
+                }
+            }
+            if (c == '+' || c == '-') {
+                if (matchesTomlSpecialFloat(text, i + 1, lineEnd)) {
+                    emitSpan(out, text, i, i + 4, line, i - lineStart, StyleId::Number, firstLine,
+                             lastLine);
+                    i += 4;
+                    continue;
+                }
+            } else if (matchesTomlSpecialFloat(text, i, lineEnd)) {
+                emitSpan(out, text, i, i + 3, line, i - lineStart, StyleId::Number, firstLine,
+                         lastLine);
+                i += 3;
+                continue;
+            }
+        }
+
+        // ---- YAML keys & sections ----------------------------------------
+        if (traits.yamlKeys) {
             bool atLineStart = true;
             for (std::size_t k = lineStart; k < i; ++k) {
                 if (!isSpace(text[k])) {
@@ -970,22 +1325,11 @@ std::vector<StyledSpan> scanLexicalText(std::string_view text, LanguageId langua
             if (atLineStart) {
                 const std::size_t lineEndPos = text.find('\n', i);
                 const std::size_t lineEnd = lineEndPos == std::string_view::npos ? text.size() : lineEndPos;
-                if (traits.tomlKeys && c == '[') {
-                    std::size_t close = text.find(']', i);
-                    if (close != std::string_view::npos && close < lineEnd) {
-                        ++close;
-                        if (close < lineEnd && text[close] == ']') ++close;  // [[array]]
-                        emitSpan(out, text, i, close, line, i - lineStart, StyleId::Tag, firstLine, lastLine);
-                        i = close;
-                        continue;
-                    }
-                }
                 std::size_t keyStart = i;
-                if (traits.yamlKeys && c == '-') keyStart = skipSpace(text, i + 1);
-                const char separator = traits.tomlKeys ? '=' : ':';
-                const std::size_t separatorPos = text.find(separator, keyStart);
+                if (c == '-') keyStart = skipSpace(text, i + 1);
+                const std::size_t separatorPos = text.find(':', keyStart);
                 bool separatorBoundaryOk = true;
-                if (traits.yamlKeys && separatorPos != std::string_view::npos && separatorPos < lineEnd) {
+                if (separatorPos != std::string_view::npos && separatorPos < lineEnd) {
                     // YAML only allows `key: value` / `key:`; `https://x` is not a key.
                     const std::size_t after = separatorPos + 1;
                     separatorBoundaryOk = after >= lineEnd || isSpace(text[after]);

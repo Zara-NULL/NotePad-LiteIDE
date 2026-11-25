@@ -327,6 +327,10 @@ void ThemeManager::clampThemeVisibility(Theme* theme) {
     ClampMinAlpha(&t.code.editorBackground, 0.92f);
     ClampMinAlpha(&t.code.gutterBackground, 0.80f);
     ClampMinAlpha(&t.code.gutterForeground, 0.85f);
+    // v1.4.0 (UI-R9-03 / BR-77 / T4.6): the active-line gutter number is drawn
+    // on top of gutterBackground too; an external skin that zeroed its alpha
+    // made the active line number invisible. Same floor as gutterForeground.
+    ClampMinAlpha(&t.code.gutterActiveForeground, 0.85f);
     ClampMinAlpha(&t.code.caret, 0.85f);
     for (std::size_t index = 0; index < kStyleCount; ++index) {
         const bool warningToken = index == static_cast<std::size_t>(StyleId::Error) ||

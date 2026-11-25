@@ -79,6 +79,8 @@ enum class Command : std::uint16_t {
     ZoomReset,
     CycleTheme,
     ToggleThemeMode,
+    // v1.4.0 (SR-22 / ACP-R9-01): ACP agent dock (mode A) visibility toggle.
+    ToggleAgentPanel,
     // Build / toolchain
     Build,
     BuildAndRun,

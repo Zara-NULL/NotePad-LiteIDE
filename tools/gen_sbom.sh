@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 # Generates docs/SBOM.md from cmake/Dependencies.lock + vendored LICENSE files
 # (SB-L04 / SB-L05 machine readable dependency + license audit list).
+#
+# v1.4.0 (DOC-R9-01): the lock file can be CRLF on Windows; every line is stripped
+# of a trailing carriage return so the generated markdown tables never embed a
+# bare \r (the v1.3.0 SBOM had broken table rows because of this).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -29,8 +33,8 @@ license_of() { # $1 = directory
 {
   echo "# NotePad-LiteIDE — 第三方依赖 SBOM 清单"
   echo
-  # v1.3.0 (DOC-R8-01): never hard-code the document version again; derive it
-  # from the project version so the SBOM can never claim an older release.
+  # Never hard-code the document version: derive it from the project version so the
+  # SBOM can never claim an older release.
   SBOM_VERSION="$(sed -n 's/^    VERSION \([0-9][0-9.]*\)$/\1/p' CMakeLists.txt | head -1)"
   [ -z "$SBOM_VERSION" ] && SBOM_VERSION="unknown"
   echo "文档编号：\`SBOM-NPIDE-001\` · 版本：\`v${SBOM_VERSION}\` · 生成时间：$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -43,7 +47,7 @@ license_of() { # $1 = directory
   echo
   echo "| 组件 | 版本/标签 | 许可证 | 准入 | SHA256（前 16 位） |"
   echo "|---|---|---|---|---|"
-  while read -r name hashfield url; do
+  while IFS= read -r name hashfield url; do
     [ -z "$name" ] && continue
     hash="${hashfield#sha256=}"
     tag="${url##*/refs/tags/}"
@@ -58,22 +62,22 @@ license_of() { # $1 = directory
     esac
     lic="$(license_of "$dir")"
     echo "| \`$name\` | \`$tag\` | $lic | 允许（宽松协议） | \`${hash:0:16}\` |"
-  done < cmake/Dependencies.lock
+  done < <(tr -d '\015' < cmake/Dependencies.lock)
   echo
   echo "## 2 完整源码哈希"
   echo
   echo '```text'
-  cat cmake/Dependencies.lock
+  tr -d '\015' < cmake/Dependencies.lock
   echo '```'
   echo
   echo "## 2.1 构建期工具与系统 API（不随产品分发）"
   echo
   echo "| 依赖 | 用途 | 许可证/来源 | 是否随包分发 |"
   echo "|---|---|---|---|"
-  echo "| Python 3（≥3.8，仅标准库） | v1.3.0 构建期生成解析表压缩负载与指针补丁源码（\`tools/gen_grammar_dump.py\` / \`tools/gen_grammar_tables.py\`） | PSF-2.0（构建机自带） | 否 |"
-  echo "| Windows Compression API（\`Cabinet.dll\`，MSZIP） | 运行期首次使用某语法时解压内嵌解析表；文档化系统 API（Windows 8+） | Windows 系统组件 | 否（系统 DLL，非随包文件） |"
+  echo "| Python 3（≥3.8，仅标准库） | v1.4.0 构建期生成解析表压缩负载与指针补丁源码（\`tools/gen_grammar_dump.py\` / \`tools/gen_grammar_tables.py\`） | PSF-2.0（构建机自带） | 否 |"
+  echo "| Windows Compression API（\`Cabinet.dll\`，LZMS） | 运行期首次使用某语法时解压内嵌解析表；文档化系统 API（Windows 10 1809+） | Windows 系统组件 | 否（系统 DLL，非随包文件） |"
   echo
-  echo "> v1.3.0 未 vendor 任何压缩/解压实现：构建期 dumper 仅用同一系统 API，且写盘前解压回读校验。"
+  echo "> v1.4.0 未 vendor 任何压缩/解压实现：构建期 dumper 仅用同一系统 API，且写盘前解压回读校验。"
   echo
   echo "## 3 拒绝清单说明"
   echo

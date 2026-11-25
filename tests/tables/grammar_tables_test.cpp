@@ -112,6 +112,13 @@ TEST_CASE("every vendored grammar inflates its compressed tables and parses corr
         CHECK(ts_node_has_error(root) == false);
         CHECK(ts_node_child_count(root) > 0);
     }
+#if defined(NPIDE_GRAMMAR_TABLES_COMPRESSED)
+    // v1.4.0 (SR-19): the inflated block is 16-byte aligned, so the manifest table
+    // offsets (all multiples of 16) produce naturally aligned table pointers.
+    const auto block = reinterpret_cast<std::uintptr_t>(npide_grammar_tables_last_block());
+    CHECK(block != 0);
+    CHECK(block % 16 == 0);
+#endif
     // In a fresh process every grammar above is loaded on its first use when the
     // compressed pipeline is active (a direct-embedded build skips this).
 #if defined(NPIDE_GRAMMAR_TABLES_COMPRESSED)

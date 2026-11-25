@@ -3,6 +3,8 @@
 #include "app/App.hpp"
 
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 
 #include <cstring>
 #include <string>
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
@@ -19,6 +22,9 @@
 #include <string>
 #include <vector>
 
+#include "acp/AcpProtocol.hpp"
+#include "acp/AcpServer.hpp"
+#include "acp/AcpWorkspace.hpp"
 #include "app/CommandLine.hpp"
 #include "app/SingleInstance.hpp"
 #include "core/ConfigStore.hpp"
@@ -38,6 +44,8 @@
 #include "platform/Dpi.hpp"
 #include "platform/FileWatcher.hpp"
 #include "platform/KnownFolders.hpp"
+#include "platform/ProcessRunner.hpp"
+#include "security/Limits.hpp"
 #include "security/SanitizedLogger.hpp"
 #include "security/ToolchainTrustPolicy.hpp"
 #include "security/PathSanitizer.hpp"
@@ -294,6 +302,291 @@ ToolchainInfo MakeManualToolchain(const std::filesystem::path& executable) {
     return info;
 }
 
+// ---------------------------------------------------------------- ACP server
+// v1.4.0 (SR-22 / ACP-R9-01 / RAC-68): headless `--acp-server` (mode B).
+//
+// This path is taken *before* SingleInstance, the UI and the message loop:
+//   * stdin/stdout are switched to binary mode (NDJSON bytes, no CRLF rewrite);
+//   * no MessageBoxW is ever shown (a headless child may have no desktop);
+//   * diagnostics go through SanitizedLogger (file sink) and stderr, never
+//     stdout - stdout is the protocol channel;
+//   * every file/diagnostic/symbol/build/terminal request is bound to the
+//     explicit --acp-workspace root by AcpServer/AcpWorkspace.
+namespace {
+
+void ReportAcpError(std::string_view text) {
+    const std::string line = std::string(text) + "\n";
+    HANDLE error = ::GetStdHandle(STD_ERROR_HANDLE);
+    if (error == nullptr || error == INVALID_HANDLE_VALUE) {
+        if (!::AttachConsole(ATTACH_PARENT_PROCESS)) return;
+        error = ::GetStdHandle(STD_ERROR_HANDLE);
+    }
+    if (error == nullptr || error == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    ::WriteFile(error, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+}
+
+void SetAcpBinaryStdio() {
+    (void)::_setmode(::_fileno(stdin), _O_BINARY);
+    (void)::_setmode(::_fileno(stdout), _O_BINARY);
+    (void)::_setmode(::_fileno(stderr), _O_BINARY);
+}
+
+std::vector<std::string> AcpCommandParts(const nlohmann::json& params) {
+    std::vector<std::string> parts;
+    if (!params.is_object()) return parts;
+    const auto command = params.find("command");
+    if (command == params.end()) return parts;
+    if (command->is_string()) {
+        parts.push_back(command->get<std::string>());
+    } else if (command->is_array()) {
+        for (const nlohmann::json& part : *command) {
+            if (part.is_string()) parts.push_back(part.get<std::string>());
+        }
+    }
+    if (params.contains("args") && params["args"].is_array()) {
+        for (const nlohmann::json& part : params["args"]) {
+            if (part.is_string()) parts.push_back(part.get<std::string>());
+        }
+    }
+    return parts;
+}
+
+int RunAcpServerMode(const std::filesystem::path& exeDir,
+                     const npide::app::CommandLineOptions& options) {
+    SetAcpBinaryStdio();
+    std::filesystem::path workspacePath = options.acpWorkspace;
+    if (workspacePath.empty() && options.acpPrintCaps) {
+        // Capability self-test does not touch the workspace; default to the
+        // current directory so the manifest can still be printed anywhere.
+        wchar_t cwdBuffer[MAX_PATH * 2]{};
+        const DWORD length = ::GetCurrentDirectoryW(static_cast<DWORD>(std::size(cwdBuffer)),
+                                                    cwdBuffer);
+        if (length > 0 && length < std::size(cwdBuffer)) {
+            workspacePath = std::filesystem::path(std::wstring(cwdBuffer));
+        }
+    }
+    if (workspacePath.empty()) {
+        ReportAcpError("--acp-server 需要 --acp-workspace <目录> 指定受信工作区根目录");
+        return 2;
+    }
+    std::error_code workspaceError;
+    if (!std::filesystem::is_directory(workspacePath, workspaceError) || workspaceError) {
+        ReportAcpError("--acp-workspace 目录不存在或不可访问");
+        return 2;
+    }
+    const std::string workspaceRoot =
+        npide::path::CanonicalExisting(npide::path::PathToUtf8(workspacePath));
+    if (workspaceRoot.empty()) {
+        ReportAcpError("--acp-workspace 目录无法规范化");
+        return 2;
+    }
+
+    std::string fallbackReason;
+    const AppPaths paths =
+        AppPaths::resolveWithFallback(exeDir, &fallbackReason, options.portable);
+    std::string error;
+    if (!paths.ensureDirectories(&error)) {
+        ReportAcpError("无法创建配置目录: " + error);
+        return 1;
+    }
+    // The logger never writes to stdout; the file sink keeps --acp-server's
+    // protocol channel clean (SR-22 ①).
+    std::unique_ptr<SanitizedLogger> logger = SanitizedLogger::create(paths.cacheDir, 4096);
+    if (logger) {
+        Log::setSink(std::unique_ptr<ILogSink>(logger.release()));
+        Log::setLevel(LogLevel::Info);
+    }
+    if (!fallbackReason.empty()) {
+        Log::warn("app", "acp-server config directory degraded: " +
+                             SanitizedLogger::sanitize(fallbackReason));
+    }
+    ConfigStore config(paths);
+    config.load(&error);
+    const AppSettings settings = AppSettings::FromConfig(config);
+    WorkspaceTrust workspaceTrust(paths);
+    workspaceTrust.load(&error);
+    const TrustCapabilities trust = workspaceTrust.capabilities(
+        std::filesystem::path(npide::path::PathFromUtf8(workspaceRoot)));
+
+    ThreadPool pool(ThreadPool::hardwareThreadCount(), "npide-acp-server");
+    ToolchainTrustContext trustContext =
+        ToolchainTrustPolicy::buildContext(paths, {workspaceRoot});
+    auto trustPolicy = std::make_shared<ToolchainTrustPolicy>(std::move(trustContext));
+    ToolchainCache toolchainCache(paths);
+    auto envBuilder = std::make_shared<BuildEnvBuilder>(paths, toolchainCache);
+    auto buildManager = std::make_shared<BuildManager>(
+        paths, std::shared_ptr<ToolchainCache>(&toolchainCache, [](ToolchainCache*) {}),
+        envBuilder, pool);
+    for (const std::string& manualPath : settings.manualToolchainPaths) {
+        if (manualPath.empty()) continue;
+        const std::filesystem::path executable(npide::Utf8ToWide(manualPath));
+        std::error_code manualError;
+        if (!std::filesystem::is_regular_file(executable, manualError) || manualError) continue;
+        std::string addError;
+        (void)buildManager->addManualToolchain(MakeManualToolchain(executable), &addError);
+    }
+    if (!settings.toolchainActiveId.empty()) {
+        buildManager->setActiveToolchainId(settings.toolchainActiveId);
+    }
+    buildManager->setWorkspaceTrusted(trust.trusted);
+
+    npide::acp::AcpServerOptions serverOptions;
+    serverOptions.workspaceDirectory = workspaceRoot;
+    // An explicit --acp-workspace is the user's explicit consent for this
+    // process: reads and writes are enabled, but build/run still require the
+    // persisted WorkspaceTrust capabilities (the risky operations stay gated).
+    serverOptions.workspaceTrusted = true;
+    serverOptions.allowBuild = trust.allowBuild;
+    serverOptions.allowTerminal = trust.allowAutoRun;
+    serverOptions.symbolIndexTimeoutMs = 30'000;
+    if (serverOptions.allowBuild) {
+        serverOptions.buildRunner = [buildManager,
+                                     workspaceRoot](const nlohmann::json& params,
+                                                    std::string* buildError) -> nlohmann::json {
+            std::string requestedSource;
+            if (params.is_object() && params.contains("source") &&
+                params["source"].is_string()) {
+                requestedSource = params["source"].get<std::string>();
+            }
+            std::filesystem::path sourceFile;
+            if (!npide::acp::ResolveWorkspacePath(
+                    std::filesystem::path(npide::path::PathFromUtf8(workspaceRoot)),
+                    requestedSource, &sourceFile, buildError)) {
+                return nlohmann::json();
+            }
+            std::error_code sourceError;
+            if (!std::filesystem::is_regular_file(sourceFile, sourceError) || sourceError) {
+                if (buildError != nullptr) *buildError = "build source does not exist";
+                return nlohmann::json();
+            }
+            BuildTarget target;
+            target.sourceFile = sourceFile;
+            if (params.is_object() && params.contains("debug") &&
+                params["debug"].is_boolean()) {
+                target.debugBuild = params["debug"].get<bool>();
+            }
+            std::mutex finishMutex;
+            std::condition_variable finishCv;
+            bool finished = false;
+            BuildState state;
+            const bool started = buildManager->startBuild(
+                target, {}, {},
+                [&finishMutex, &finishCv, &finished, &state](const BuildState& result) {
+                    {
+                        std::lock_guard<std::mutex> lock(finishMutex);
+                        state = result;
+                        finished = true;
+                    }
+                    finishCv.notify_all();
+                },
+                buildError);
+            if (!started) return nlohmann::json();
+            std::unique_lock<std::mutex> lock(finishMutex);
+            if (!finishCv.wait_for(lock, std::chrono::minutes(15),
+                                   [&finished]() { return finished; })) {
+                buildManager->cancel();
+                if (buildError != nullptr) *buildError = "build timed out";
+                return nlohmann::json();
+            }
+            nlohmann::json result = nlohmann::json::object();
+            result["ok"] = state.lastOk;
+            result["exitCode"] = state.exitCode;
+            result["errorCount"] = state.errorCount;
+            result["warningCount"] = state.warningCount;
+            result["durationMs"] = state.durationMs;
+            if (!state.outputExecutable.empty()) {
+                result["output"] =
+                    npide::path::PathToUtf8(state.outputExecutable);
+            }
+            return result;
+        };
+    }
+    if (serverOptions.allowTerminal) {
+        serverOptions.terminalRunner = [trustPolicy,
+                                        workspaceRoot](const nlohmann::json& params,
+                                                       std::string* runError) -> nlohmann::json {
+            const std::vector<std::string> parts = AcpCommandParts(params);
+            if (parts.empty()) {
+                if (runError != nullptr) *runError = "terminal/create requires a command";
+                return nlohmann::json();
+            }
+            if (!npide::path::IsAbsolute(parts.front())) {
+                if (runError != nullptr) {
+                    *runError = "terminal command must be an absolute executable path";
+                }
+                return nlohmann::json();
+            }
+            const TrustVerdict verdict = trustPolicy->classify(parts.front());
+            if (!verdict.executionAllowed) {
+                if (runError != nullptr) {
+                    *runError = std::string("terminal executable rejected by the trust policy (") +
+                                ToString(verdict.level) + "): " +
+                                SanitizedLogger::sanitize(verdict.reason);
+                }
+                return nlohmann::json();
+            }
+            std::string cwd = workspaceRoot;
+            if (params.is_object() && params.contains("cwd") &&
+                params["cwd"].is_string()) {
+                cwd = params["cwd"].get<std::string>();
+                std::filesystem::path resolvedCwd;
+                if (!npide::acp::ResolveWorkspacePath(
+                        std::filesystem::path(npide::path::PathFromUtf8(workspaceRoot)),
+                        cwd, &resolvedCwd, runError)) {
+                    return nlohmann::json();
+                }
+                cwd = npide::path::PathToUtf8(resolvedCwd);
+            }
+            ProcessOptions processOptions;
+            processOptions.executable = parts.front();
+            processOptions.arguments.assign(parts.begin() + 1, parts.end());
+            processOptions.workingDirectory = cwd;
+            processOptions.inheritParentEnvironment = true;
+            processOptions.captureStdout = true;
+            processOptions.captureStderr = true;
+            processOptions.hideWindow = true;
+            processOptions.requireJobObject = true;
+            processOptions.timeoutMs = 120'000;
+            processOptions.memoryLimitMb = npide::limits::kJobMemoryLimitMb;
+            const ProcessResult process = ProcessRunner::run(processOptions);
+            if (!process.started) {
+                if (runError != nullptr) {
+                    *runError = process.error.empty() ? "terminal launch failed" : process.error;
+                }
+                return nlohmann::json();
+            }
+            nlohmann::json result = nlohmann::json::object();
+            result["exitCode"] = process.exitCode;
+            result["timedOut"] = process.timedOut;
+            result["stdout"] = ProcessRunner::decodeOutput(process.stdoutBytes);
+            result["stderr"] = ProcessRunner::decodeOutput(process.stderrBytes);
+            if (process.timedOut && runError != nullptr) *runError = "terminal command timed out";
+            return result;
+        };
+    }
+    if (options.acpPrintCaps) {
+        // Self-test/screenshot aid: emit the initialize result as one NDJSON line
+        // on stdout and exit; stdout stays the only protocol channel.
+        npide::acp::AcpServer server(serverOptions);
+        npide::acp::JsonRpcId id;
+        id.hasValue = true;
+        id.number = 1;
+        npide::acp::Json request =
+            npide::acp::MakeRequest(id, "initialize", nlohmann::json::object());
+        npide::acp::Json response;
+        std::string ignoreError;
+        (void)server.handleMessage(request, &response, &ignoreError);
+        const std::string line = response.dump() + "\n";
+        std::fwrite(line.data(), 1, line.size(), stdout);
+        std::fflush(stdout);
+        return 0;
+    }
+    return npide::acp::runAcpServer(serverOptions);
+}
+
+}  // namespace
+
 void PrintSelfTestJson(const std::string& line) {
     const char newline = 10;
     HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
@@ -412,6 +705,13 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
     wchar_t exePath[MAX_PATH * 2]{};
     ::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
     const std::filesystem::path exeDir = std::filesystem::path(std::wstring(exePath)).parent_path();
+
+    // v1.4.0 (SR-22 / ACP-R9-01): headless ACP server mode B. Taken before
+    // SingleInstance, UI construction, probing and any MessageBoxW path. The
+    // function only returns when the NDJSON stdin stream reached EOF.
+    if (options.acpServer) {
+        return RunAcpServerMode(exeDir, options);
+    }
 
     if (options.selfTestSingleInstance) {
         ::AttachConsole(ATTACH_PARENT_PROCESS);

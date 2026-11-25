@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -909,6 +911,133 @@ ProcessResult ProcessRunner::run(const ProcessOptions& options) {
 
 namespace {
 
+// ---------------------------------------------------------------------------
+// Ordered async chunk delivery (T2.1 / SR-20 / LSP-R9-01).
+//
+// The v1.3.0 async path posted every 16 KB `ReadFile` chunk to the shared
+// ThreadPool. Two chunks of the same pipe were therefore handed to different
+// worker threads and could overtake each other, which corrupted every
+// Content-Length frame larger than one read chunk (>16 KB LSP responses timed
+// out forever).
+//
+// Each pipe now owns a FIFO queue drained by exactly ONE consumer thread, so
+// the onOutput callback observes the chunk byte stream strictly in read order.
+//   * stdout: bounded by back-pressure (the read pump blocks once the consumer
+//     falls behind) - never drops a byte, never grows without bound;
+//   * stderr: bounded with drop-newest (best effort diagnostic stream) so a
+//     noisy child can never block the pipe reader or grow memory without bound.
+// ---------------------------------------------------------------------------
+class SerializedChunkQueue {
+public:
+    SerializedChunkQueue(ProcessOutputCallback callback, bool isStderr, std::size_t maxQueuedBytes)
+        : callback_(std::move(callback)), isStderr_(isStderr), maxQueuedBytes_(maxQueuedBytes) {}
+
+    SerializedChunkQueue(const SerializedChunkQueue&) = delete;
+    SerializedChunkQueue& operator=(const SerializedChunkQueue&) = delete;
+
+    // Starts the single consumer thread. Throws std::system_error on failure;
+    // the caller maps that onto the existing "cannot create reader thread" path.
+    void start() {
+        thread_ = std::thread([this]() { consume(); });
+    }
+
+    bool noConsumer() const { return !thread_.joinable(); }
+
+    // Producer side (the pipe read pump). Preserves push order exactly.
+    void push(std::string chunk) {
+        if (chunk.empty()) return;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (closed_) return;
+        if (isStderr_) {
+            // Best-effort stream: once the bounded buffer is full, drop the
+            // newest chunk instead of stalling the child's stderr pipe.
+            if (queuedBytes_ + chunk.size() > maxQueuedBytes_) {
+                droppedBytes_ += chunk.size();
+                return;
+            }
+        } else {
+            // Back-pressure: wait for room but always accept at least one chunk
+            // so the consumer can make progress.
+            space_.wait(lock, [this]() {
+                return closed_ || queue_.empty() || queuedBytes_ < maxQueuedBytes_;
+            });
+            if (closed_) return;
+        }
+        queuedBytes_ += chunk.size();
+        queue_.push_back(std::move(chunk));
+        ready_.notify_one();
+    }
+
+    // Wakes a producer blocked in push() (back-pressure) and lets the consumer
+    // drain what is already queued, then exit. Used on cancel/terminate so a
+    // stopped job can never deadlock while joining its pipe readers.
+    void abort() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        ready_.notify_all();
+        space_.notify_all();
+    }
+
+    // Drains every already-queued chunk, stops the consumer and joins it. The
+    // exit callback is only delivered after this returns, so callers can rely
+    // on "all output chunks precede onExit".
+    void closeAndJoin() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        ready_.notify_all();
+        space_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void consume() {
+        for (;;) {
+            std::string chunk;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [this]() { return closed_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    if (closed_) return;
+                    continue;
+                }
+                chunk = std::move(queue_.front());
+                queue_.pop_front();
+                queuedBytes_ -= chunk.size();
+                space_.notify_one();
+            }
+            if (!callback_) continue;
+            // A throwing consumer callback must never kill the delivery thread
+            // (the previous ThreadPool delivery swallowed such exceptions).
+            try {
+                callback_(chunk, isStderr_);
+            } catch (...) {
+                Log::warn("platform", "async output callback threw; chunk dropped");
+            }
+        }
+    }
+
+    ProcessOutputCallback callback_;
+    bool isStderr_ = false;
+    std::size_t maxQueuedBytes_ = 0;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::condition_variable space_;
+    std::deque<std::string> queue_;
+    std::size_t queuedBytes_ = 0;
+    std::size_t droppedBytes_ = 0;
+    bool closed_ = false;
+    std::thread thread_;
+};
+
+// Bound for one stream's in-memory backlog. 8 MB is far above any realistic
+// consumer lag while still bounding a runaway child.
+constexpr std::size_t kAsyncStdoutQueueBytes = 8u * 1024u * 1024u;
+constexpr std::size_t kAsyncStderrQueueBytes = 1u * 1024u * 1024u;
+
 struct AsyncState {
     ProcessOutputCallback onOutput;
     ProcessExitCallback onExit;
@@ -930,6 +1059,9 @@ struct AsyncState {
     std::thread stdoutThread;
     std::thread stderrThread;
     std::thread waitThread;
+    // T2.1: one ordered single-consumer queue per pipe (created on demand).
+    std::unique_ptr<SerializedChunkQueue> stdoutQueue;
+    std::unique_ptr<SerializedChunkQueue> stderrQueue;
 
     ~AsyncState() {
         if (stdinWrite != nullptr) {
@@ -951,20 +1083,6 @@ struct AsyncState {
         if (process != nullptr) {
             ::CloseHandle(process);
             process = nullptr;
-        }
-    }
-
-    void DeliverChunk(std::string chunk, bool isStderr) {
-        ProcessOutputCallback callback = onOutput;
-        if (!callback) {
-            return;
-        }
-        if (pool != nullptr && pool->running()) {
-            pool->post([callback = std::move(callback), chunk = std::move(chunk), isStderr]() {
-                callback(chunk, isStderr);
-            });
-        } else {
-            callback(chunk, isStderr);
         }
     }
 
@@ -992,6 +1110,7 @@ using AsyncStatePtr = std::shared_ptr<AsyncState>;
 void PumpPipeAsync(const AsyncStatePtr& state, HANDLE pipe, bool isStderr) {
     std::vector<char> buffer(kReadChunkBytes);
     std::string* sink = isStderr ? &state->stderrBytes : &state->stdoutBytes;
+    SerializedChunkQueue* queue = isStderr ? state->stderrQueue.get() : state->stdoutQueue.get();
     for (;;) {
         DWORD read = 0;
         const BOOL ok = ::ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &read,
@@ -1003,8 +1122,10 @@ void PumpPipeAsync(const AsyncStatePtr& state, HANDLE pipe, bool isStderr) {
             const std::size_t room = state->maxCapturedBytes - sink->size();
             sink->append(buffer.data(), std::min<std::size_t>(room, read));
         }
-        if (state->onOutput) {
-            state->DeliverChunk(std::string(buffer.data(), read), isStderr);
+        if (queue != nullptr) {
+            // T2.1: hand the chunk to the per-pipe FIFO; the single consumer
+            // thread delivers it in exactly this read order.
+            queue->push(std::string(buffer.data(), read));
         }
     }
 }
@@ -1022,6 +1143,9 @@ void WaitAsync(AsyncStatePtr state, std::uint32_t timeoutMs,
             ::TerminateProcess(state->process, 1);
         }
         ::WaitForSingleObject(state->process, kTerminateGraceMs);
+        // Timeout kill: wake any pipe reader still blocked on back-pressure.
+        if (state->stdoutQueue != nullptr) state->stdoutQueue->abort();
+        if (state->stderrQueue != nullptr) state->stderrQueue->abort();
     }
     DWORD exitCode = 0;
     ::GetExitCodeProcess(state->process, &exitCode);
@@ -1031,6 +1155,11 @@ void WaitAsync(AsyncStatePtr state, std::uint32_t timeoutMs,
     if (state->stderrThread.joinable()) {
         state->stderrThread.join();
     }
+    // T2.1: the pipe readers have stopped, so the ordered delivery threads can
+    // drain and join. Every output chunk is delivered strictly before the exit
+    // callback below.
+    if (state->stdoutQueue != nullptr) state->stdoutQueue->closeAndJoin();
+    if (state->stderrQueue != nullptr) state->stderrQueue->closeAndJoin();
     const auto finished = std::chrono::steady_clock::now();
     ProcessResult finishedResult;
     finishedResult.started = true;
@@ -1053,6 +1182,9 @@ public:
             return;
         }
         // A destroyed job handle must never leak a running child process tree.
+        // abort() also releases any producer blocked in the ordered queue.
+        if (state_->stdoutQueue != nullptr) state_->stdoutQueue->abort();
+        if (state_->stderrQueue != nullptr) state_->stderrQueue->abort();
         if (state_->running.load()) {
             CancelProcess(state_);
         }
@@ -1065,6 +1197,14 @@ public:
         if (state_->stderrThread.joinable()) {
             state_->stderrThread.join();
         }
+        // Joining the wait thread above already drained and joined the ordered
+        // delivery queues; these guards cover a job destroyed mid-startup.
+        if (state_->stdoutQueue != nullptr && !state_->stdoutQueue->noConsumer()) {
+            state_->stdoutQueue->closeAndJoin();
+        }
+        if (state_->stderrQueue != nullptr && !state_->stderrQueue->noConsumer()) {
+            state_->stderrQueue->closeAndJoin();
+        }
         {
             std::lock_guard<std::mutex> lock(state_->stdinMutex);
             if (state_->stdinWrite != nullptr) {
@@ -1076,6 +1216,10 @@ public:
 
     static void CancelProcess(const AsyncStatePtr& state) {
         state->cancelled.store(true);
+        // Unblock a pipe reader stuck in the bounded queue BEFORE terminating so
+        // joins below can never deadlock against a stalled consumer.
+        if (state->stdoutQueue != nullptr) state->stdoutQueue->abort();
+        if (state->stderrQueue != nullptr) state->stderrQueue->abort();
         if (state->job != nullptr) {
             ::TerminateJobObject(state->job, 1);
         }
@@ -1121,6 +1265,18 @@ public:
 
         const auto started = std::chrono::steady_clock::now();
         try {
+            // T2.1: ordered single-consumer delivery. The consumer threads are
+            // started BEFORE the read pumps so no read can race a missing queue.
+            if (stdoutRead != nullptr && state->onOutput) {
+                state->stdoutQueue = std::make_unique<SerializedChunkQueue>(
+                    state->onOutput, /*isStderr=*/false, kAsyncStdoutQueueBytes);
+                state->stdoutQueue->start();
+            }
+            if (stderrRead != nullptr && state->onOutput) {
+                state->stderrQueue = std::make_unique<SerializedChunkQueue>(
+                    state->onOutput, /*isStderr=*/true, kAsyncStderrQueueBytes);
+                state->stderrQueue->start();
+            }
             if (stdoutRead != nullptr) {
                 state->stdoutThread = std::thread(PumpPipeAsync, state, stdoutRead, false);
             }
@@ -1139,6 +1295,8 @@ public:
             if (state->stderrThread.joinable()) {
                 state->stderrThread.join();
             }
+            if (state->stdoutQueue != nullptr) state->stdoutQueue->closeAndJoin();
+            if (state->stderrQueue != nullptr) state->stderrQueue->closeAndJoin();
             return false;
         }
         state_ = std::move(state);

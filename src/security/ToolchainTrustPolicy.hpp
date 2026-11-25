@@ -5,6 +5,7 @@
 //   L3 = never auto-probed: workspace, TEMP, Downloads/Desktop, UNC, removable
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -48,8 +49,31 @@ public:
     // Classifies an executable path (canonicalized through junctions).
     TrustVerdict classify(const std::filesystem::path& candidate) const;
 
-    // ACL heuristic for L2: rejects directories writable by Everyone / Users.
+    // ACL heuristic for L2: rejects directories writable by Everyone / Users
+    // (strict variant: also rejects "Authenticated Users" write access).
     static bool aclLooksSafe(const std::filesystem::path& directory, std::string* reason);
+
+    // T2.2 / SR-21 (LSP-R9-02): precise write-scope of a directory's own DACL.
+    //   World                 - Everyone or BUILTIN\Users may write (真世界可写)
+    //   AuthenticatedUsers    - only NT AUTHORITY\Authenticated Users may write;
+    //                           this is the default inherited ACE of non-system
+    //                           drive roots and is treated as a normal logged-in
+    //                           user permission (not world-writable).
+    //   Safe                  - neither.
+    enum class AclWriteScope : std::uint8_t { Safe = 0, AuthenticatedUsers = 1, World = 2 };
+    static AclWriteScope aclWriteScope(const std::filesystem::path& directory);
+
+    // T2.2 / SR-21: walks the resolved parent chain from `candidate` up to the
+    // first matching root in `rootsA` / `rootsB` and reports whether every level
+    // is ACL-safe. `rejectAuthenticatedUsersWrite=false` (L2 user tool roots,
+    // the default) only rejects Everyone/Users write access so a tool installed
+    // on D:\ or under %APPDATA%\npm is not blanketed as L3; pass `true` for the
+    // stricter official-root policy.
+    static bool aclSafeUpToRoot(const std::filesystem::path& candidate,
+                                const std::vector<std::filesystem::path>& rootsA,
+                                const std::vector<std::filesystem::path>& rootsB,
+                                std::string* reason,
+                                bool rejectAuthenticatedUsersWrite = false);
 
     // Authenticode verification for L1 critical entry points (vswhere.exe).
     // Returns true only when WinVerifyTrust succeeds with a Microsoft signer

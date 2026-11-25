@@ -22,6 +22,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -158,6 +159,12 @@ enum class ConflictChoice : std::uint8_t {
     Keep = 1,    // keep the previous owner, drop the new chord
 };
 
+// v1.4.0 (UI-R9-01 / BR-75): keyboard navigation of the conflict banner must
+// match the visual button order. VK_LEFT selects the LEFT button ("保留原绑定",
+// Keep) and VK_RIGHT the primary RIGHT button ("替换原绑定并生效", Replace);
+// every other key leaves `current` untouched. Pure function, unit tested.
+ConflictChoice ConflictChoiceForKey(UINT virtualKey, ConflictChoice current);
+
 // Applies `chord` to `target`. When another command owns the chord:
 //   * Keep    -> the table is left untouched and false is returned,
 //   * Replace -> the previous owner is unbound, target is rebound.
@@ -187,6 +194,10 @@ public:
     // Closes the dialog from outside (no-op when not visible).
     void hide();
     bool visible() const { return visible_; }
+    // v1.4.0 (UI-R9-01 / BR-75): a config hot reload re-applies the keybinding
+    // overrides through the shared CommandController; the open map must rebuild
+    // its rows/keycaps from that live table. Safe to call when hidden (no-op).
+    void requestRefresh();
     // True when the user changed at least one binding during the last show().
     bool bindingsChanged() const { return bindingsChanged_; }
     void clearBindingsChanged() { bindingsChanged_ = false; }
@@ -200,6 +211,9 @@ private:
     HWND hwnd_ = nullptr;
     bool visible_ = false;
     bool bindingsChanged_ = false;
+    // Set by requestRefresh() from the owner after a config hot reload; the
+    // modal loop rebuilds the rows from the live CommandController.
+    std::atomic<bool> refreshRequested_{false};
 };
 
 }  // namespace npide::ui

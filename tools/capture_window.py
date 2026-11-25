@@ -112,6 +112,47 @@ def click_client_dip(hwnd, spec):
     print(f"CLICKED client=({x_dip},{y_dip}) dip scale={scale:.2f}")
 
 
+def wheel_client_dip(hwnd, spec):
+    """Post N mouse-wheel notches at DIP client coordinates 'x,y,notches'."""
+    user32 = ctypes.windll.user32
+    try:
+        x_dip, y_dip, notches = (float(part) for part in spec.split(",", 2))
+    except ValueError:
+        print(f"WHEEL SKIPPED invalid --wheel {spec!r}")
+        return
+    dpi = 96
+    try:
+        dpi = user32.GetDpiForWindow(hwnd) or 96
+    except Exception:
+        pass
+    scale = dpi / 96.0
+    x = int(round(x_dip * scale))
+    y = int(round(y_dip * scale))
+    client = wt.POINT(x, y)
+    user32.ClientToScreen(hwnd, ctypes.byref(client))
+    lparam = ((client.y & 0xFFFF) << 16) | (client.x & 0xFFFF)
+    count = int(notches)
+    for _ in range(abs(count)):
+        delta = 120 if count > 0 else -120
+        user32.PostMessageW(hwnd, 0x020A, ((delta & 0xFFFF) << 16), lparam)  # WM_MOUSEWHEEL
+        time.sleep(0.05)
+    print(f"WHEELED client=({x_dip},{y_dip}) notches={count}")
+
+
+def press_key(hwnd, spec):
+    """Post a WM_KEYDOWN/WM_KEYUP pair to the main window (virtual-key code)."""
+    user32 = ctypes.windll.user32
+    try:
+        vk = int(spec, 0)
+    except ValueError:
+        print(f"KEY SKIPPED invalid virtual key {spec!r}")
+        return
+    user32.SetForegroundWindow(hwnd)
+    user32.PostMessageW(hwnd, 0x0100, vk, 0)  # WM_KEYDOWN
+    user32.PostMessageW(hwnd, 0x0101, vk, 0)  # WM_KEYUP
+    print(f"KEY vk={vk}")
+
+
 def capture(hwnd, out_path):
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
@@ -223,6 +264,13 @@ def main():
                              "application in a nested message loop)")
     parser.add_argument("--popup-delay-ms", type=int, default=400,
                         help="extra settle delay before capturing the popup window")
+    parser.add_argument("--key", action="append", default=[],
+                        help="post a WM_KEYDOWN/WM_KEYUP for this virtual-key code "
+                             "(decimal or 0xHEX) after clicks/wheels, e.g. 34 = VK_NEXT")
+    parser.add_argument("--wheel", action="append", default=[],
+                        help="post N wheel notches to the main window before capture, in DIP "
+                             "client coordinates 'x,y,notches' (repeatable) - used to verify "
+                             "folded-list scrolling renders code instead of a blank viewport")
     parser.add_argument("--window-class", default="",
                         help="find the main window by class-name substring instead of the "
                              "first visible top-level window (v1.3.0: required when a modal "
@@ -261,6 +309,12 @@ def main():
         for spec in args.click:
             click_client_dip(hwnd, spec)
             time.sleep(0.35)
+        for spec in args.wheel:
+            wheel_client_dip(hwnd, spec)
+            time.sleep(0.25)
+        for spec in args.key:
+            press_key(hwnd, spec)
+            time.sleep(0.20)
         width, height, ok = capture_settled(hwnd, args.out)
         print(f"CAPTURED {args.out} {width}x{height} printwindow={ok} dpi={awareness}")
         if args.popup_class:

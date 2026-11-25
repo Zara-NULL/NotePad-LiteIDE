@@ -3,18 +3,47 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.3.0`（体积治理 + 真实折叠 + 可配置快捷键 + UI/UX 重构版）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.4.0`（九次审查：折叠/滚屏修复 + TOML 1.0 + LSP 端到端 + 结构化多编译预设 + ACP 双模）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN-NPIDE-001` / `ADV-NPIDE-001` / `RTASK-NPIDE-001` / `CR-NPIDE-001`（首期）、`VULN-NPIDE-002` / `ADV-NPIDE-002` / `RTASK-NPIDE-002` / `CR-NPIDE-002`（二次）、`VULN-NPIDE-003` / `ADV-NPIDE-003` / `RTASK-NPIDE-003` / `CR-NPIDE-003`（四次）、`REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）、`VULN/ADV/RTASK/CR-NPIDE-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [docs/SBOM.md](docs/SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
 ---
 
-## 0.0 v1.3.0 体积治理与交互重构要点（八次审查整改）
+## 0.0 v1.4.0 九次审查整改要点
+
+- **折叠后滚屏白屏根治（P0）**：拆分“视觉行索引”与“文档逻辑行号”，12 处绘制/布局路径不再二次映射；
+  折叠后滚屏 200+ 行零白屏（截图 `v140-fold-collapsed-scrolled.png` 经像素门禁）。同时修复右移越过折叠
+  死锁、多行替换折叠补偿错位、分析结果为空时残留旧折叠。
+- **TOML 1.0 全链路**：查询只给键节点上色，四处扫描器统一 `'…'`/`'''…'''` 无转义、`"""…"""` 转义与
+  4–5 引号收尾、字符串外任意 `#` 注释、quoted key/inline table/ISO 日期/`inf`；`[table]`/`[[array]]`
+  真正入栈可折叠，不再误报 C 语言 `;` 诊断；无后缀片段准确识别 Toml（`[core]` 仍 Ini）。
+- **LSP 真正可用**：`ProcessRunner` stdout 改单消费者保序泵（修复 >16 KB 回包乱序导致的全部超时）、
+  `"id": 0`/字符串 id 均为请求、rootUri/workspaceFolders 时序、Windows 用户工具根与 ACL 分级、
+  白名单环境透传、4 GB Job 内存上限、servers.json 内嵌回退；状态机幂等/可重连/补 didSave，
+  状态栏点击打开逐语言 LSP 诊断面板（手动选择服务器路径/重启/重置熔断）。
+- **自定义多编译预设**：`BuildPreset` 17 字段结构化配置（标准/优化/警告/调试符号/宏/头库目录/链接库/
+  额外参数/输出目录名/运行实参/工作目录/环境/子系统），原子持久化与旧配置迁移；GCC/Clang `-l/-L`
+  置于源文件之后（修复 `-lwinmm` 未定义）、参数指纹保证 A→B→A 必重编；工具链对话框内新增/克隆/
+  重命名/删除与字段化编辑，切换预设不覆写已存细节。
+- **ACP 双模（Agent Client Protocol）**：新增非 UI 模块 `src/acp`（零网络、零 Shell、NDJSON stdio）。
+  模式 A：IDE 驱动外部受信 Agent，`fs/write_text_file` 经权限卡（红绿 diff、默认取消、单步撤销）；
+  模式 B：`--acp-server` 无头被外部 Agent 驱动，提供工作区读写/诊断/符号/受信构建，越权统一 `-32001`。
+- **UI 收尾**：TabBar 越界悬停清理与垂直分窗、窗口缩放滚动钳位、`v` 切页退出设置页；快捷键 0 键帽
+  `Ctrl+0`、冲突按键方向与视觉一致、QuickFix 显式触发源不再吞首击；字体选择记忆系统等宽字体、
+  字体弹层上弹不遮输入框；`gutterActiveForeground` 主题保底。
+- **交付卫生与门禁**：SBOM 去除 CRLF 撕裂、根目录临时目录/草稿脚本清理、打包烟测使用独立配置目录
+  （`dist/**` 零 `userdata/`）；`npide_bench` 改为宿主自适应下限并通过三配置（Debug/Release/ASan）
+  **13/13 目标 100%**，ASan 0 告警。
+
+> 验收截图见 `docs/screenshots/v140-*.png`；整改记录见 [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) §13，
+> 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-61`–`RAC-70`）。
+
+## 0.0.1 v1.3.0 体积治理与交互重构要点（历史里程碑）
 
 - **体积回落约 71%**：程序由 `21,030 KB` 降至 **`6,165.5 KB`（standalone）/ `6,186.5 KB`（portable）**（≤ `6,500 KB` 门禁）。做法是把 17 门
-  Tree-sitter 语法的大型解析表从 `.rdata` 移入 `.bss`，构建期用文档化 Windows Compression API（MSZIP）
+  Tree-sitter 语法的大型解析表从 `.rdata` 移入 `.bss`，构建期用文档化 Windows Compression API（LZMS）
   压缩后内嵌，运行期**首次使用某语言时一次性解压进堆块**（最慢 C# `8.6 ms`，预算 30 ms），字节级还原，
   解析/高亮/折叠/索引行为零差异；单 EXE 零外部 DLL，PE 加固（CFG/ASLR/DEP/`/GS`）全 PASS。
 - **真实代码折叠**：`DocumentAnalyzer` 为全部 17 门语法（含词法降级语种）产出折叠区间，编辑器行号槽
@@ -67,10 +96,10 @@
 | [docs/BUILD-PERF.md](docs/BUILD-PERF.md) | 零 `vcvars` 缓存直注 vs 传统基线对比实测 |
 | [docs/LSP-VERIFICATION.md](docs/LSP-VERIFICATION.md) | mock LSP 协议/熔断/进程清理端到端验证 |
 
-![深色主题与多语言语法高亮](docs/screenshots/v130-demo-cs.png)
+![深色主题与多语言语法高亮](docs/screenshots/v140-demo-cs.png)
 
-> v1.3.0 实机截图（Soft Slate Dark 主题、自绘标签/面包屑、C# 语法高亮、可折叠行号槽、状态栏）。
-> 像素级校验（`tools/check_highlight_colors.py`）与全部视觉证据见 `docs/ACCEPTANCE.md` §1.7。
+> v1.4.0 实机截图（Soft Slate Dark 主题、自绘标签/面包屑、C# 语法高亮、可折叠行号槽、状态栏）。
+> 像素级校验（`tools/check_highlight_colors.py`）与全部视觉证据见 `docs/ACCEPTANCE.md` §2。
 
 ---
 
@@ -98,7 +127,7 @@
 | Visual Studio | 2026（MSVC 14.51+，含 Windows SDK 10.0.26100） | 亦兼容 VS 2022（MSVC 14.3x） |
 | CMake | ≥ 3.24（VS 内置 4.3.1 已实测） | `CMakePresets.json` 锁定 |
 | Python | 3.8+（仅构建期） | v1.3.0 起用于生成解析表压缩负载（`tools/gen_grammar_*.py`，只用标准库）；`-DNPIDE_PYTHON=<path>` 可显式指定，`-DNPIDE_GRAMMAR_COMPRESS=OFF` 可退回直出模式 |
-| 系统 API | Windows 8+ 自带 `Cabinet.dll` | 运行期首次解压解析表使用文档化 Compression API（MSZIP）；系统组件，不随包分发、不新增 DLL |
+| 系统 API | Windows 8+ 自带 `Cabinet.dll` | 运行期首次解压解析表使用文档化 Compression API（LZMS；Windows 10 1809+）；系统组件，不随包分发、不新增 DLL |
 | 其它 | 无 | 全部依赖已 vendor 于 `third_party/`，**断网可构建**（Python 除外） |
 
 ### 2.2 一键构建与测试
@@ -124,14 +153,15 @@ ctest --test-dir build/debug -C Debug --output-on-failure
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
 
-最终一轮测试结果（2026-11-25，v1.3.0）：Debug / Release / ASan 三配置 **10 个测试目标全部通过**
-（新增 `npide_test_tables`：17 门语法压缩表解压/解析正确性/首次使用延迟），合计**约 450 个测试用例、
-约 180 万条断言**（PieceTable 随机一致性对照占 96.7 万条），含 14 万轮 ASan 模糊压测与端到端/性能基准。
-Release 构建 `/W4` 零警告。详细数字见 `docs/ACCEPTANCE.md` §5（以该表为准）。
+最终一轮测试结果（2026-11-25，v1.4.0）：Debug / Release / ASan-RelWithDebInfo 三配置
+**13/13 测试目标 100% 通过**（新增 `npide_test_tables_concurrency` 并发表加载、`npide_test_acp`、
+`npide_mock_acp_agent`）。Release 下单元/UI/ACP 共 **578 个用例、978,480 条断言**（PieceTable 随机
+一致性对照占 96.7 万条），另有 fuzz 6 用例 727,934 条随机断言；ASan 0 告警。Release 构建 `/W4` 零警告。
+详细数字见 `docs/ACCEPTANCE.md` §5（以该表为准）。
 
 > **体积门禁**：发布产物 `NotePadLiteIDE.exe` 必须 ≤ `6,500 KB`（`SIZE-R8-01`）。该门禁同时由
 > `tests/ui/ui_binary_size_test.cpp`（Release 断言）、`tools/package.ps1`（打包前后双校验）与
-> `tools/verify_all.sh` 强制执行。实测 v1.3.0：standalone `6,165.5 KB` / portable `6,186.5 KB`。
+> `tools/verify_all.sh` 强制执行。实测 v1.4.0：standalone `6,434 KB` / portable `6,454.5 KB`。
 
 ### 2.3 双形态打包（Q-05 / `NPIDE_STANDALONE_EMBED_ONLY`）
 
@@ -210,16 +240,18 @@ NotePadLiteIDE.exe [选项] [文件|目录|文件:行:列 ...]
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | 新建 / 打开 / 保存 | `F7` | 编译当前文件 |
 | `Ctrl+Shift+S` | 另存为 | `F5` | 编译并运行 |
 | `Ctrl+W` / `Ctrl+Tab` | 关闭标签 / 切换标签 | `Ctrl+.` | Quick Fix（灯泡） |
-| `Ctrl+F` / `Ctrl+H` | 查找 / 替换 | `F12` | 跳转定义 |
+| `Ctrl+F` | 查找 | `F12` | 跳转定义 |
 | `Ctrl+G` | 跳转行 | `Shift+F12` | 查找所有引用 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 | `Ctrl+Shift+O` | 当前文件大纲 |
 | `Ctrl+滚轮` / `Ctrl++` / `Ctrl+-` | 缩放 | `Ctrl+T` | 工作区符号快搜 |
 | `Ctrl+Shift+F` | 工作区全局搜索 | `F11` | 专注模式（隐藏辅助栏） |
 | `Ctrl+B` | 展开/收起侧栏 | `Ctrl+Shift+B` | 显示/隐藏面包屑 |
 | `Alt+F12` | 预览定义（Peek） | `Alt+←` / `Alt+→` | 导航后退 / 前进 |
-| `Ctrl+H` / `Ctrl+.` | 替换 / Quick Fix | `F10` | 键盘打开菜单栏 |
+| `Ctrl+Shift+A` | Agent 助手面板（ACP） | `Ctrl+0` | 重置缩放 |
+| `Ctrl+H` | 替换 | `F10` | 键盘打开菜单栏 |
 
-> v1.3.0 起快捷键**可自定义**：`帮助 → 键盘快捷方式` 打开键盘图，点键帽筛选、双击命令录制新组合键
+> v1.4.0 起 `Ctrl+Shift+A` 打开 ACP Agent 助手面板（可重绑）；快捷键**可自定义**：
+> `帮助 → 键盘快捷方式` 打开键盘图，点键帽筛选、双击命令录制新组合键
 > （`Backspace` 解绑、`Esc` 取消），冲突时可选“替换原绑定”或“保留”，支持一键恢复默认；改动即时生效
 > 并写入 `config.json`（`keybindings` 稳定命令 ID 映射），重启后保留。
 
@@ -267,6 +299,7 @@ tests/security/    安全对抗矩阵 SV-01 ~ SV-14（伪造编译器、注入�
 tests/fuzz/        解析器/编码/大文件抗 DoS 压测（ASan 构建）
 tests/bench/       启动/内存/100MB 大文件/高亮/补全/构建直注对比 vcvars 基准
 tests/tables/      v1.3.0：17 门语法压缩解析表解压正确性与首次使用延迟（RAC-51）
+tests/tables_concurrency/  v1.4.0：8 线程并发首载同一语法的竞态/对齐/单次解压断言（RAC-61）
 ```
 
 ```bash
@@ -274,14 +307,14 @@ ctest --test-dir build/debug -C Debug --output-on-failure   # 全量
 ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 ```
 
-验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-60`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
+验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-70`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
 
 ---
 
 ## 5.1 v1.3.0 体积治理、折叠、可配置快捷键与 UI/UX 重构
 
 - **零功能损失体积压缩（`SR-17`）**：17 门语法的解析表在构建期由专用 dumper 以 `sizeof` 字节级
-  序列化、MSZIP 压缩、回读校验后内嵌；运行期首次使用该语言时一次性解压进堆块（最慢 C# `8.6 ms`），
+  序列化、LZMS 压缩、回读校验后内嵌；运行期首次使用该语言时一次性解压进堆块（最慢 C# `8.6 ms`），
   并对每门语法断言“解析无 ERROR/MISSING + 根节点类型正确”。EXE `21,030 KB → 6,165.5/6,186.5 KB`。
 - **真实折叠（`BR-60`）**：`DocumentAnalyzer` 对全部语种产出折叠区间；行号槽箭头、点击折叠、`⋯ N 行`
   摘要芯片、可见行映射与光标绕行全部落地。
@@ -291,6 +324,24 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
   `SR-18`）** 详见 `docs/REMEDIATION-REPORT.md` §12。
 - `tools/capture_v130_matrix.sh` 生成 30+ 张截图，对全部代码截图执行像素色彩断言，并强制校验
   字体下拉/全部标签下拉/快捷键映射弹层/折叠前后差异/设置 4 子页互异等交互证据。
+
+## 5.1b v1.4.0 九次审查修复要点
+
+- **折叠/滚屏（`CORE-R9-01` / `BR-70`）**：视觉行与文档行坐标系拆分，12 处绘制/布局路径只映射一次；
+  折叠后滚屏不再白屏（截图 `v140-fold-collapsed-scrolled.png` 像素门禁），右移跨折/多行替换/空分析
+  残留折叠全部修复。
+- **TOML 1.0（`TOML-R9-01/02` / `BR-71/72`）**：查询与四处扫描器统一无转义字面量/三引号/任意位置 `#`/
+  quoted key/inline table/ISO 日期/`inf`；`[table]`/`[[array]]` 可折叠、面包屑分层、无 C 语言误诊断。
+- **LSP 端到端（`LSP-R9-01/02/03` / `SR-20/21`/`BR-73`）**：单消费者保序泵、`id:0`/字符串 id、
+  rootUri/workspaceFolders 时序、Windows 工具根与 ACL 分级、环境白名单、4 GB Job 限制、servers.json
+  内嵌回退、状态机可重连与 didSave、状态栏诊断面板。详见 `docs/LSP-VERIFICATION.md` §11。
+- **结构化多编译预设（`BUILD-R9-01/02` / `BR-74/77`）**：17 字段预设 + 原子持久化/迁移、GCC `-l` 置后、
+  参数指纹 A→B→A 必重编、运行实参/环境/工作目录/子系统、工具链对话框内增删改与字段化编辑。
+- **ACP 双模（`ACP-R9-01` / `SR-22` / `BR-75`）**：`src/acp` 模块（NDJSON、零网络、零 Shell），
+  `AcpClient`（受信 Agent、未保存缓冲、写权限审批+单步撤销）与 `--acp-server` 无头模式（诊断/符号/
+  受信构建、越权 `-32001`）、AgentPanel 对话停靠面板与权限 diff 卡。
+- **UI/交付**：快捷键 0 键帽与 QuickFix 触发源、TabBar 越界/分窗/滚动钳位、字体记忆与弹层位置、
+  主题 alpha 保底；SBOM 无 CRLF 撕裂、`dist/**` 零 `userdata/`、`npide_bench` 宿主自适应门禁。
 
 ## 5.2 v1.2.0 多语言与引用感知能力（沿用）
 
@@ -304,7 +355,7 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 - **LSP 扩展**：Python/Go/C#/JS/TS/Shell 服务自动探测（pyright|pylsp、gopls、csharp-ls、tsserver、
   bash-language-server），`resources/lsp/servers.json` 可扩展；冷启动 didOpen 竞态、语义令牌叠色与
   开关实时生效已修复。
-- 上述能力的像素级验收由 `tools/capture_v120_matrix.sh` + `tools/check_highlight_colors.py` 强制执行
+- 上述能力的像素级验收由 `tools/capture_v140_matrix.sh` + `tools/check_highlight_colors.py` 强制执行
   （全灰截图 0 个同色 run，必定 FAIL），杜绝“文件大小通过、实际全灰”的假验收。
 
 ## 6 已知限制（v1.3.0）

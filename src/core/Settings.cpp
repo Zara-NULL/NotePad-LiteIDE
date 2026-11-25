@@ -18,6 +18,11 @@
 
 namespace npide {
 
+// Defined after the anonymous-namespace helpers below (used by the preset
+// migration / serialization path).
+std::vector<std::string> SplitFlagText(std::string_view text);
+std::string JoinFlagText(const std::vector<std::string>& flags);
+
 namespace {
 
 // These helpers only touch the ConfigStore when the stored value actually
@@ -210,7 +215,658 @@ void WriteKeybindings(ConfigStore& config,
     }
 }
 
+// ---- v1.4.0 (BUILD-R9-01 / BR-74) structured compile presets -------------
+// Bounds keep a hand-edited / hostile config.json from materialising unbounded
+// preset lists (SB-O05 config hardening); malformed entries are skipped, never
+// stringified or thrown on.
+constexpr std::size_t kMaxPresetCount = 64;
+constexpr std::size_t kMaxPresetListEntries = 256;
+constexpr std::size_t kMaxPresetStringLength = 8192;
+constexpr std::size_t kMaxPresetNameLength = 120;
+
+std::string TrimToLength(std::string_view text, std::size_t maxLength) {
+    std::string value = str::TrimCopy(text);
+    if (value.size() > maxLength) value.resize(maxLength);
+    return value;
+}
+
+std::string CanonicalEnum(std::string_view value, std::initializer_list<std::string_view> allowed,
+                          std::string fallback) {
+    const std::string trimmed = str::TrimCopy(value);
+    for (const std::string_view candidate : allowed) {
+        if (str::EqualsI(trimmed, candidate)) {
+            return std::string(candidate);
+        }
+    }
+    return fallback;
+}
+
+void NormalizeList(std::vector<std::string>* list, bool stripDefinePrefix = false,
+                   bool stripLibraryPrefix = false) {
+    if (list == nullptr) return;
+    std::vector<std::string> normalized;
+    normalized.reserve(std::min(list->size(), kMaxPresetListEntries));
+    for (std::string& entry : *list) {
+        std::string value = TrimToLength(entry, kMaxPresetStringLength);
+        if (value.empty()) continue;
+        if (stripDefinePrefix) {
+            while (value.size() > 1 && value[0] == '-' && (value[1] == 'D' || value[1] == 'd')) {
+                value.erase(0, 2);
+            }
+            while (value.size() > 1 && value[0] == '/' &&
+                   (value[1] == 'D' || value[1] == 'd')) {
+                value.erase(0, 2);
+            }
+        }
+        if (stripLibraryPrefix && value.size() > 2 && value[0] == '-' &&
+            (value[1] == 'l' || value[1] == 'L')) {
+            value.erase(0, 2);
+        }
+        if (value.empty()) continue;
+        normalized.push_back(std::move(value));
+        if (normalized.size() >= kMaxPresetListEntries) break;
+    }
+    *list = std::move(normalized);
+}
+
+nlohmann::json PresetListJson(const std::vector<std::string>& list) {
+    nlohmann::json array = nlohmann::json::array();
+    for (const std::string& entry : list) {
+        if (!entry.empty()) array.push_back(entry);
+    }
+    return array;
+}
+
+std::string JsonStringField(const nlohmann::json& object, const char* key,
+                            std::string_view fallback) {
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_string()) return std::string(fallback);
+    return it->get<std::string>();
+}
+
+bool JsonBoolField(const nlohmann::json& object, const char* key, bool fallback) {
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_boolean()) return fallback;
+    return it->get<bool>();
+}
+
+std::vector<std::string> JsonListField(const nlohmann::json& object, const char* key) {
+    std::vector<std::string> values;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_array()) return values;
+    for (const nlohmann::json& entry : *it) {
+        if (!entry.is_string()) continue;  // malformed element: skip, never stringify
+        const std::string value = entry.get<std::string>();
+        if (!value.empty()) values.push_back(value);
+        if (values.size() >= kMaxPresetListEntries) break;
+    }
+    return values;
+}
+
+std::string UniquePresetId(const std::vector<BuildPreset>& presets, std::string base) {
+    base = TrimToLength(base, kMaxPresetNameLength);
+    if (base.empty()) base = "preset";
+    const auto taken = [&presets](const std::string& candidate) {
+        return std::any_of(presets.begin(), presets.end(),
+                           [&candidate](const BuildPreset& preset) { return preset.id == candidate; });
+    };
+    if (!taken(base)) return base;
+    for (int suffix = 2; suffix < 1000; ++suffix) {
+        const std::string candidate = base + "-" + std::to_string(suffix);
+        if (!taken(candidate)) return candidate;
+    }
+    return base + "-" + std::to_string(presets.size() + 1);
+}
+
+bool IsKnownDebugPresetId(const std::vector<BuildPreset>& presets) {
+    return std::any_of(presets.begin(), presets.end(),
+                       [](const BuildPreset& preset) { return preset.id == "debug"; });
+}
+
+// Folds one v1.3.0 customFlags token into the structured preset. Link items
+// (-lfoo, /LIBPATH, -L, *.lib/*.a) become library/link fields so they are
+// emitted after the source (the v1.3.0 ordering bug); everything else stays a
+// raw compile flag so no user flag is lost during migration.
+void AppendLegacyFlag(BuildPreset* preset, const std::string& token) {
+    if (preset == nullptr || token.empty()) return;
+    const auto append = [](std::vector<std::string>* list, const std::string& value) {
+        if (std::find(list->begin(), list->end(), value) == list->end()) {
+            list->push_back(value);
+        }
+    };
+    if (token.size() > 2 && token[0] == '-' && (token[1] == 'l' || token[1] == 'L')) {
+        append(&preset->libraries, token.substr(2));
+        return;
+    }
+    if (token.size() > 2 && token[0] == '-' && (token[1] == 'I' || token[1] == 'i')) {
+        append(&preset->includeDirs, token.substr(2));
+        return;
+    }
+    if (token.size() > 2 && token[0] == '-' && (token[1] == 'L' || token[1] == 'l')) {
+        append(&preset->libraryDirs, token.substr(2));
+        return;
+    }
+    if (token.size() > 2 && token[0] == '-' && (token[1] == 'D' || token[1] == 'd')) {
+        append(&preset->defines, token.substr(2));
+        return;
+    }
+    if (token.size() > 2 && token[0] == '/' && (token[1] == 'I' || token[1] == 'i')) {
+        append(&preset->includeDirs, token.substr(2));
+        return;
+    }
+    // MSVC /D... macro; "/DEBUG" is a linker switch, not a define.
+    if (token.size() > 2 && token[0] == '/' && token != "/DEBUG" && token != "/DEBUG:FULL" &&
+        token != "/DEBUG:FASTLINK" && (token[1] == 'D' || token[1] == 'd')) {
+        append(&preset->defines, token.substr(2));
+        return;
+    }
+    if (str::StartsWithI(token, "/LIBPATH:")) {
+        append(&preset->libraryDirs, token.substr(9));
+        return;
+    }
+    // MSVC linker switches and GCC link-only flags become extraLinkFlags so the
+    // toolchain layer emits them after /link (or after <source>), never as
+    // compiler inputs (BUILD-R9-01).
+    const bool linkSwitch =
+        str::EqualsI(token, "/link") || str::StartsWithI(token, "/SUBSYSTEM:") ||
+        str::StartsWithI(token, "/MACHINE:") || str::StartsWithI(token, "/OUT:") ||
+        str::StartsWithI(token, "/DEBUG") || str::StartsWithI(token, "/OPT:") ||
+        str::StartsWithI(token, "/PDB:") || str::StartsWithI(token, "/IMPLIB:") ||
+        str::StartsWithI(token, "/WHOLEARCHIVE") ||
+        str::StartsWithI(token, "/NODEFAULTLIB:") ||
+        str::StartsWithI(token, "/DEFAULTLIB:") || str::StartsWithI(token, "/ENTRY:") ||
+        str::StartsWithI(token, "/INCREMENTAL") || str::StartsWithI(token, "/LTCG") ||
+        str::StartsWithI(token, "/DYNAMICBASE") || str::StartsWithI(token, "/NXCOMPAT") ||
+        str::StartsWithI(token, "/LARGEADDRESSAWARE") || str::StartsWithI(token, "/MANIFEST") ||
+        str::StartsWithI(token, "-Wl,") || str::StartsWithI(token, "-Xlinker") ||
+        str::StartsWithI(token, "-static") || str::StartsWithI(token, "-shared") ||
+        str::EqualsI(token, "-mwindows") || str::EqualsI(token, "-municode");
+    if (linkSwitch) {
+        append(&preset->extraLinkFlags, token);
+        return;
+    }
+    if (str::EndsWithI(token, ".lib") || str::EndsWithI(token, ".a") ||
+        str::EndsWithI(token, ".dll")) {
+        append(&preset->libraries, token);
+        return;
+    }
+    append(&preset->extraCompileFlags, token);
+}
+
+// Reads "build.presets" / "build.activePresetId", migrating the v1.3.0 flat
+// keys ("build.debugPreset" + "build.customFlags") when no structured array is
+// present. Always returns at least one preset.
+std::vector<BuildPreset> ReadBuildPresets(const ConfigStore& config,
+                                          std::string_view toolchainActiveId,
+                                          std::string* activePresetIdOut) {
+    std::vector<BuildPreset> presets;
+    const nlohmann::json& root = config.root();
+    const nlohmann::json* build = nullptr;
+    if (root.is_object()) {
+        const auto buildIt = root.find("build");
+        if (buildIt != root.end() && buildIt->is_object()) build = &*buildIt;
+    }
+    bool sawPresetArray = false;
+    if (build != nullptr) {
+        const auto presetsIt = build->find("presets");
+        if (presetsIt != build->end() && presetsIt->is_array()) {
+            sawPresetArray = true;
+            for (const nlohmann::json& entry : *presetsIt) {
+                if (!entry.is_object()) continue;  // malformed element: skip
+                if (presets.size() >= kMaxPresetCount) break;
+                BuildPreset preset = BuildPreset::FromJson(entry);
+                preset.id = UniquePresetId(presets, preset.id);
+                presets.push_back(std::move(preset));
+            }
+        }
+    }
+    if (presets.empty()) {
+        // Cold start / upgrade path: materialise the two built-in presets and
+        // fold the v1.3.0 flat configuration into the matching one so existing
+        // users keep their custom flags and Debug/Release choice.
+        BuildPreset debugPreset = BuildPreset::MakeDefaultDebug();
+        BuildPreset releasePreset = BuildPreset::MakeDefaultRelease();
+        if (!toolchainActiveId.empty()) {
+            debugPreset.toolchainId = std::string(toolchainActiveId);
+            releasePreset.toolchainId = std::string(toolchainActiveId);
+        }
+        presets.push_back(std::move(debugPreset));
+        presets.push_back(std::move(releasePreset));
+        bool legacyDebug = true;
+        std::string legacyFlags;
+        if (build != nullptr) {
+            if (const auto it = build->find("debugPreset"); it != build->end() && it->is_boolean()) {
+                legacyDebug = it->get<bool>();
+            }
+            if (const auto it = build->find("customFlags"); it != build->end() && it->is_string()) {
+                legacyFlags = it->get<std::string>();
+            }
+        }
+        BuildPreset& target = presets[legacyDebug ? 0 : 1];
+        if (!legacyFlags.empty()) {
+            for (const std::string& token : SplitFlagText(legacyFlags)) {
+                AppendLegacyFlag(&target, token);
+            }
+            target.Normalize();
+        }
+        if (activePresetIdOut != nullptr) *activePresetIdOut = target.id;
+        return presets;
+    }
+    (void)sawPresetArray;
+    std::string activeId;
+    if (build != nullptr) {
+        const auto activeIt = build->find("activePresetId");
+        if (activeIt != build->end() && activeIt->is_string()) {
+            activeId = activeIt->get<std::string>();
+        }
+    }
+    const bool found =
+        std::any_of(presets.begin(), presets.end(),
+                    [&activeId](const BuildPreset& preset) { return preset.id == activeId; });
+    if (!found) {
+        // Prefer the built-in debug preset, then the first available preset.
+        activeId = IsKnownDebugPresetId(presets) ? std::string("debug") : presets.front().id;
+    }
+    if (activePresetIdOut != nullptr) *activePresetIdOut = activeId;
+    return presets;
+}
+
+void WriteBuildPresets(ConfigStore& config, const std::vector<BuildPreset>& presetsIn,
+                       const std::string& activeIdIn) {
+    std::vector<BuildPreset> presets = presetsIn;
+    if (presets.empty()) {
+        presets.push_back(BuildPreset::MakeDefaultDebug());
+        presets.push_back(BuildPreset::MakeDefaultRelease());
+    }
+    for (BuildPreset& preset : presets) preset.Normalize();
+    nlohmann::json& root = config.root();
+    if (!root.is_object()) root = nlohmann::json::object();
+    nlohmann::json& build = root["build"];
+    if (!build.is_object()) build = nlohmann::json::object();
+    bool dirty = false;
+    nlohmann::json array = nlohmann::json::array();
+    for (const BuildPreset& preset : presets) array.push_back(preset.ToJson());
+    const auto presetsIt = build.find("presets");
+    if (presetsIt == build.end() || *presetsIt != array) {
+        build["presets"] = std::move(array);
+        dirty = true;
+    }
+    std::string activeId = activeIdIn;
+    const bool found =
+        std::any_of(presets.begin(), presets.end(),
+                    [&activeId](const BuildPreset& preset) { return preset.id == activeId; });
+    if (!found) activeId = presets.front().id;
+    const auto activeIt = build.find("activePresetId");
+    if (activeIt == build.end() || !activeIt->is_string() ||
+        activeIt->get<std::string>() != activeId) {
+        build["activePresetId"] = activeId;
+        dirty = true;
+    }
+    // Completes the v1.3.0 -> v1.4.0 migration atomically on the next save: the
+    // legacy keys stay readable for older builds but the structured schema wins.
+    const BuildPreset* activePreset = nullptr;
+    for (const BuildPreset& preset : presets) {
+        if (preset.id == activeId) activePreset = &preset;
+    }
+    if (build.find("debugPreset") == build.end()) {
+        build["debugPreset"] = activePreset != nullptr ? activePreset->debugSymbols : true;
+        dirty = true;
+    }
+    if (build.find("customFlags") == build.end()) {
+        build["customFlags"] = activePreset != nullptr
+                                   ? JoinFlagText(activePreset->extraCompileFlags)
+                                   : std::string();
+        dirty = true;
+    }
+    if (dirty) config.markDirty();
+}
+
 }  // namespace
+
+// ---- v1.4.0 quote-aware flag tokenizer / serializer (BUILD-R9-01) ---------
+std::vector<std::string> SplitFlagText(std::string_view text) {
+    std::vector<std::string> tokens;
+    std::string current;
+    bool tokenStarted = false;
+    bool inSingleQuote = false;
+    bool inDoubleQuote = false;
+    const auto flush = [&tokens, &current, &tokenStarted]() {
+        if (tokenStarted) {
+            tokens.push_back(current);
+            current.clear();
+            tokenStarted = false;
+        }
+    };
+    for (const char ch : text) {
+        if (inDoubleQuote) {
+            if (ch == '"') {
+                inDoubleQuote = false;
+            } else {
+                current.push_back(ch);
+            }
+            continue;
+        }
+        if (inSingleQuote) {
+            if (ch == '\'') {
+                inSingleQuote = false;
+            } else {
+                current.push_back(ch);
+            }
+            continue;
+        }
+        switch (ch) {
+            case '"':
+                inDoubleQuote = true;
+                tokenStarted = true;
+                break;
+            case '\'':
+                inSingleQuote = true;
+                tokenStarted = true;
+                break;
+            case ' ':
+            case '\t':
+            case '\r':
+            case '\n':
+                flush();
+                break;
+            default:
+                current.push_back(ch);
+                tokenStarted = true;
+                break;
+        }
+        if (tokens.size() >= kMaxPresetListEntries * 4) break;
+    }
+    flush();
+    return tokens;
+}
+
+std::string JoinFlagText(const std::vector<std::string>& flags) {
+    std::string text;
+    for (const std::string& flag : flags) {
+        if (flag.empty()) continue;
+        if (!text.empty()) text.push_back(' ');
+        const bool needsQuotes =
+            flag.find(' ') != std::string::npos || flag.find('\t') != std::string::npos ||
+            flag.find('\r') != std::string::npos || flag.find('\n') != std::string::npos;
+        if (!needsQuotes) {
+            text += flag;
+            continue;
+        }
+        text.push_back('"');
+        for (const char ch : flag) {
+            if (ch == '"') text += "\\\"";
+            else text.push_back(ch);
+        }
+        text.push_back('"');
+    }
+    return text;
+}
+
+// ---- BuildPreset ----------------------------------------------------------
+BuildPreset BuildPreset::MakeDefaultDebug() {
+    BuildPreset preset;
+    preset.id = "debug";
+    preset.name = "Debug";
+    preset.optimization = "O0";
+    preset.warningLevel = "W4";
+    preset.debugSymbols = true;
+    preset.defines = {"_DEBUG"};
+    preset.subsystem = "Console";
+    preset.Normalize();
+    return preset;
+}
+
+BuildPreset BuildPreset::MakeDefaultRelease() {
+    BuildPreset preset;
+    preset.id = "release";
+    preset.name = "Release";
+    preset.optimization = "O2";
+    preset.warningLevel = "W4";
+    preset.debugSymbols = false;
+    preset.defines = {"NDEBUG"};
+    preset.subsystem = "Console";
+    preset.Normalize();
+    return preset;
+}
+
+BuildPreset BuildPreset::FromJson(const nlohmann::json& document) {
+    BuildPreset preset;
+    if (!document.is_object()) {
+        preset.Normalize();
+        return preset;
+    }
+    preset.id = TrimToLength(JsonStringField(document, "id", ""), kMaxPresetNameLength);
+    preset.name = TrimToLength(JsonStringField(document, "name", ""), kMaxPresetNameLength);
+    preset.toolchainId = TrimToLength(JsonStringField(document, "toolchainId", ""),
+                                      kMaxPresetNameLength);
+    preset.cStandard = JsonStringField(document, "cStandard", preset.cStandard);
+    preset.cppStandard = JsonStringField(document, "cppStandard", preset.cppStandard);
+    preset.optimization = JsonStringField(document, "optimization", preset.optimization);
+    preset.warningLevel = JsonStringField(document, "warningLevel", preset.warningLevel);
+    preset.debugSymbols = JsonBoolField(document, "debugSymbols", preset.debugSymbols);
+    preset.defines = JsonListField(document, "defines");
+    preset.includeDirs = JsonListField(document, "includeDirs");
+    preset.libraryDirs = JsonListField(document, "libraryDirs");
+    preset.libraries = JsonListField(document, "libraries");
+    preset.extraCompileFlags = JsonListField(document, "extraCompileFlags");
+    preset.extraLinkFlags = JsonListField(document, "extraLinkFlags");
+    preset.outputDirectory =
+        TrimToLength(JsonStringField(document, "outputDirectory", ""), kMaxPresetStringLength);
+    preset.outputName =
+        TrimToLength(JsonStringField(document, "outputName", ""), kMaxPresetNameLength);
+    preset.runArguments = JsonListField(document, "runArguments");
+    preset.runEnvVars = JsonListField(document, "runEnvVars");
+    preset.runWorkingDir =
+        TrimToLength(JsonStringField(document, "runWorkingDir", ""), kMaxPresetStringLength);
+    preset.subsystem = JsonStringField(document, "subsystem", preset.subsystem);
+    preset.Normalize();
+    return preset;
+}
+
+nlohmann::json BuildPreset::ToJson() const {
+    BuildPreset normalized = *this;
+    normalized.Normalize();
+    nlohmann::json document = nlohmann::json::object();
+    document["id"] = normalized.id;
+    document["name"] = normalized.name;
+    document["toolchainId"] = normalized.toolchainId;
+    document["cStandard"] = normalized.cStandard;
+    document["cppStandard"] = normalized.cppStandard;
+    document["optimization"] = normalized.optimization;
+    document["warningLevel"] = normalized.warningLevel;
+    document["debugSymbols"] = normalized.debugSymbols;
+    document["defines"] = PresetListJson(normalized.defines);
+    document["includeDirs"] = PresetListJson(normalized.includeDirs);
+    document["libraryDirs"] = PresetListJson(normalized.libraryDirs);
+    document["libraries"] = PresetListJson(normalized.libraries);
+    document["extraCompileFlags"] = PresetListJson(normalized.extraCompileFlags);
+    document["extraLinkFlags"] = PresetListJson(normalized.extraLinkFlags);
+    document["outputDirectory"] = normalized.outputDirectory;
+    document["outputName"] = normalized.outputName;
+    document["runArguments"] = PresetListJson(normalized.runArguments);
+    document["runEnvVars"] = PresetListJson(normalized.runEnvVars);
+    document["runWorkingDir"] = normalized.runWorkingDir;
+    document["subsystem"] = normalized.subsystem;
+    return document;
+}
+
+void BuildPreset::Normalize() {
+    id = TrimToLength(id, kMaxPresetNameLength);
+    if (id.empty()) id = name.empty() ? "preset" : TrimToLength(name, kMaxPresetNameLength);
+    if (id.empty()) id = "preset";
+    name = TrimToLength(name, kMaxPresetNameLength);
+    if (name.empty()) name = id;
+    toolchainId = TrimToLength(toolchainId, kMaxPresetNameLength);
+    cStandard = CanonicalEnum(cStandard, {"c11", "c17", "c23"}, "c17");
+    cppStandard = CanonicalEnum(cppStandard, {"c++17", "c++20", "c++23"}, "c++20");
+    optimization = CanonicalEnum(optimization, {"O0", "Od", "O1", "O2", "O3", "Os", "Oz"}, "O2");
+    warningLevel = CanonicalEnum(warningLevel, {"W0", "W3", "W4", "Wall", "Wextra"}, "W4");
+    subsystem = CanonicalEnum(subsystem, {"Console", "Windows"}, "Console");
+    NormalizeList(&defines, true, false);
+    NormalizeList(&includeDirs, false, false);
+    NormalizeList(&libraryDirs, false, false);
+    NormalizeList(&libraries, false, true);
+    NormalizeList(&extraCompileFlags, false, false);
+    NormalizeList(&extraLinkFlags, false, false);
+    NormalizeList(&runArguments, false, false);
+    NormalizeList(&runEnvVars, false, false);
+    outputDirectory = TrimToLength(outputDirectory, kMaxPresetStringLength);
+    outputName = TrimToLength(outputName, kMaxPresetNameLength);
+    runWorkingDir = TrimToLength(runWorkingDir, kMaxPresetStringLength);
+}
+
+std::string BuildPreset::legacyFlagsText() const {
+    std::vector<std::string> tokens;
+    for (const std::string& define : defines) tokens.push_back("-D" + define);
+    for (const std::string& dir : includeDirs) tokens.push_back("-I\"" + dir + "\"");
+    for (const std::string& dir : libraryDirs) tokens.push_back("-L\"" + dir + "\"");
+    for (const std::string& library : libraries) tokens.push_back("-l" + library);
+    tokens.insert(tokens.end(), extraCompileFlags.begin(), extraCompileFlags.end());
+    tokens.insert(tokens.end(), extraLinkFlags.begin(), extraLinkFlags.end());
+    return JoinFlagText(tokens);
+}
+
+std::string BuildPreset::SpecificationText() const {
+    BuildPreset normalized = *this;
+    normalized.Normalize();
+    // '\x1f' separates fields, '\x1e' separates list entries: no user string
+    // can smuggle an extra field into the fingerprint.
+    const auto appendList = [](std::string* out, const std::vector<std::string>& list) {
+        for (std::size_t index = 0; index < list.size(); ++index) {
+            if (index != 0) out->push_back('\x1e');
+            *out += list[index];
+        }
+    };
+    std::string text;
+    const auto appendField = [&text](std::string_view value) {
+        text += value;
+        text.push_back('\x1f');
+    };
+    appendField(normalized.id);
+    appendField(normalized.toolchainId);
+    appendField(normalized.cStandard);
+    appendField(normalized.cppStandard);
+    appendField(normalized.optimization);
+    appendField(normalized.warningLevel);
+    appendField(normalized.debugSymbols ? "1" : "0");
+    appendList(&text, normalized.defines);
+    text.push_back('\x1f');
+    appendList(&text, normalized.includeDirs);
+    text.push_back('\x1f');
+    appendList(&text, normalized.libraryDirs);
+    text.push_back('\x1f');
+    appendList(&text, normalized.libraries);
+    text.push_back('\x1f');
+    appendList(&text, normalized.extraCompileFlags);
+    text.push_back('\x1f');
+    appendList(&text, normalized.extraLinkFlags);
+    text.push_back('\x1f');
+    appendField(normalized.outputDirectory);
+    appendField(normalized.outputName);
+    appendList(&text, normalized.runArguments);
+    text.push_back('\x1f');
+    appendList(&text, normalized.runEnvVars);
+    text.push_back('\x1f');
+    appendField(normalized.runWorkingDir);
+    appendField(normalized.subsystem);
+    return text;
+}
+
+// ---- AppSettings build-preset accessors -----------------------------------
+const BuildPreset* AppSettings::findPreset(std::string_view id) const {
+    for (const BuildPreset& preset : presets) {
+        if (preset.id == id) return &preset;
+    }
+    return nullptr;
+}
+
+BuildPreset* AppSettings::findPreset(std::string_view id) {
+    for (BuildPreset& preset : presets) {
+        if (preset.id == id) return &preset;
+    }
+    return nullptr;
+}
+
+const BuildPreset* AppSettings::activePreset() const {
+    if (const BuildPreset* preset = findPreset(activePresetId); preset != nullptr) {
+        return preset;
+    }
+    return presets.empty() ? nullptr : &presets.front();
+}
+
+BuildPreset* AppSettings::activePreset() {
+    if (BuildPreset* preset = findPreset(activePresetId); preset != nullptr) {
+        return preset;
+    }
+    return presets.empty() ? nullptr : &presets.front();
+}
+
+std::string AppSettings::effectiveActivePresetId() const {
+    const BuildPreset* preset = activePreset();
+    return preset == nullptr ? std::string() : preset->id;
+}
+
+bool AppSettings::setActivePreset(std::string_view id) {
+    const BuildPreset* preset = findPreset(id);
+    if (preset == nullptr) return false;
+    activePresetId = preset->id;  // only the selection changes, details untouched
+    return true;
+}
+
+std::string AppSettings::cloneActivePreset(std::string_view newName) {
+    const BuildPreset* source = activePreset();
+    if (source == nullptr) return {};
+    BuildPreset copy = *source;
+    copy.id = UniquePresetId(presets, source->id + "-copy");
+    copy.name = TrimToLength(newName, kMaxPresetNameLength);
+    if (copy.name.empty()) copy.name = source->name + " 副本";
+    copy.Normalize();
+    presets.push_back(std::move(copy));
+    activePresetId = presets.back().id;
+    return activePresetId;
+}
+
+bool AppSettings::removePreset(std::string_view id) {
+    if (presets.size() <= 1) return false;  // always keep one usable preset
+    const auto it = std::find_if(presets.begin(), presets.end(),
+                                 [id](const BuildPreset& preset) { return preset.id == id; });
+    if (it == presets.end()) return false;
+    const bool wasActive = (it->id == activePresetId);
+    presets.erase(it);
+    if (wasActive || findPreset(activePresetId) == nullptr) {
+        activePresetId = presets.front().id;
+    }
+    return true;
+}
+
+bool AppSettings::renamePreset(std::string_view id, std::string_view newName) {
+    BuildPreset* preset = findPreset(id);
+    if (preset == nullptr) return false;
+    const std::string name = TrimToLength(newName, kMaxPresetNameLength);
+    if (name.empty() || name == preset->name) return false;
+    preset->name = name;
+    return true;
+}
+
+void AppSettings::applyLegacyCustomFlags(std::string_view flags) {
+    if (presets.empty()) {
+        presets.push_back(BuildPreset::MakeDefaultDebug());
+        presets.push_back(BuildPreset::MakeDefaultRelease());
+        activePresetId = presets.front().id;
+    }
+    BuildPreset* preset = activePreset();
+    if (preset == nullptr) return;
+    for (const std::string& token : SplitFlagText(flags)) {
+        AppendLegacyFlag(preset, token);
+    }
+    preset->Normalize();
+}
+
+std::string AppSettings::activePresetFlagsText() const {
+    const BuildPreset* preset = activePreset();
+    if (preset == nullptr) return {};
+    return JoinFlagText(preset->extraCompileFlags);
+}
 
 const char* ToString(ThemeMode mode) {
     switch (mode) {
@@ -244,6 +900,10 @@ AppSettings AppSettings::FromConfig(const ConfigStore& config) {
     settings.toolchainActiveId = ReadToolchainActiveId(config);
     settings.manualToolchainPaths = ReadManualToolchainPaths(config);
     settings.keybindings = ReadKeybindings(config);
+    // v1.4.0 (BR-74): structured presets + active id (with the v1.3.0 flat
+    // build.debugPreset/build.customFlags migration folded in).
+    settings.presets =
+        ReadBuildPresets(config, settings.toolchainActiveId, &settings.activePresetId);
 
     settings.editor.fontFamily = config.getString("editor.fontFamily", defaults.fontFamily);
     settings.editor.fallbackFontFamily =
@@ -348,6 +1008,10 @@ void AppSettings::SaveTo(ConfigStore& config) const {
         WriteManualToolchainPaths(config, manualToolchainPaths);
     }
     WriteKeybindings(config, keybindings);
+    // v1.4.0 (BR-74): presets are persisted atomically under "build.presets" +
+    // "build.activePresetId"; the legacy flat keys are completed once so an
+    // older build can still read a meaningful Debug/Release choice.
+    WriteBuildPresets(config, presets, activePresetId);
     SetDoubleIfChanged(config, "layout.sidebarWidth",
                        static_cast<double>(ClampSidebarWidth(sidebarWidth)));
     SetDoubleIfChanged(config, "layout.panelHeight",

@@ -239,9 +239,11 @@ TEST_CASE("YAML/TOML keys, sections and comment brackets", "[intel][lexical][yam
         "\n"
         "[dependencies]\n"
         "serde = \"1.0\"\n";
-    CHECK(StyleAt(toml, LanguageId::Toml, "package") == StyleId::Tag);
+    // v1.4.0 (TOML-R9-02 / BR-72): the TOML section header style is unified
+    // with resources/syntaxes/toml.syntax.json (`type`), not Tag.
+    CHECK(StyleAt(toml, LanguageId::Toml, "package") == StyleId::Type);
     CHECK(StyleAt(toml, LanguageId::Toml, "name") == StyleId::Property);
-    CHECK(StyleAt(toml, LanguageId::Toml, "dependencies") == StyleId::Tag);
+    CHECK(StyleAt(toml, LanguageId::Toml, "dependencies") == StyleId::Type);
     CHECK(StyleAt(toml, LanguageId::Toml, "serde") == StyleId::Property);
 
     // Bracket scanner skips YAML/TOML comments: the '(' on line 1 must pair

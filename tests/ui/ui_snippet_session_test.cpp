@@ -29,6 +29,8 @@ using npide::ui::EditorViewportContext;
 
 constexpr WPARAM kVkTab = 0x09;
 constexpr WPARAM kVkEscape = 0x1B;
+constexpr WPARAM kVkBack = 0x08;
+constexpr WPARAM kVkDelete = 0x2E;
 
 std::filesystem::path MakeFixture(const std::string& name, const std::string& text) {
     const std::filesystem::path file = std::filesystem::current_path() / name;
@@ -144,6 +146,158 @@ TEST_CASE("Typing after the caret leaves every placeholder ends the session",
     viewport.setCaretOffset(viewport.document()->length(), false);
     CHECK(viewport.handleChar(L'Z'));
     CHECK_FALSE(viewport.snippetSessionActive());
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+// ---------------------------------------------------------------------------
+// v1.4.0 T4.7 (HL-R9-01 / BR-78 / RAC-69): Backspace / Delete inside a live
+// placeholder used to call endSnippetSession() unconditionally, so the following
+// tabstops became unreachable. The session must survive, the slot must shrink and
+// its offsets stay exact for typing / undo / redo / paste (which all route
+// through the same document-change offset mapper).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Backspace inside a placeholder shrinks the slot and keeps the session",
+          "[ui][snippet][backspace][v140]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-backspace.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("add(${1:left}, ${2:right})$0");
+    REQUIRE(viewport.snippetSessionActive());
+    CHECK(viewport.selectedText() == "left");
+
+    // In-place typing inside the placeholder: "left" -> "lZeft".
+    viewport.setCaretOffset(viewport.snippetSlotStart(0) + 1, false);
+    CHECK(viewport.handleChar(L'Z'));
+    REQUIRE(viewport.document()->buffer().text().find("add(lZeft, right)") != std::string::npos);
+    CHECK(viewport.snippetSlotStart(0) == 4);
+    CHECK(viewport.snippetSlotEnd(0) == 9);
+    CHECK(viewport.snippetSlotStart(1) == 11);
+
+    // Backspace must shrink the slot, keep the session alive and fix later slots.
+    CHECK(viewport.handleKeyDown(kVkBack, 0));
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("add(left, right)") != std::string::npos);
+    CHECK(viewport.snippetSlotStart(0) == 4);
+    CHECK(viewport.snippetSlotEnd(0) == 8);
+    CHECK(viewport.snippetSlotStart(1) == 10);
+    CHECK(viewport.snippetSlotEnd(1) == 15);
+    CHECK(viewport.snippetFinalCaret() == 16);
+    CHECK(viewport.caretOffset() == 5);
+
+    // Tab still reaches the second placeholder.
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK(viewport.snippetNextSlot() == 2);
+    CHECK(viewport.selectedText() == "right");
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+TEST_CASE("Delete inside a placeholder shrinks the slot and Tab still advances",
+          "[ui][snippet][delete][v140]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-delete.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("call(${1:xy})$0");
+    REQUIRE(viewport.snippetSessionActive());
+    REQUIRE(viewport.snippetSlotCount() == 1);
+    CHECK(viewport.snippetSlotStart(0) == 5);
+    CHECK(viewport.snippetSlotEnd(0) == 7);
+
+    viewport.setCaretOffset(viewport.snippetSlotStart(0), false);
+    CHECK(viewport.handleKeyDown(kVkDelete, 0));
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("call(y)") != std::string::npos);
+    CHECK(viewport.snippetSlotStart(0) == 5);
+    CHECK(viewport.snippetSlotEnd(0) == 6);
+    CHECK(viewport.snippetFinalCaret() == 7);
+
+    // Typing still lands in the (shrunk) placeholder, then Tab ends at $0.
+    CHECK(viewport.handleChar(L'Y'));
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("call(Yy)") != std::string::npos);
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.caretOffset() == 8);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+TEST_CASE("Undo and redo keep snippet placeholder offsets in sync",
+          "[ui][snippet][undo][v140]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-undo.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("add(${1:left}, ${2:right})$0");
+    REQUIRE(viewport.snippetSessionActive());
+    viewport.setCaretOffset(viewport.snippetSlotStart(0) + 1, false);
+    CHECK(viewport.handleChar(L'Z'));
+    REQUIRE(viewport.snippetSlotEnd(0) == 9);
+
+    viewport.undo();
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("add(left, right)") != std::string::npos);
+    CHECK(viewport.snippetSlotStart(0) == 4);
+    CHECK(viewport.snippetSlotEnd(0) == 8);
+    CHECK(viewport.snippetSlotStart(1) == 10);
+    CHECK(viewport.snippetSlotEnd(1) == 15);
+    CHECK(viewport.snippetFinalCaret() == 16);
+
+    viewport.redo();
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("add(lZeft, right)") != std::string::npos);
+    CHECK(viewport.snippetSlotEnd(0) == 9);
+    CHECK(viewport.snippetSlotStart(1) == 11);
+
+    // Tab still reaches the next placeholder after undo/redo churn.
+    viewport.undo();
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK(viewport.snippetNextSlot() == 2);
+    CHECK(viewport.selectedText() == "right");
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+TEST_CASE("Replacement edits route through the snippet offset mapper",
+          "[ui][snippet][paste][v140]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-paste.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("main(${1:arg})$0");
+    REQUIRE(viewport.snippetSessionActive());
+    CHECK(viewport.snippetSlotStart(0) == 5);
+    CHECK(viewport.snippetSlotEnd(0) == 8);
+
+    // pasteClipboard() delegates to replaceSelection(); this exercises the same
+    // buffer insertion path while the session is live.
+    viewport.setCaretOffset(viewport.snippetSlotStart(0), false);
+    viewport.replaceSelection("AB", true);
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("main(ABarg)") != std::string::npos);
+    CHECK(viewport.snippetSlotStart(0) == 5);
+    CHECK(viewport.snippetSlotEnd(0) == 10);
+    CHECK(viewport.snippetFinalCaret() == 11);
 
     std::error_code ec;
     std::filesystem::remove(file, ec);

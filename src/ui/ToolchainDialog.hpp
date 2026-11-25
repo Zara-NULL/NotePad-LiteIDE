@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Toolchain manager dialog (FR-28 / W5.6 / v1.1.0 GUI-DLG-01): fully
 // Direct2D/DirectWrite self-drawn themed window (no LISTBOX / DEFAULT_GUI_FONT
-// / white background brush). Three regions: toolchain cards (name/version/
-// arch/L1-L2-L3 trust badge/cache-ready marker), Debug/Release preset pills +
-// custom flags input, and the probe status / refresh / activate / browse-add-L3
-// / close action row. The L3 manual-add high-risk confirmation is preserved
-// with the safe default focus on "取消".
+// / white background brush).
+//
+// v1.4.0 (BUILD-R9-01 / BR-74 / T3.2): the old "Debug / Release pills + one
+// raw flags box" was replaced by a real multi-preset manager:
+//   * preset selector (combo + popup list) with 新建 / 克隆 / 重命名 / 删除;
+//   * a field form for standards / optimization / warning level / debug
+//     symbols / macros / include dirs / library dirs / libraries / extra
+//     compile+link flags / output dir+name / run args+env+workdir / subsystem;
+//   * switching a preset changes ONLY activePresetId - saved preset details are
+//     never overwritten (BUILD-R9-01);
+//   * every mutation immediately notifies the host through the appended
+//     Delegate::onBuildPresetsChanged so MainWindow can sync SettingsTab and
+//     call saveSettings().
+// The toolchain cards / probe / manual-L3 flow of v1.1.0 is unchanged.
 #pragma once
 
 #include <windows.h>
@@ -13,8 +22,10 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "core/Settings.hpp"
 #include "toolchain/ToolchainTypes.hpp"
 #include "ui/UiTypes.hpp"
 
@@ -35,6 +46,35 @@ public:
         // FUNC-R4-04: live write-back of the custom flags edit box.
         std::function<void(const std::string& flags)> onCustomFlagsChanged;
         std::function<void()> onClosed;
+        // v1.4.0 (BR-74 / T3.2): fired after every preset mutation (switch /
+        // create / clone / rename / delete / field edit). The host writes
+        // `presets` + `activePresetId` back into AppSettings and persists them
+        // with saveSettings(); it should also refresh SettingsTab.
+        std::function<void(const std::vector<BuildPreset>& presets,
+                           const std::string& activePresetId)>
+            onBuildPresetsChanged;
+    };
+
+    // Editable structured fields, in paint order (two-column grid).
+    enum class PresetField : int {
+        CStandard = 0,
+        CppStandard,
+        Optimization,
+        WarningLevel,
+        DebugSymbols,
+        Defines,
+        IncludeDirs,
+        LibraryDirs,
+        Libraries,
+        ExtraCompileFlags,
+        ExtraLinkFlags,
+        OutputDirectory,
+        OutputName,
+        RunArguments,
+        RunEnvVars,
+        RunWorkingDir,
+        Subsystem,
+        Count
     };
 
     ToolchainDialog() = default;
@@ -55,6 +95,34 @@ public:
     std::string customFlags() const;
     // Echoes the current custom flags into the edit box (opening the dialog).
     void setCustomFlags(const std::string& flags);
+
+    // ---- v1.4.0 build-preset management (BR-74 / T3.2) --------------------
+    // Loads the preset list + active id shown by the dialog (opening the
+    // dialog must echo the current preset, never replace its details).
+    void setBuildPresets(std::vector<BuildPreset> presets, std::string activePresetId);
+    const std::vector<BuildPreset>& buildPresets() const { return presets_; }
+    std::string activePresetId() const;
+    const BuildPreset* activePreset() const;
+    // Switches the active preset ONLY: no stored detail is mutated.
+    bool selectBuildPreset(const std::string& id);
+    // Creates a copy of the active preset under a fresh id/name ("<name> 副本")
+    // and activates it. Returns the new id (empty when there is no preset).
+    std::string cloneActiveBuildPreset();
+    // Creates a new preset seeded from the built-in defaults and activates it.
+    std::string newBuildPreset();
+    bool renameActiveBuildPreset(std::string_view name);
+    bool deleteActiveBuildPreset();
+    // Applies one field value (enum fields are canonicalised) to the active
+    // preset and notifies the host. Returns false when nothing changed.
+    bool setActivePresetField(PresetField field, std::string value);
+    // Cycles an enum field (Left/Right, click) by `delta` steps.
+    bool cycleActivePresetField(PresetField field, int delta);
+    std::string activePresetField(PresetField field) const;
+
+    static const char* PresetFieldLabel(PresetField field);
+    static bool IsEnumPresetField(PresetField field);
+    static std::vector<std::string> PresetFieldChoices(PresetField field);
+    static bool IsListPresetField(PresetField field);
 
     // Optional: reuse the host window's font/theme/icon singletons. Without
     // this the dialog creates its own D2D/DWrite/theme stack (self-contained).
@@ -92,6 +160,24 @@ private:
     void drawToolchainCard(D2DContext& context, const RectF& rect, const ToolchainInfo& info,
                            bool selected, bool active, bool hovered);
 
+    // ---- v1.4.0 preset helpers ---------------------------------------------
+    BuildPreset* mutableActivePreset();
+    void notifyPresetsChanged();
+    void syncLegacyFlagsFromActivePreset();
+    // Loads the focused field's stored value into the shared edit buffer.
+    void focusPresetField(int field);
+    // Writes the shared edit buffer back into the focused field (per keystroke).
+    void applyEditBufferToField();
+    void drawPresetBar(D2DContext& context);
+    void drawPresetForm(D2DContext& context);
+    bool clickPresetBar(PointF point);
+    bool clickPresetForm(PointF point);
+    void cyclePresetField(PresetField field, int delta);
+    std::string presetFieldDisplay(PresetField field) const;
+
+    static constexpr int kFocusFieldNone = -1;
+    static constexpr int kFocusRename = -2;
+
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
     HWND parent_ = nullptr;
@@ -119,17 +205,27 @@ private:
     float scale_ = 1.0f;
     RectF headerRect_{};
     RectF listRect_{};
-    RectF flagsRowRect_{};
-    RectF inputRect_{};
+    RectF presetBarRect_{};
+    RectF presetComboRect_{};
+    RectF presetMenuRect_{};
+    RectF formRect_{};
     RectF actionRowRect_{};
+    RectF inputRect_{};  // focused field edit rect (IME/caret anchor)
     std::vector<ButtonRect> buttons_;
     std::vector<CardRect> cards_;
-    std::vector<RectF> presetPills_;
+    std::vector<ButtonRect> presetButtons_;
+    std::vector<RectF> presetMenuRows_;
+    std::vector<RectF> fieldRects_;
+    std::vector<RectF> presetPills_;  // kept for internal layout compatibility
     RectF listTrack_{};
     float listScroll_ = 0.0f;
     float listContentHeight_ = 0.0f;
     int hoverButton_ = -1;
     int hoverCard_ = -1;
+    int hoverPresetButton_ = -1;
+    int hoverPresetMenu_ = -1;
+    int hoverField_ = -1;
+    bool hoverPresetCombo_ = false;
     bool hoverInput_ = false;
     bool draggingList_ = false;
     float dragOriginY_ = 0.0f;
@@ -137,6 +233,11 @@ private:
     std::wstring composition_;
     bool running_ = true;
     int result_ = 0;
+    // v1.4.0 preset manager state.
+    std::vector<BuildPreset> presets_;
+    std::string activePresetId_;
+    bool presetMenuOpen_ = false;
+    int focusField_ = kFocusFieldNone;
     Delegate delegate_;
 };
 

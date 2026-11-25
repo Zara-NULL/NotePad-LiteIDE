@@ -48,7 +48,16 @@ void TabBar::initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* ic
     icons_ = icons;
 }
 
-void TabBar::setBounds(const RectF& bounds) { bounds_ = bounds; }
+void TabBar::setBounds(const RectF& bounds) {
+    bounds_ = bounds;
+    // v1.4.0 (UI-R9-02 / BR-76): enlarging the window can remove the overflow
+    // condition or shrink maxScroll(), so the bounds change must recompute the
+    // overflow state and clamp a stale scrollOffset_ back into range. Without
+    // this the strip stayed scrolled into the empty band on the right after a
+    // window resize.
+    updateOverflow();
+    scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll());
+}
 
 void TabBar::setTabs(std::vector<TabVisualInfo> tabs) {
     tabs_ = std::move(tabs);
@@ -169,6 +178,12 @@ int TabBar::hitTest(PointF point) const {
 
 bool TabBar::isInteractive(PointF point) const {
     if (!bounds_.contains(point)) return false;
+    // v1.4.0 (UI-R9-02 / BR-76): once the strip overflows, the whole right-hand
+    // control band is interactive - including the 2 DIP gap between the < >
+    // buttons and the "v" dropdown. Only testing the three button rects left a
+    // 2 DIP dead strip where WM_NCHITTEST fell back to HTCAPTION and dragged the
+    // whole window on a click aimed at the controls.
+    if (overflow_ && point.x >= tabAreaRight()) return true;
     // v1.3.0 BR-58: the overflow controls are client controls, not caption area
     // (otherwise WM_NCHITTEST turns a paging click into a whole-window drag).
     if (overflow_) {
@@ -357,6 +372,31 @@ void TabBar::paint(D2DContext& context) {
 
 bool TabBar::onMouseMove(PointF point) {
     if (bounds_.empty()) return false;
+    if (!bounds_.contains(point)) {
+        // v1.4.0 (UI-R9-02 / BR-76): the host keeps forwarding moves while a tab
+        // drag is in flight or after the pointer left the strip, so every residual
+        // hover highlight is cleared here. A dragged tab keeps accumulating
+        // dragMoved_ outside the bounds, which is what lets a vertical pull out of
+        // the strip reach onDetachTab() (MainWindow only ever saw in-bounds moves
+        // before this fix).
+        const bool changed = hoverIndex_ != -1 || closeHoverIndex_ != -1 || newTabHover_ ||
+                             prevPageHover_ || nextPageHover_ || allTabsHover_;
+        hoverIndex_ = -1;
+        closeHoverIndex_ = -1;
+        newTabHover_ = false;
+        prevPageHover_ = false;
+        nextPageHover_ = false;
+        allTabsHover_ = false;
+        if (dragIndex_ >= 0) {
+            dragPoint_ = point;
+            if (std::fabs(point.x - dragStart_.x) > 6.0f ||
+                std::fabs(point.y - dragStart_.y) > 6.0f) {
+                dragMoved_ = true;
+            }
+            dragTarget_ = dragIndex_;
+        }
+        return changed;
+    }
     const int hit = hitTest(point);
     int closeHover = -1;
     if (hit >= 0) {

@@ -1,0 +1,31 @@
+Test project D:/DSh workspace/NotePad-LiteIDE/build/debug
+      Start  1: npide_test_core
+ 1/13 Test  #1: npide_test_core ..................   Passed   17.60 sec
+      Start  2: npide_test_security
+ 2/13 Test  #2: npide_test_security ..............   Passed    3.63 sec
+      Start  3: npide_test_editor
+ 3/13 Test  #3: npide_test_editor ................   Passed    3.54 sec
+      Start  4: npide_test_intel
+ 4/13 Test  #4: npide_test_intel .................   Passed   25.98 sec
+      Start  5: npide_test_tables
+ 5/13 Test  #5: npide_test_tables ................   Passed    0.08 sec
+      Start  6: npide_test_tables_concurrency
+ 6/13 Test  #6: npide_test_tables_concurrency ....   Passed    0.09 sec
+      Start  7: npide_test_toolchain
+ 7/13 Test  #7: npide_test_toolchain .............   Passed   10.49 sec
+      Start  8: npide_test_ui
+ 8/13 Test  #8: npide_test_ui ....................   Passed    8.06 sec
+      Start  9: npide_fuzz_smoke
+ 9/13 Test  #9: npide_fuzz_smoke .................   Passed    3.85 sec
+      Start 10: npide_bench
+10/13 Test #10: npide_bench ......................   Passed   91.52 sec
+      Start 11: npide_test_acp
+11/13 Test #11: npide_test_acp ...................   Passed    0.57 sec
+      Start 12: npide_mock_lsp_server
+12/13 Test #12: npide_mock_lsp_server ............   Passed    0.02 sec
+      Start 13: npide_mock_acp_agent
+13/13 Test #13: npide_mock_acp_agent .............   Passed    0.02 sec
+
+100% tests passed, 0 tests failed out of 13
+
+Total Test time (real) = 165.48 sec

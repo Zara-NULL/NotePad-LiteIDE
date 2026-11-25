@@ -30,7 +30,9 @@ struct LspServerConfig {
     // `node.exe` passes the shim directory here to keep the shim's cwd
     // semantics.
     std::filesystem::path workingDirectory;
-    std::size_t memoryLimitMb = 1536;
+    // T2.2 / SR-21: hard Job Object commit cap. 0 = limits::kLspMemorySoftLimitMb
+    // (now 4096 MB); Roslyn/V8 servers need more than the old 1536 MB cap.
+    std::size_t memoryLimitMb = 4096;
     bool trustedWorkspace = false;
 };
 
@@ -98,6 +100,15 @@ public:
 
     int crashCount() const;
     bool circuitOpen() const;
+
+    // T2.2 / SR-21: resets the crash circuit breaker so the user can retry the
+    // server from the LSP diagnostics panel ("重置熔断/重启").
+    void resetCircuit();
+
+    // T2.3 / BR-73: last sanitized stderr lines of the running server (newest
+    // last, capped to a few KB). Surfaced by the LSP diagnostics panel instead
+    // of silently discarding every stderr byte.
+    std::string recentStderr() const;
 
 private:
     struct Impl;

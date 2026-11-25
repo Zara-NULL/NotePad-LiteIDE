@@ -26,6 +26,9 @@ layout-debug.txt
 /project/
 /rust_project/
 /_bench_tmp/
+# scratch directories created by unit tests when run from the repository root
+/npide_*/
+/npide-*/
 
 # build trees of the dual-product presets and lead scratch
 /build*/

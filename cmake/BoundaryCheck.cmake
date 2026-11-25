@@ -7,7 +7,8 @@ set(_NPIDE_NON_UI_DIRS
     "${NPIDE_SRC}/security"
     "${NPIDE_SRC}/editor"
     "${NPIDE_SRC}/intelligence"
-    "${NPIDE_SRC}/toolchain")
+    "${NPIDE_SRC}/toolchain"
+    "${NPIDE_SRC}/acp")
 
 set(_NPIDE_FORBIDDEN_HEADERS
     "d2d1.h" "d2d1_1.h" "d2d1_3.h" "dwrite.h" "dwrite_1.h" "dwrite_2.h" "dwrite_3.h"

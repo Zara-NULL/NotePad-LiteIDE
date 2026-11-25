@@ -83,9 +83,14 @@ void BuildKeycapTable() {
     // ---- main block (rows 1..5) ------------------------------------------
     // Row 1: ` 1 2 3 4 5 6 7 8 9 0 - = Backspace
     k.push_back(Key(VK_OEM_3, L"`", 1, 0.0f, 1.0f));
+    // v1.4.0 (UI-R9-01 / BR-75): the digit row really is "1234567890". The old
+    // `L'1' + i` loop produced L':' (0x3A) for the tenth keycap, so the "0"
+    // keycap was bound to a virtual key that never matches the physical key
+    // (VK '0' = 0x30) and Ctrl+0 could never light up on the picture.
+    static constexpr wchar_t kDigitRow[] = L"1234567890";
     for (int i = 0; i < 10; ++i) {
-        const wchar_t digit = static_cast<wchar_t>(L'1' + i);
-        k.push_back(Key(static_cast<UINT>(L'1' + i), std::wstring(1, digit), 1,
+        const wchar_t digit = kDigitRow[i];
+        k.push_back(Key(static_cast<UINT>(digit), std::wstring(1, digit), 1,
                         static_cast<float>(1 + i), 1.0f));
     }
     k.push_back(Key(VK_OEM_MINUS, L"-", 1, 11.0f, 1.0f));
@@ -386,6 +391,16 @@ RecorderResult ChordRecorder::keyDown(UINT virtualKey, bool ctrl, bool shift, bo
     return result;
 }
 
+// v1.4.0 (UI-R9-01 / BR-75): conflict banner keyboard direction == visual
+// direction. The banner paints "保留原绑定" on the LEFT and the primary
+// "替换原绑定并生效" on the RIGHT, so the arrow keys must follow that order
+// (the v1.3.0 mapping was mirrored).
+ConflictChoice ConflictChoiceForKey(UINT virtualKey, ConflictChoice current) {
+    if (virtualKey == VK_LEFT) return ConflictChoice::Keep;
+    if (virtualKey == VK_RIGHT) return ConflictChoice::Replace;
+    return current;
+}
+
 bool CommitRecordedChord(CommandController& commands, Command target, const KeyChord& chord,
                          ConflictChoice choice, Command* conflictOut) {
     if (conflictOut != nullptr) *conflictOut = Command::None;
@@ -668,7 +683,14 @@ void DrawFilterPills(D2DContext& ctx, const DialogState& state, const Theme& the
 }
 
 void DrawButton(D2DContext& ctx, const DialogState& state, const Theme& theme,
-                const RectF& rect, std::wstring_view label, bool primary, bool hovered) {
+                const RectF& rect, std::wstring_view label, bool primary, bool hovered,
+                bool focused = false) {
+    // v1.4.0 (UI-R9-01 / BR-75): the conflict banner's keyboard choice is drawn
+    // as a real focus ring, so left/right arrows are visibly in sync with the
+    // button layout (left = keep, right = replace).
+    if (focused) {
+        ctx.strokeRoundedRect(rect.inset(-1.5f), 7.0f, theme.focusRing, 2.0f);
+    }
     if (primary) {
         ctx.fillRoundedRect(rect, 5.0f, hovered ? theme.accentHover : theme.accent);
         ctx.drawText(label, state.fonts->ui(), rect, theme.accentForeground,
@@ -862,9 +884,11 @@ void PaintDialog(DialogState& state) {
                              DWRITE_TEXT_ALIGNMENT_LEADING,
                              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         DrawButton(ctx, state, theme, state.conflictReplaceRect, L"替换原绑定并生效", true,
-                   state.hoverKind == 8);
+                   state.hoverKind == 8,
+                   state.conflictChoice == ConflictChoice::Replace);
         DrawButton(ctx, state, theme, state.conflictKeepRect, L"保留原绑定", false,
-                   state.hoverKind == 9);
+                   state.hoverKind == 9,
+                   state.conflictChoice == ConflictChoice::Keep);
     }
 
     // ---- footer ------------------------------------------------------------
@@ -1040,9 +1064,22 @@ void UpdateHover(DialogState& state, PointF point) {
         state.hoverIndex = index;
         Invalidate(state);
     }
+    // v1.4.0 (UI-R9-01 / BR-75): hovering a conflict choice moves the focus ring
+    // to it so the mouse and the arrow keys always agree.
+    if (state.conflictActive) {
+        if (kind == 8) state.conflictChoice = ConflictChoice::Replace;
+        if (kind == 9) state.conflictChoice = ConflictChoice::Keep;
+    }
 }
 
 void HandleClick(DialogState& state, PointF point, bool doubleClick) {
+    // v1.4.0 (UI-R9-01 / BR-75): any mouse interaction first ends an armed
+    // recorder. "恢复默认" and starting a filter (pill/keycap/search) must never
+    // leave the dialog stuck in "录制中…" while the table is replaced/filtered.
+    if (state.recorder.active()) {
+        state.recorder.cancel();
+        state.statusMessage = "已取消录制";
+    }
     if (state.closeRect.contains(point)) {
         FinishDialog(state, state.changed);
         return;
@@ -1157,13 +1194,9 @@ bool HandleDialogKeyDown(DialogState& state, UINT virtualKey, bool ctrl, bool sh
             ResolveConflict(state, ConflictChoice::Keep);
             return true;
         }
-        if (virtualKey == VK_LEFT) {
-            state.conflictChoice = ConflictChoice::Replace;
-            Invalidate(state);
-            return true;
-        }
-        if (virtualKey == VK_RIGHT) {
-            state.conflictChoice = ConflictChoice::Keep;
+        if (virtualKey == VK_LEFT || virtualKey == VK_RIGHT) {
+            state.conflictChoice =
+                ConflictChoiceForKey(virtualKey, state.conflictChoice);
             Invalidate(state);
             return true;
         }
@@ -1453,12 +1486,21 @@ void ShortcutMapDialog::hide() {
     ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
 
+void ShortcutMapDialog::requestRefresh() {
+    if (!visible_ || hwnd_ == nullptr) return;
+    refreshRequested_.store(true);
+    // Wake the modal GetMessageW loop so it can rebuild the table before the
+    // next paint (WM_APP is ignored by DefWindowProc if it races a close).
+    ::PostMessageW(hwnd_, WM_APP + 1, 0, 0);
+}
+
 void ShortcutMapDialog::show() {
     if (visible_ || owner_ == nullptr || commands_ == nullptr) return;
     HWND ownerWindow = owner_->hwnd();
     if (ownerWindow == nullptr || !::IsWindow(ownerWindow)) return;
     RegisterDialogClass();
     bindingsChanged_ = false;
+    refreshRequested_.store(false);
 
     DialogState state;
     state.dialog = this;
@@ -1518,6 +1560,14 @@ void ShortcutMapDialog::show() {
         if (result <= 0) break;
         ::TranslateMessage(&message);
         ::DispatchMessageW(&message);
+        // v1.4.0 (UI-R9-01 / BR-75): a config hot reload re-applied keybinding
+        // overrides on the shared CommandController; rebuild the rows/keycaps so
+        // the open map never shows stale chords.
+        if (refreshRequested_.exchange(false) && state.running && ::IsWindow(window)) {
+            RefreshRows(state);
+            LayoutDialog(state);
+            ::InvalidateRect(window, nullptr, FALSE);
+        }
     }
     if (::IsWindow(window)) ::DestroyWindow(window);
     hwnd_ = nullptr;

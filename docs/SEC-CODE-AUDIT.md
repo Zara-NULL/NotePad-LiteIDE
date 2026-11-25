@@ -418,7 +418,7 @@ grep -rn '#include "ui/\|#include <d2d1\|#include <dwrite\|#include <dwmapi' src
 
 v1.3.0 为压缩内嵌的 Tree-sitter 解析表，运行期首次使用某语言时调用
 `CreateDecompressor` / `Decompress` / `CloseDecompressor`（`Cabinet.dll`，Windows 8+ 文档化
-Compression API，MSZIP 算法）。安全结论：
+Compression API；v1.4.0 起语法表负载使用 LZMS 算法）。安全结论：
 
 - **系统组件、零新增随包 DLL**：`Cabinet.dll` 是 Windows 系统 DLL（与 `user32`/`d2d1` 同级），
   `package.ps1` 的“非系统依赖必须为空”审计把 `CABINET.dll` 列入系统白名单后仍 PASS。
@@ -444,3 +444,35 @@ Compression API，MSZIP 算法）。安全结论：
   `gutterForeground`/`caret`（此前只兜底前景与 23 项 syntax），外部 JSON 置 `alpha=0` 不再让界面“隐身”。
 - `SyntaxRuleEngine` 在 `NPIDE_STANDALONE_EMBED_ONLY=1` 下拒绝加载外部 `syntaxes/` 目录，
   且该宏同时下发给 `npide_intel_obj`（编译期闭环），单 EXE 产品不会读取产品目录外规则。
+
+## 18 v1.4.0 安全复核增补（九次审查整改）
+
+### 18.1 双模 ACP（`src/acp`）的边界
+
+- **零网络**：`src/acp` 只经 stdio（NDJSON）与外部 Agent 通信，不引入 socket/WinHTTP/WinInet/URLMON 等导入；
+  `tests/security/sv_11_sv12_audit.cpp` 的 PE 导入黑名单与 `package.ps1` 的“非系统依赖为空”审计继续覆盖
+  链接 `npide_acp` 的所有产物。
+- **零 Shell 启动**：外部 Agent 与终端命令一律经 `ProcessRunner`（`CreateProcessW` + 显式 `lpApplicationName`
+  + Job Object + 句柄白名单），**绝不** `cmd /c`、`powershell -Command`、`ShellExecute`（RED-05 不变）；
+  Agent 可执行文件须通过 `ToolchainTrustPolicy` 判定，L3（工作区/TEMP/下载/桌面/UNC/可移动盘）默认拒绝。
+- **写入批准闸门**：Agent 的 `fs/write_text_file` 必须走 `session/request_permission` 宿主审批；UI 的红绿
+  diff 预览卡默认焦点为“取消”，批准后写入进入同一个单步撤销事务组；未批准不得落盘。
+- **路径护栏**：`fs/read_text_file`/`fs/write_text_file`/`terminal/create` 的 cwd 与目标路径全部经
+  `PathSanitizer`（拒绝 `..` 越界、`.ssh`/`.git/config` 等敏感项、环路与设备名、Junction 唯一 ID 熔断）。
+- **模式 B（`--acp-server`）**：无头模式不弹任何 `MessageBoxW`、日志绝不写 stdout（避免污染 NDJSON 通道）；
+  对外暴露的构建/运行接口仍受 Workspace Trust 与 L1/L2/L3 工具链策略约束。
+
+### 18.2 LSP 准入收紧的边界评估
+
+- 新增的用户工具根（`.dotnet\tools`、`%APPDATA%\npm`、Python Scripts、`WindowsApps`、Go/LLVM/MinGW/nvm）
+  仍受 `AclSafeUpToRoot` 判定：该判定现在区分“世界可写（Everyone/Users Modify）”与“Windows 非系统盘默认
+  继承的 Authenticated Users 可写”，只对前者降级为 L3。
+- Job Object 提交内存上限 4 GB（原 1.5 GB）用于容纳 Rust Analyzer/gopls 等大型服务端；仍为硬上限，
+  超限由 Job 直接终止进程树，不会影响宿主。
+- 仅向 LSP 子进程透传白名单环境变量（`PATHEXT/COMSPEC/HOME/CARGO_HOME/RUSTUP_HOME/GOPATH/GOROOT/
+  DOTNET_ROOT/VIRTUAL_ENV/CONDA_PREFIX/PYTHONPATH/NODE_PATH/NVM_HOME` + 系统基础项），不继承全量宿主环境。
+- npm `.cmd` shim 仍采用**静态解析 → `node.exe` 直启**，不调用 `cmd.exe`；解析失败 fail-closed。
+
+### 18.3 基准与遥测
+
+- `npide_bench` 的宿主自适应下限只影响测试判定，不改变产品行为；仍打印全部原始逐轮数据供审计。

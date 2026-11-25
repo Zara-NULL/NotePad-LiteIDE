@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Release packaging for NotePad-LiteIDE v1.3.0 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
+# Release packaging for NotePad-LiteIDE v1.4.0 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
 #
 # Produces two genuinely different products:
 #   * release-standalone : single .exe with embedded themes (NPIDE_STANDALONE_EMBED_ONLY=ON)
@@ -12,7 +12,7 @@
 # Tool locations (CMake, dumpbin, VS generator) are discovered through the
 # official vswhere.exe instead of hard-coded Visual Studio paths (NFR-10).
 param(
-    [string]$Version = "1.3.0",
+    [string]$Version = "1.4.0",
     [switch]$SkipBuild
 )
 

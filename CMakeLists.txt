@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
 project(NotePadLiteIDE
-    VERSION 1.3.0
+    VERSION 1.4.0
     DESCRIPTION "NotePad-LiteIDE - lightweight native IDE for Windows"
     LANGUAGES C CXX RC)
 
@@ -94,6 +94,12 @@ target_sources(npide_intel_obj PRIVATE "${CMAKE_BINARY_DIR}/generated/npide_gene
 target_include_directories(npide_intel_obj PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_include_directories(npide_intel PRIVATE "${CMAKE_BINARY_DIR}/generated")
 
+# v1.4.0 (SR-21 / LSP-R9-02): embed resources/lsp/servers.json so the strict
+# single-exe product carries the LSP manifest too (user entries still win).
+include(cmake/GenerateLspManifest.cmake)
+npide_generate_lsp_manifest("${NPIDE_RES}/lsp/servers.json" "${CMAKE_BINARY_DIR}/generated")
+target_sources(npide_intel_obj PRIVATE "${CMAKE_BINARY_DIR}/generated/npide_generated_lsp_manifest.cpp")
+
 # ----------------------------------------------------------- toolchain layer
 npide_module(npide_toolchain "${NPIDE_SRC}/toolchain")
 target_link_libraries(npide_toolchain_obj
@@ -103,13 +109,22 @@ target_link_libraries(npide_toolchain
     PUBLIC npide_core npide_security npide_platform
     PRIVATE npide_json advapi32 ole32 shell32)
 
+# --------------------------------------------------------------- ACP layer
+# v1.4.0 (SR-22 / ACP-R9-01): Agent Client Protocol (NDJSON over stdio, zero
+# network imports). Non-UI module; registered in cmake/BoundaryCheck.cmake.
+npide_module(npide_acp "${NPIDE_SRC}/acp")
+target_link_libraries(npide_acp_obj
+    PUBLIC npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain)
+target_link_libraries(npide_acp
+    PUBLIC npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain)
+
 # ------------------------------------------------------------------- UI layer
 npide_module(npide_ui "${NPIDE_SRC}/ui")
 target_link_libraries(npide_ui_obj
-    PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform
+    PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform npide_acp
     PRIVATE d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)
 target_link_libraries(npide_ui
-    PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform
+    PUBLIC npide_core npide_editor npide_intel npide_toolchain npide_security npide_platform npide_acp
     PRIVATE d2d1 dwrite dwmapi uxtheme comctl32 user32 gdi32 ole32 shcore imm32 shlwapi)
 
 if(NPIDE_STANDALONE_EMBED_ONLY)

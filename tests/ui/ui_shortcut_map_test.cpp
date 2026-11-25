@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "core/Encoding.hpp"
 #include "ui/CommandController.hpp"
 #include "ui/ShortcutMapDialog.hpp"
 
@@ -646,4 +647,130 @@ TEST_CASE("conflict decision: replace unbinds the old owner, keep leaves it inta
     CHECK_FALSE(CommitRecordedChord(controller, Command::Save, Chord(VK_F4, false, false, true),
                                     ConflictChoice::Replace, &conflict));
     CHECK(controller.shortcutText(Command::Save) == L"Ctrl+S");
+}
+
+// ---------------------------------------------------------------------------
+// v1.4.0 九次审查 UI-R9-01 / BR-75 / RAC-69 regression
+// ---------------------------------------------------------------------------
+
+TEST_CASE("digit row renders a real 0 keycap (0x30) so Ctrl+0 lights up",
+          "[ui][shortcuts][keycap][v140]") {
+    // v1.3.0 used L'1' + i and therefore produced L':' (0x3A) for the tenth key:
+    // the "0" keycap never matched VK '0' (0x30) and Ctrl+0 never highlighted.
+    const KeycapDef* zero = nullptr;
+    int colonKeycaps = 0;
+    int digitKeycaps = 0;
+    for (const KeycapDef& def : Ansi104Keycaps()) {
+        if (def.row != 1) continue;
+        if (def.label == L"0") zero = &def;
+        if (def.virtualKey == 0x3A || def.label == L":") ++colonKeycaps;
+        if (def.virtualKey >= static_cast<UINT>('0') &&
+            def.virtualKey <= static_cast<UINT>('9')) {
+            ++digitKeycaps;
+        }
+    }
+    REQUIRE(zero != nullptr);
+    CHECK(zero->virtualKey == static_cast<UINT>('0'));
+    CHECK(zero->virtualKey == 0x30);
+    CHECK(colonKeycaps == 0);
+    CHECK(digitKeycaps == 10);
+
+    // Ctrl+0 (ZoomReset) is bound, so DescribeKeycap reports it and the keycap
+    // lights up when selected through the Ctrl filter.
+    CommandController controller;
+    controller.installDefaultShortcuts();
+    CHECK(controller.lookupShortcut(Chord('0', true)) == Command::ZoomReset);
+    CHECK(controller.shortcutText(Command::ZoomReset) == L"Ctrl+0");
+    const KeycapVisualState anyState =
+        DescribeKeycap(controller, static_cast<UINT>('0'), ModifierFilter::Any, false);
+    CHECK(anyState.boundCount >= 1);
+    const KeycapVisualState ctrlState =
+        DescribeKeycap(controller, static_cast<UINT>('0'), ModifierFilter::Ctrl, true);
+    CHECK(ctrlState.boundCount >= 1);
+    CHECK(ctrlState.selected);
+
+    // Rebinding updates the picture dynamically (no stale 0 highlight).
+    CHECK(controller.setShortcut(Command::ZoomReset, Chord('9', true)));
+    CHECK(DescribeKeycap(controller, static_cast<UINT>('0'), ModifierFilter::Any, false)
+              .boundCount == 0);
+    CHECK(DescribeKeycap(controller, static_cast<UINT>('9'), ModifierFilter::Ctrl, false)
+              .boundCount >= 1);
+}
+
+TEST_CASE("conflict banner arrow keys follow the visual left/right order",
+          "[ui][shortcuts][conflict][v140]") {
+    // The banner paints 保留原绑定 (Keep) LEFT and 替换原绑定并生效 (Replace)
+    // RIGHT: VK_LEFT must select the left button (v1.3.0 had it mirrored).
+    CHECK(ConflictChoiceForKey(VK_LEFT, ConflictChoice::Replace) ==
+          ConflictChoice::Keep);
+    CHECK(ConflictChoiceForKey(VK_RIGHT, ConflictChoice::Keep) ==
+          ConflictChoice::Replace);
+    // Other keys are inert.
+    CHECK(ConflictChoiceForKey(VK_TAB, ConflictChoice::Keep) ==
+          ConflictChoice::Keep);
+    CHECK(ConflictChoiceForKey(VK_RETURN, ConflictChoice::Replace) ==
+          ConflictChoice::Replace);
+    CHECK(ConflictChoiceForKey(VK_UP, ConflictChoice::Keep) ==
+          ConflictChoice::Keep);
+}
+
+TEST_CASE("menu-outside display names no longer hard-code stale accelerators",
+          "[ui][shortcuts][displayname][v140]") {
+    // v1.3.0 DisplayName() returned "编译 (F7)" / "编译并运行 (F5)"; those texts
+    // are reused outside the menu bar (shortcut map rows, tooltips, a11y), so
+    // rebinding Build left them stale. Accelerators now come from
+    // CommandController::shortcutText() only.
+    CommandController controller;
+    controller.installDefaultShortcuts();
+    const std::string buildName =
+        npide::Utf16ToUtf8(CommandController::DisplayName(Command::Build));
+    const std::string runName =
+        npide::Utf16ToUtf8(CommandController::DisplayName(Command::BuildAndRun));
+    CHECK(buildName.find("F7") == std::string::npos);
+    CHECK(runName.find("F5") == std::string::npos);
+    CHECK(controller.shortcutText(Command::Build) == L"F7");
+    CHECK(controller.shortcutText(Command::BuildAndRun) == L"F5");
+
+    // Rebinding is immediately visible through shortcutText(), while the row
+    // name (display name) stays stable and never embeds the old chord.
+    CHECK(controller.setShortcut(Command::Build, Chord(VK_F6)));
+    CHECK(controller.shortcutText(Command::Build) == L"F6");
+    const std::vector<ShortcutRow> rows = BuildShortcutRows(controller);
+    bool foundBuild = false;
+    for (const ShortcutRow& row : rows) {
+        if (row.command != Command::Build) continue;
+        foundBuild = true;
+        CHECK(row.chordText == "F6");
+        CHECK(row.name.find("F7") == std::string::npos);
+    }
+    CHECK(foundBuild);
+}
+
+TEST_CASE("AgentPanel toggle command is rebindable with a free default chord",
+          "[ui][shortcuts][agentpanel][v140]") {
+    // v1.4.0 (SR-22): the ACP dock must be reachable from the keyboard and from
+    // the menu, and must not collide with an existing default chord.
+    CommandController controller;
+    controller.installDefaultShortcuts();
+    CHECK(CommandController::CommandId(Command::ToggleAgentPanel) ==
+          "view.toggle_agent_panel");
+    CHECK(CommandController::CommandFromId("view.toggle_agent_panel") ==
+          Command::ToggleAgentPanel);
+    CHECK(controller.shortcutText(Command::ToggleAgentPanel) == L"Ctrl+Shift+A");
+    const KeyChord agentChord = Chord('A', true, true);
+    CHECK(controller.lookupShortcut(agentChord) == Command::ToggleAgentPanel);
+    CHECK(controller.findConflict(agentChord, Command::ToggleAgentPanel) ==
+          Command::None);
+    CHECK(npide::Utf16ToUtf8(CommandController::DisplayName(Command::ToggleAgentPanel)) ==
+          "Agent 助手面板");
+    // It round-trips through the persisted override map like any other command.
+    const std::unordered_map<std::string, std::string> exported =
+        controller.exportOverrides();
+    CHECK(exported.empty());
+    controller.setShortcut(Command::ToggleAgentPanel, Chord('A', true, true, true));
+    CHECK(controller.shortcutText(Command::ToggleAgentPanel) == L"Ctrl+Shift+Alt+A");
+    const std::unordered_map<std::string, std::string> changed =
+        controller.exportOverrides();
+    REQUIRE(changed.count("view.toggle_agent_panel") == 1);
+    CHECK(changed.at("view.toggle_agent_panel") == "Ctrl+Shift+Alt+A");
 }

@@ -435,7 +435,9 @@ TEST_CASE("unresolvable npm shim fails closed with a diagnosable status",
     CHECK(manager.state(LanguageId::Cpp) == LspServerState::Stopped);
     const std::string status = manager.statusText();
     INFO("status: " << status);
-    CHECK(status.find("检测到 npm shim 但无法安全启动") != std::string::npos);
+    // T2.2/T2.3 wording: the batch shim is rejected as non-Node and fail-closed.
+    CHECK((status.find(".cmd/.bat shim") != std::string::npos));
+    CHECK((status.find("已拒绝执行") != std::string::npos));
     manager.shutdown();
 }
 

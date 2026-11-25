@@ -153,10 +153,13 @@ struct BracketScanner {
             c == '-' && i + 1 < text.size() && text[i + 1] == '-' && language == LanguageId::Lua;
         bool hashComment = false;
         if (!slashPair && !luaComment && c == '#' && hashCommentLanguage()) {
-            if (language == LanguageId::Yaml || language == LanguageId::Toml) {
-                // YAML/TOML '#' only starts a comment at line start / after space;
-                // Batch is not a '#' comment language at all (FUNC-R6-03).
+            if (language == LanguageId::Yaml) {
+                // YAML '#' only starts a comment at line start / after space.
                 hashComment = i == 0 || text[i - 1] == '\n' || text[i - 1] == ' ' || text[i - 1] == '\t';
+            } else if (language == LanguageId::Toml) {
+                // TOML: '#' starts a comment anywhere outside a string
+                // (`a = 1#note`, `arr = [1, 2]#(`) - TOML-R9-02 / BR-72.
+                hashComment = true;
             } else if (language == LanguageId::Shell) {
                 hashComment = shellHashComment(i);
             } else {
@@ -307,6 +310,50 @@ struct BracketScanner {
         return true;
     }
 
+    // TOML 1.0 strings (TOML-R9-01 / BR-71 / RAC-62):
+    //   * `'...'` / `'''...'''` are literal: NO backslash escapes, so a path
+    //     like `'C:\Users\name\'` ends at the second quote;
+    //   * `"..."` / `"""..."""` are basic: `\"` / `\\` are escapes and a
+    //     multi-line string may close with a run of 3-5 quotes.
+    std::size_t scanTomlBasic(std::size_t quote) const {
+        std::size_t j = quote + 1;
+        while (j < text.size()) {
+            if (text[j] == '\\' && j + 1 < text.size()) {
+                j += 2;
+                continue;
+            }
+            if (text[j] == '"') return j + 1;
+            if (text[j] == '\n') return j;
+            ++j;
+        }
+        return text.size();
+    }
+
+    std::size_t scanTomlLiteral(std::size_t quote) const {
+        const std::size_t close = text.find('\'', quote + 1);
+        return close == std::string_view::npos ? text.size() : close + 1;
+    }
+
+    std::size_t scanTomlMultiline(std::size_t quote, bool literal) const {
+        std::size_t j = quote + 3;
+        while (j < text.size()) {
+            const char c = text[j];
+            if (!literal && c == '\\' && j + 1 < text.size()) {
+                j += 2;
+                continue;
+            }
+            if (c == (literal ? '\'' : '"')) {
+                std::size_t run = 0;
+                while (j + run < text.size() && text[j + run] == c) ++run;
+                if (run >= 3) return j + run;
+                j += run;
+                continue;
+            }
+            ++j;
+        }
+        return text.size();
+    }
+
     bool skipString(std::size_t& i) const {
         const char quote = text[i];
         const bool isCSharp = language == LanguageId::CSharp;
@@ -351,7 +398,12 @@ struct BracketScanner {
                 return true;
             }
         }
-        if ((isPython || isToml) && (quote == '"' || quote == '\'') && i + 2 < text.size() &&
+        if (isToml && (quote == '"' || quote == '\'') && i + 2 < text.size() &&
+            text[i + 1] == quote && text[i + 2] == quote) {
+            i = scanTomlMultiline(i, quote == '\'');
+            return true;
+        }
+        if (isPython && (quote == '"' || quote == '\'') && i + 2 < text.size() &&
             text[i + 1] == quote && text[i + 2] == quote) {
             const std::size_t close = text.find(std::string(3, quote), i + 3);
             i = close == std::string_view::npos ? text.size() : close + 3;
@@ -417,6 +469,11 @@ struct BracketScanner {
         }
         if (language == LanguageId::Rust && quote == '\'' && isRustLifetime(i)) return false;
         if (quote != '"' && quote != '\'') return false;
+        if (isToml) {
+            // Literal single-quoted strings never consume backslash escapes.
+            i = quote == '\'' ? scanTomlLiteral(i) : scanTomlBasic(i);
+            return true;
+        }
         i = scanQuoted(i, false);
         return true;
     }
@@ -606,12 +663,26 @@ public:
                     continue;
                 }
                 case LineConstruct::TripleString: {
-                    if (c == quote_ && i + 2 < size && text[i + 1] == quote_ && text[i + 2] == quote_) {
-                        kind_ = LineConstruct::Normal;
-                        i += 3;
-                    } else {
-                        ++i;
+                    // TOML literal `'''...'''` never honours backslash escapes;
+                    // basic `"""..."""` does, and both may close with a run of
+                    // 3-5 quotes (TOML-R9-01 / RAC-62).
+                    const bool literal = language == LanguageId::Toml && quote_ == '\'';
+                    if (!literal && c == '\\' && i + 1 < size) {
+                        i += 2;
+                        continue;
                     }
+                    if (c == quote_) {
+                        Size run = 0;
+                        while (i + run < size && text[i + run] == quote_) ++run;
+                        if (run >= 3) {
+                            kind_ = LineConstruct::Normal;
+                            i += run;
+                            continue;
+                        }
+                        i += run;
+                        continue;
+                    }
+                    ++i;
                     continue;
                 }
                 case LineConstruct::VerbatimString: {
@@ -843,9 +914,11 @@ public:
             if (c == '"' || c == '\'') {
                 // Single-line literal: skip to the closing quote or end of line.
                 const char quote = c;
+                // TOML literal `'...'` has no backslash escapes (TOML-R9-01).
+                const bool literalQuote = language == LanguageId::Toml && quote == '\'';
                 ++i;
                 while (i < size && text[i] != '\n') {
-                    if (text[i] == '\\' && i + 1 < size) {
+                    if (!literalQuote && text[i] == '\\' && i + 1 < size) {
                         i += 2;
                         continue;
                     }
@@ -1907,6 +1980,13 @@ struct DocumentAnalyzer::Impl {
                 diagnostic.message = missingMessage(type);
                 diagnostic.source = "tree-sitter";
                 diagnostic.code = missingCode(type);
+                if (language == LanguageId::Toml &&
+                    diagnostic.message.find("';'") != std::string::npos) {
+                    // TOML has no statement terminators: never surface the C
+                    // "missing ';'" wording (TOML-R9-02 / RAC-63).
+                    diagnostic.message = "语法错误：语句不完整";
+                    diagnostic.code = "syntax-error";
+                }
                 result.syntaxDiagnostics.push_back(std::move(diagnostic));
                 continue;
             }
@@ -1949,11 +2029,22 @@ struct DocumentAnalyzer::Impl {
                 }
                 if (!specialized) {
                     if (diagnostic.message == "语法错误") {
+                        const bool statementLanguage =
+                            language == LanguageId::C || language == LanguageId::Cpp ||
+                            language == LanguageId::CSharp || language == LanguageId::Java ||
+                            language == LanguageId::Rust || language == LanguageId::Go ||
+                            language == LanguageId::JavaScript ||
+                            language == LanguageId::TypeScript;
                         for (const char c : TsEngine::nodeText(node, text)) {
                             if (c == '\n' || c == '\r') break;
                             if (c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
                                 c == '<' || c == '>' || c == '&' || c == '|' || c == '!') {
-                                diagnostic.message = "语法错误：语句不完整或缺少 ';'";
+                                // Only statement-terminated languages may hint at
+                                // a missing semicolon (TOML RAC-63: `key = ` must
+                                // not report a C-language ';' error).
+                                diagnostic.message = statementLanguage
+                                                         ? "语法错误：语句不完整或缺少 ';'"
+                                                         : "语法错误：语句不完整";
                                 break;
                             }
                         }

@@ -80,7 +80,7 @@ static int writeWholeFile(const char *path, const void *data, size_t size) {
 static int verifyRoundTrip(const void *packed, size_t packedSize, const void *payload,
                            size_t total) {
     DECOMPRESSOR_HANDLE decompressor = NULL;
-    if (CreateDecompressor(COMPRESS_ALGORITHM_MSZIP, NULL, &decompressor) == FALSE) {
+    if (CreateDecompressor(COMPRESS_ALGORITHM_LZMS, NULL, &decompressor) == FALSE) {
         fprintf(stderr, "npide dump: CreateDecompressor failed (error %lu)\n",
                 (unsigned long)GetLastError());
         return 0;
@@ -114,23 +114,33 @@ int main(int argc, char **argv) {
     const char *blobPath = argv[1];
     const char *manifestPath = argv[2];
 
-    size_t total = 0;
-    for (size_t index = 0; index < kTableCount; ++index) {
-        total += kTables[index].bytes;
-    }
-    unsigned char *payload = (unsigned char *)malloc(total == 0 ? 1 : total);
-    if (payload == NULL) {
-        fprintf(stderr, "npide dump: out of memory (%zu bytes)\n", total);
+    // v1.4.0 (SR-19): every table starts on a 16-byte boundary inside the
+    // inflated block. The block itself comes from malloc (16-byte aligned), so the
+    // patched TSLanguage pointers are naturally aligned for any table type.
+    const size_t kTableAlign = 16;
+    size_t *offsets = (size_t *)malloc(kTableCount * sizeof(size_t));
+    if (offsets == NULL) {
+        fprintf(stderr, "npide dump: out of memory (offsets)\n");
         return 3;
     }
-    size_t offset = 0;
+    size_t total = 0;
     for (size_t index = 0; index < kTableCount; ++index) {
-        memcpy(payload + offset, kTables[index].data, kTables[index].bytes);
-        offset += kTables[index].bytes;
+        total = (total + kTableAlign - 1) & ~(kTableAlign - 1);
+        offsets[index] = total;
+        total += kTables[index].bytes;
+    }
+    unsigned char *payload = (unsigned char *)calloc(total == 0 ? 1 : total, 1);
+    if (payload == NULL) {
+        fprintf(stderr, "npide dump: out of memory (%zu bytes)\n", total);
+        free(offsets);
+        return 3;
+    }
+    for (size_t index = 0; index < kTableCount; ++index) {
+        memcpy(payload + offsets[index], kTables[index].data, kTables[index].bytes);
     }
 
     COMPRESSOR_HANDLE compressor = NULL;
-    if (CreateCompressor(COMPRESS_ALGORITHM_MSZIP, NULL, &compressor) == FALSE) {
+    if (CreateCompressor(COMPRESS_ALGORITHM_LZMS, NULL, &compressor) == FALSE) {
         fprintf(stderr, "npide dump: CreateCompressor failed (error %lu)\n",
                 (unsigned long)GetLastError());
         free(payload);
@@ -181,8 +191,9 @@ int main(int argc, char **argv) {
     for (size_t index = 0; index < kTableCount; ++index) {
         fputs("    {\"name\": ", manifest);
         jsonWriteEscapedString(manifest, kTables[index].name);
-        fprintf(manifest, ", \"bytes\": %zu, \"element_bytes\": %zu, \"count\": %zu}",
-                kTables[index].bytes, kTables[index].elementBytes,
+        fprintf(manifest,
+                ", \"offset\": %zu, \"bytes\": %zu, \"element_bytes\": %zu, \"count\": %zu}",
+                offsets[index], kTables[index].bytes, kTables[index].elementBytes,
                 kTables[index].elementBytes == 0 ? 0
                                                  : kTables[index].bytes / kTables[index].elementBytes);
         fputs((index + 1 == kTableCount) ? "\n" : ",\n", manifest);
@@ -196,6 +207,7 @@ int main(int argc, char **argv) {
         return 6;
     }
 
+    free(offsets);
     printf("npide dump: %-28s tables=%2zu payload=%8zu B compressed=%8zu B ratio=%5.2fx\n",
            NPIDE_DUMP_GRAMMAR, kTableCount, total, (size_t)packedSize,
            packedSize == 0 ? 0.0 : (double)total / (double)packedSize);

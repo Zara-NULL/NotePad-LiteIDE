@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "core/Settings.hpp"
 #include "core/ThreadPool.hpp"
 #include "toolchain/BuildEnvBuilder.hpp"
 #include "toolchain/IsolatedBuildRunner.hpp"
@@ -29,6 +30,11 @@ struct BuildTarget {
     bool runAfterBuild = false;
     bool forceRebuild = false;
     std::vector<std::string> extraFlags;
+    // v1.4.0 (BUILD-R9-01 / BR-74): when hasPreset is true the command line,
+    // rebuild fingerprint, output path and run options all come from this
+    // structured BuildPreset instead of the legacy bool/extraFlags pair.
+    bool hasPreset = false;
+    BuildPreset preset;
 };
 
 struct BuildState {
@@ -85,6 +91,20 @@ public:
     // Runs the last successful executable without recompiling (F5 when cached).
     bool runExecutable(const std::filesystem::path& executable, RunExitListener onExit,
                        std::string* error);
+    // v1.4.0 (BUILD-R9-01): runs a built executable with preset-provided
+    // arguments, additional "KEY=VALUE" environment variables, working
+    // directory and subsystem ("Console" creates a new console, "Windows" keeps
+    // the GUI process windowless). Empty workingDirectory = executable dir.
+    bool runExecutableWithOptions(const std::filesystem::path& executable,
+                                  const std::vector<std::string>& arguments,
+                                  const std::vector<std::string>& environmentVars,
+                                  const std::filesystem::path& workingDirectory,
+                                  const std::string& subsystem, RunExitListener onExit,
+                                  std::string* error);
+
+    // Convenience for the UI layer: builds a preset-driven BuildTarget.
+    static BuildTarget makePresetTarget(const std::filesystem::path& sourceFile,
+                                        const BuildPreset& preset, bool runAfterBuild = false);
 
     void cancel();
     void stopAfter(std::uint32_t graceMs);

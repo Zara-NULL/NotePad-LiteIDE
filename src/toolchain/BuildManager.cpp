@@ -173,8 +173,19 @@ bool writeRebuildSidecar(const CompilePlan& plan, const fs::path& source,
     document["mtime"] = sourceStat.mtime;
     document["object"] = probe::narrow(plan.objectFile.wstring());
     document["executable"] = probe::narrow(plan.outputFile.wstring());
-    document["debug"] = target.debugBuild;
+    document["debug"] = target.hasPreset ? target.preset.debugSymbols : target.debugBuild;
     document["arguments"] = plan.arguments;
+    // v1.4.0 (BUILD-R9-01): the complete preset fingerprint is recorded next to
+    // the full argument vector, and the produced executable's size/mtime are
+    // captured so needsRebuild() can prove the on-disk binary still belongs to
+    // this preset (A -> B -> A must never run B's stale artifact).
+    document["presetFingerprint"] = plan.presetFingerprint;
+    const QuickStat executableStat = quickStat(plan.outputFile);
+    if (!executableStat.exists) {
+        return false;
+    }
+    document["executableSize"] = executableStat.size;
+    document["executableMtime"] = executableStat.mtime;
     const fs::path parent = plan.objectFile.parent_path();
     std::string error;
     if (!parent.empty() && !ensureDirectory(parent, &error)) {
@@ -263,8 +274,12 @@ struct BuildManager::Impl {
             if (!snapshot) {
                 return nullptr;
             }
-            if (!target.toolchainId.empty()) {
-                if (const ToolchainInfo* explicitChoice = snapshot->findById(target.toolchainId);
+            // v1.4.0 (BR-74): a preset may pin its own toolchain id; the
+            // per-build override still wins.
+            std::string explicitId = target.toolchainId;
+            if (explicitId.empty() && target.hasPreset) explicitId = target.preset.toolchainId;
+            if (!explicitId.empty()) {
+                if (const ToolchainInfo* explicitChoice = snapshot->findById(explicitId);
                     explicitChoice != nullptr && explicitChoice->valid) {
                     return explicitChoice;
                 }
@@ -272,8 +287,25 @@ struct BuildManager::Impl {
             return findToolchainLocked(target.sourceFile, nullptr);
         }
 
-        void runExecutableAsync(const fs::path& executable, RunExitListener onExit,
-                                std::string* error) {
+        // v1.4.0: single place that maps a BuildTarget (legacy or preset-driven)
+        // to the compiler command line. needsRebuild() and startBuild() share it
+        // so the recorded sidecar and the validated plan can never diverge.
+        CompilePlan makePlan(const ToolchainInfo& toolchain, const BuildTarget& target) const {
+            const fs::path outputDirectory = paths.buildCacheDir / probe::widen(toolchain.id);
+            if (target.hasPreset) {
+                return CompilerFlagPolicy::singleFileCompilePreset(
+                    toolchain, target.preset, target.sourceFile, outputDirectory, cpuCount);
+            }
+            return CompilerFlagPolicy::singleFileCompile(toolchain, target.sourceFile,
+                                                         outputDirectory, target.debugBuild,
+                                                         target.extraFlags, cpuCount);
+        }
+
+        void runExecutableAsync(const fs::path& executable,
+                                const std::vector<std::string>& arguments,
+                                const std::vector<std::string>& environmentVars,
+                                const fs::path& workingDirectory, const std::string& subsystem,
+                                RunExitListener onExit, std::string* error) {
             if (!probe::isRegularExecutable(executable)) {
                 if (error != nullptr) {
                     *error = "可执行文件不存在: " + probe::narrow(executable.wstring());
@@ -284,13 +316,27 @@ struct BuildManager::Impl {
             state->onExit = std::move(onExit);
             ProcessOptions options;
             options.executable = probe::narrow(executable.wstring());
-            options.workingDirectory = probe::narrow(executable.parent_path().wstring());
-            options.createNewConsole = true;
+            options.arguments = arguments;
+            options.workingDirectory = probe::narrow(
+                (workingDirectory.empty() ? executable.parent_path() : workingDirectory).wstring());
+            // "Console" programs get their own console; a "Windows" subsystem
+            // binary is a GUI process that must not flash a console window.
+            options.createNewConsole = subsystem != "Windows";
             options.hideWindow = false;
             options.captureStdout = false;
             options.captureStderr = false;
             options.inheritParentEnvironment = true;
             options.timeoutMs = 0;
+            // v1.4.0 (BUILD-R9-01): additional run environment ("KEY=VALUE").
+            for (const std::string& entry : environmentVars) {
+                const std::size_t equals = entry.find('=');
+                if (equals == std::string::npos || equals == 0) continue;
+                std::string key = entry.substr(0, equals);
+                if (key.find('\0') != std::string::npos || key.find('=') != std::string::npos) {
+                    continue;
+                }
+                options.environment.emplace_back(std::move(key), entry.substr(equals + 1));
+            }
             ProcessOutputCallback noOutput;
             ProcessExitCallback onProcessExit = [state](const ProcessResult& result) {
                 if (state->delivered.exchange(true)) {
@@ -321,6 +367,28 @@ struct BuildManager::Impl {
                 retiredRuns.push_back(std::move(runJob));
             }
             runJob = std::move(job);
+        }
+
+        // v1.4.0 (BUILD-R9-01 / RAC-67): honours the preset's run arguments,
+        // environment, working directory and subsystem (Console/Windows).
+        void runBuiltArtifact(const CompilePlan& plan, const BuildTarget& target) {
+            std::vector<std::string> arguments;
+            std::vector<std::string> environment;
+            fs::path workingDirectory;
+            std::string subsystem = "Console";
+            if (target.hasPreset) {
+                arguments = target.preset.runArguments;
+                environment = target.preset.runEnvVars;
+                subsystem = target.preset.subsystem;
+                if (!target.preset.runWorkingDir.empty()) {
+                    const fs::path configured = probe::widen(target.preset.runWorkingDir);
+                    workingDirectory = configured.is_relative()
+                                           ? plan.outputFile.parent_path() / configured
+                                           : configured;
+                }
+            }
+            runExecutableAsync(plan.outputFile, arguments, environment, workingDirectory,
+                               subsystem, nullptr, nullptr);
         }
     };
     std::shared_ptr<Core> core;
@@ -422,10 +490,7 @@ bool BuildManager::needsRebuild(const BuildTarget& target) const {
         }
         toolchain = *selected;
     }
-    const fs::path outputDirectory = core->paths.buildCacheDir / probe::widen(toolchain.id);
-    const CompilePlan plan = CompilerFlagPolicy::singleFileCompile(
-        toolchain, target.sourceFile, outputDirectory, target.debugBuild, target.extraFlags,
-        core->cpuCount);
+    const CompilePlan plan = core->makePlan(toolchain, target);
     if (plan.executable.empty() || !probe::isRegularExecutable(plan.outputFile)) {
         return true;
     }
@@ -433,14 +498,14 @@ bool BuildManager::needsRebuild(const BuildTarget& target) const {
     if (!sidecar.has_value()) {
         return true;
     }
+    // 1. Source unchanged (size + last-write FILETIME).
     const auto sizeIt = sidecar->find("size");
     const auto mtimeIt = sidecar->find("mtime");
     if (sizeIt == sidecar->end() || mtimeIt == sidecar->end() || !sizeIt->is_number_unsigned() ||
         !mtimeIt->is_number_unsigned()) {
         return true;
     }
-    QuickStat sourceStat;
-    sourceStat = quickStat(target.sourceFile);
+    const QuickStat sourceStat = quickStat(target.sourceFile);
     if (!sourceStat.exists) {
         return true;
     }
@@ -448,16 +513,55 @@ bool BuildManager::needsRebuild(const BuildTarget& target) const {
         sourceStat.mtime != mtimeIt->get<std::uint64_t>()) {
         return true;
     }
-    const std::string expectedDebug = (target.debugBuild ? "1" : "0");
+    // 2. The exact compiler argument vector must match. This replaces the
+    //    v1.3.0 "debug bool only" check that let A -> B -> A reuse A's cache
+    //    entry while the executable on disk was B's.
     const auto argumentsIt = sidecar->find("arguments");
     if (argumentsIt == sidecar->end() || !argumentsIt->is_array()) {
         return true;
     }
-    std::string recordedDebug;
-    if (const auto it = sidecar->find("debug"); it != sidecar->end() && it->is_boolean()) {
-        recordedDebug = it->get<bool>() ? "1" : "0";
+    const nlohmann::json expectedArguments = plan.arguments;
+    if (*argumentsIt != expectedArguments) {
+        return true;
     }
-    return recordedDebug != expectedDebug;
+    // 3. Preset fingerprints must match verbatim (covers output dir/name,
+    //    run-affecting fields and every structured preset attribute).
+    if (!plan.presetFingerprint.empty()) {
+        const auto fingerprintIt = sidecar->find("presetFingerprint");
+        if (fingerprintIt == sidecar->end() || !fingerprintIt->is_string() ||
+            fingerprintIt->get<std::string>() != plan.presetFingerprint) {
+            return true;
+        }
+    }
+    // 4. The executable on disk must still be the artifact this preset produced
+    //    (a different preset may share the output name and overwrite it).
+    const auto executableIt = sidecar->find("executable");
+    if (executableIt != sidecar->end() && executableIt->is_string() &&
+        executableIt->get<std::string>() != probe::narrow(plan.outputFile.wstring())) {
+        return true;
+    }
+    const auto executableSizeIt = sidecar->find("executableSize");
+    const auto executableMtimeIt = sidecar->find("executableMtime");
+    if (executableSizeIt != sidecar->end() && executableMtimeIt != sidecar->end() &&
+        executableSizeIt->is_number_unsigned() && executableMtimeIt->is_number_unsigned()) {
+        const QuickStat executableStat = quickStat(plan.outputFile);
+        if (!executableStat.exists || executableStat.size != executableSizeIt->get<std::uint64_t>() ||
+            executableStat.mtime != executableMtimeIt->get<std::uint64_t>()) {
+            return true;
+        }
+    }
+    // 5. Legacy debug-flag compatibility (old sidecars written before v1.4.0).
+    if (!target.hasPreset) {
+        const std::string expectedDebug = (target.debugBuild ? "1" : "0");
+        std::string recordedDebug;
+        if (const auto it = sidecar->find("debug"); it != sidecar->end() && it->is_boolean()) {
+            recordedDebug = it->get<bool>() ? "1" : "0";
+        }
+        if (!recordedDebug.empty() && recordedDebug != expectedDebug) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool BuildManager::startBuild(const BuildTarget& target, OutputListener onOutput,
@@ -524,16 +628,25 @@ bool BuildManager::startBuild(const BuildTarget& target, OutputListener onOutput
         toolchain = *selected;
     }
     const fs::path outputDirectory = core->paths.buildCacheDir / probe::widen(toolchain.id);
+    const CompilePlan plan = core->makePlan(toolchain, target);
+    // Preset output directories may point outside the toolchain cache (custom
+    // outputDirectory); create both parents before launching the compiler.
     std::string directoryError;
-    if (!ensureDirectory(outputDirectory, &directoryError)) {
+    const fs::path outputParent = plan.outputFile.parent_path();
+    if (!outputParent.empty() && !ensureDirectory(outputParent, &directoryError)) {
         if (error != nullptr) {
             *error = "创建构建缓存目录失败: " + directoryError;
         }
         return false;
     }
-    const CompilePlan plan = CompilerFlagPolicy::singleFileCompile(
-        toolchain, target.sourceFile, outputDirectory, target.debugBuild, target.extraFlags,
-        core->cpuCount);
+    const fs::path objectParent = plan.objectFile.parent_path();
+    if (!objectParent.empty() && objectParent != outputParent &&
+        !ensureDirectory(objectParent, &directoryError)) {
+        if (error != nullptr) {
+            *error = "创建构建缓存目录失败: " + directoryError;
+        }
+        return false;
+    }
     if (plan.executable.empty()) {
         if (error != nullptr) {
             *error = "编译器路径不可用: " + std::string(ToString(toolchain.kind));
@@ -568,7 +681,7 @@ bool BuildManager::startBuild(const BuildTarget& target, OutputListener onOutput
                 .count());
         session->finalize(true, false, false, 0, duration, plan.outputFile, std::string());
         if (target.runAfterBuild) {
-            core->runExecutableAsync(plan.outputFile, nullptr, nullptr);
+            core->runBuiltArtifact(plan, target);
         }
         return true;
     }
@@ -627,7 +740,7 @@ bool BuildManager::startBuild(const BuildTarget& target, OutputListener onOutput
             session->finalize(ok, outcome.cancelled || outcome.timedOut, outcome.timedOut,
                               outcome.exitCode, duration, plan.outputFile, outcome.error);
             if (ok && target.runAfterBuild) {
-                core->runExecutableAsync(plan.outputFile, nullptr, nullptr);
+                core->runBuiltArtifact(plan, target);
             }
         };
     std::string startError;
@@ -643,6 +756,16 @@ bool BuildManager::startBuild(const BuildTarget& target, OutputListener onOutput
 
 bool BuildManager::runExecutable(const std::filesystem::path& executable, RunExitListener onExit,
                                  std::string* error) {
+    return runExecutableWithOptions(executable, {}, {}, std::filesystem::path(), "Console",
+                                    std::move(onExit), error);
+}
+
+bool BuildManager::runExecutableWithOptions(const std::filesystem::path& executable,
+                                            const std::vector<std::string>& arguments,
+                                            const std::vector<std::string>& environmentVars,
+                                            const std::filesystem::path& workingDirectory,
+                                            const std::string& subsystem, RunExitListener onExit,
+                                            std::string* error) {
     const std::shared_ptr<Impl::Core> core = impl_->core;
     if (core->pool == nullptr) {
         if (error != nullptr) {
@@ -651,7 +774,8 @@ bool BuildManager::runExecutable(const std::filesystem::path& executable, RunExi
         return false;
     }
     std::string runError;
-    core->runExecutableAsync(executable, std::move(onExit), &runError);
+    core->runExecutableAsync(executable, arguments, environmentVars, workingDirectory, subsystem,
+                             std::move(onExit), &runError);
     if (!runError.empty()) {
         if (error != nullptr) {
             *error = runError;
@@ -659,6 +783,18 @@ bool BuildManager::runExecutable(const std::filesystem::path& executable, RunExi
         return false;
     }
     return true;
+}
+
+BuildTarget BuildManager::makePresetTarget(const std::filesystem::path& sourceFile,
+                                           const BuildPreset& preset, bool runAfterBuild) {
+    BuildTarget target;
+    target.sourceFile = sourceFile;
+    target.toolchainId = preset.toolchainId;
+    target.debugBuild = preset.debugSymbols;
+    target.runAfterBuild = runAfterBuild;
+    target.hasPreset = true;
+    target.preset = preset;
+    return target;
 }
 
 void BuildManager::cancel() {

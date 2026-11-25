@@ -12,6 +12,7 @@
 #include <string>
 
 #include "core/Encoding.hpp"
+#include "security/PathSanitizer.hpp"
 
 namespace npide::app {
 namespace {
@@ -141,6 +142,17 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.openShortcuts = true;
             continue;
         }
+        if (argument == "--fold-line") {
+            // v1.4.0 (RAC-61): screenshot aid - fold this 1-based line at startup.
+            if (hasNext) {
+                int line = 0;
+                if (ParsePositiveInt(arguments[i + 1], &line)) {
+                    options.foldLine = line;
+                    ++i;
+                }
+            }
+            continue;
+        }
         if (argument == "--open-menu") {
             if (hasNext) {
                 int menuIndex = 0;
@@ -176,6 +188,40 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
         }
         if (argument == "--benchmark") {
             options.benchmarkMode = true;
+            continue;
+        }
+        // v1.4.0 (SR-22 / ACP-R9-01): headless ACP server (mode B).
+        if (argument == "--acp-server") {
+            options.acpServer = true;
+            continue;
+        }
+        if (argument == "--acp-workspace") {
+            if (!hasNext) {
+                options.error = "参数 --acp-workspace 缺少工作区目录";
+                return options;
+            }
+            const std::string workspaceText = arguments[++i];
+            const npide::PathValidation validation =
+                npide::PathSanitizer::validateOpenPath(workspaceText);
+            if (!validation.valid) {
+                options.error = "无效的 --acp-workspace 目录: " + validation.reason;
+                return options;
+            }
+            options.acpWorkspace = std::filesystem::path(Utf8ToWide(validation.normalized));
+            continue;
+        }
+        if (argument == "--acp-print-caps") {
+            options.acpPrintCaps = true;
+            options.acpServer = true;  // headless: never open a window
+            continue;
+        }
+        // v1.4.0 screenshot aids: open a feature panel right after startup.
+        if (argument == "--open-agent-panel") {
+            options.openAgentPanel = true;
+            continue;
+        }
+        if (argument == "--open-lsp-panel") {
+            options.openLspPanel = true;
             continue;
         }
         if (argument == "--ime-self-test") {
@@ -256,6 +302,11 @@ std::string CommandLine::usage() {
         "      --open-shortcuts  启动后打开交互式键盘快捷方式映射（调试/截图）\n"
         "      --smoke [毫秒]    冒烟自检：创建窗口渲染若干帧后自动退出（默认 1500）\n"
         "      --benchmark       无交互基准：测量启动到首帧耗时与工作集后打印并退出\n"
+        "      --acp-server      无头 ACP 被调用模式：stdin/stdout 上提供 NDJSON 工作区能力\n"
+        "      --acp-workspace <目录>  配合 --acp-server 指定受信工作区根目录\n"
+        "      --acp-print-caps  --acp-server 能力清单（单行 NDJSON 输出后退出，自检用）\n"
+        "      --open-agent-panel  启动后自动打开 ACP Agent 助手面板（调试/截图）\n"
+        "      --open-lsp-panel    启动后自动打开 LSP 状态诊断面板（调试/截图）\n"
         "  -h, --help            显示本帮助\n"
         "  -v, --version         显示版本信息（弹窗）\n"
         "      --print-version   把版本信息写到 stdout 后退出（脚本友好）\n"

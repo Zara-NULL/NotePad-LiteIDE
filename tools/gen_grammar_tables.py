@@ -100,15 +100,18 @@ def main(argv: list[str]) -> int:
     flag_symbol = f"npide_language_{identifier}_patched"
 
     names = [table["name"] for table in tables]
+    # v1.4.0 (SR-19): the dumper lays every table on a 16-byte boundary inside the
+    # inflated block; use its offsets verbatim so the patched pointers stay aligned.
     offsets: dict[str, int] = {}
-    cursor = 0
     for table in tables:
-        offsets[table["name"]] = cursor
-        cursor += int(table["bytes"])
-    if cursor != payload_bytes:
-        raise SystemExit(
-            f"manifest payload mismatch: tables sum to {cursor}, payload has {payload_bytes}"
-        )
+        offset = int(table["offset"])
+        if offset % 16 != 0:
+            raise SystemExit(
+                f"table {table['name']!r} manifest offset {offset} is not 16-byte aligned"
+            )
+        if offset + int(table["bytes"]) > payload_bytes:
+            raise SystemExit(f"table {table['name']!r} runs past the payload")
+        offsets[table["name"]] = offset
 
     # 1) Remove the dumped table definitions (the payload lives in the binary now).
     remove: dict[int, int] = {}
@@ -184,13 +187,17 @@ def main(argv: list[str]) -> int:
         for field, offset in patches
     ]
     tail = f"""
-/* ====================== v1.3.0 (SR-17 / SIZE-R8-01) ======================
+/* ====================== v1.4.0 (SR-19 / CORE-R9-02) ======================
  * The large constant tables live in the compressed payload embedded in this
  * executable. On first use of this grammar the payload is inflated into one heap
  * block and a private copy of the TSLanguage struct is patched to point at it.
- * The bytes are identical to the build-time dump, so parsing behaviour is
- * unchanged (zero functional loss), and the heap block is only allocated when the
- * language is actually used.
+ *
+ * Concurrency contract (v1.4.0): the patch step runs as the runtime's *prepare
+ * callback* inside its single-owner critical section, before the load state is
+ * published as READY. Every other thread blocks inside npide_grammar_load_tables
+ * until READY and then observes a fully patched language. A decompression failure
+ * returns NULL (fail-closed) instead of an all-zero template language that would
+ * crash the first parse.
  * ======================================================================== */
 #include <string.h>
 
@@ -202,30 +209,23 @@ extern const unsigned long {blob_symbol}_size;
 static volatile long {state_symbol} = 0;
 static void *{block_symbol} = NULL;
 static TSLanguage {live_symbol};
-static volatile long {flag_symbol} = 0;
 
 static void npide_set_field_pointer(void *field, const void *value) {{
     /* Every patched field is an object pointer of the same size as void*. */
     memcpy(field, &value, sizeof(value));
 }}
 
-static void {apply_symbol}(void *block) {{
+static void {apply_symbol}(void *block, void *context) {{
+    (void)context;
     {live_symbol} = *{template_symbol}();
     {chr(10).join(patch_lines) if patch_lines else "    (void)block;"}
 }}
 
 TS_PUBLIC const TSLanguage *tree_sitter_{language_fn}(void) {{
-    void *block = {block_symbol};
-    if (block == NULL) {{
-        block = npide_grammar_load_tables({blob_symbol}, (size_t){blob_symbol}_size,
-                                          (size_t){payload_bytes}, &{block_symbol},
-                                          &{state_symbol});
-    }}
-    if (block == NULL) return {template_symbol}();  /* fail-closed: never crash the caller */
-    if ({flag_symbol} == 0) {{
-        {apply_symbol}(block);
-        {flag_symbol} = 1;
-    }}
+    void *block = npide_grammar_load_tables({blob_symbol}, (size_t){blob_symbol}_size,
+                                            (size_t){payload_bytes}, &{block_symbol},
+                                            &{state_symbol}, {apply_symbol}, NULL);
+    if (block == NULL) return NULL;  /* fail-closed: caller reports the grammar unavailable */
     return &{live_symbol};
 }}
 """

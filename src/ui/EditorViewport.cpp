@@ -21,6 +21,7 @@
 #include "intelligence/CompletionEngine.hpp"
 #include "intelligence/DocumentAnalyzer.hpp"
 #include "intelligence/Types.hpp"
+#include "intelligence/WorkspaceSymbolIndex.hpp"
 #include "platform/ImeBridge.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
@@ -221,8 +222,16 @@ SignatureScan ScanSignatureContext(std::string_view text, Size caretOffset) {
     struct OpenFrame {
         Size offset = 0;
         Size commas = 0;
+        // v1.4.0 T4.7 (HL-R9-01 / BR-78): brace / bracket nesting that was open
+        // when this '(' was pushed. A ',' only advances the parameter count at the
+        // frame's own nesting level, so `foo({1, 2}, x)` and `foo(a[i, j], x)`
+        // stay on parameter 0/1 instead of counting the inner separators.
+        int braceBase = 0;
+        int bracketBase = 0;
     };
     std::vector<OpenFrame> stack;
+    int braceDepth = 0;
+    int bracketDepth = 0;
     bool inString = false;
     char quote = 0;
     bool inLineComment = false;
@@ -265,15 +274,34 @@ SignatureScan ScanSignatureContext(std::string_view text, Size caretOffset) {
             quote = ch;
             continue;
         }
+        if (ch == '{') {
+            ++braceDepth;
+            continue;
+        }
+        if (ch == '}') {
+            if (braceDepth > 0) --braceDepth;
+            continue;
+        }
+        if (ch == '[') {
+            ++bracketDepth;
+            continue;
+        }
+        if (ch == ']') {
+            if (bracketDepth > 0) --bracketDepth;
+            continue;
+        }
         if (ch == '(') {
-            stack.push_back(OpenFrame{i, 0});
+            stack.push_back(OpenFrame{i, 0, braceDepth, bracketDepth});
             continue;
         }
         if (ch == ')') {
             if (!stack.empty()) stack.pop_back();
             continue;
         }
-        if (ch == ',' && !stack.empty()) ++stack.back().commas;
+        if (ch == ',' && !stack.empty() && braceDepth == stack.back().braceBase &&
+            bracketDepth == stack.back().bracketBase) {
+            ++stack.back().commas;
+        }
     }
     if (stack.empty()) return result;
     const OpenFrame frame = stack.back();
@@ -631,7 +659,7 @@ float EditorViewport::textAreaWidth() const { return std::max(40.0f, textAreaWid
 float EditorViewport::maxContentWidth() {
     if (settings_.wordWrap) return textAreaWidth();
     float widest = textAreaWidth();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     for (int i = 0; i < count; ++i) {
         const Size line = docLineForDisplayLine(static_cast<Size>(std::max(0, first + i)));
@@ -750,14 +778,21 @@ Size EditorViewport::columnAtX(Size line, float x) {
     return Utf16ColumnToUtf8Column(text, std::min(utf16, Utf16Length(text)));
 }
 
-int EditorViewport::visibleFirstLine() const {
+int EditorViewport::visibleFirstVisualLine() const {
     if (lineHeight_ <= 0.0f) return 0;
     const float relative = std::max(0.0f, scrollY_ - kTextPaddingTop);
     const int visual = static_cast<int>(std::floor(relative / lineHeight_));
-    Size segment = 0;
-    const Size line = logicalLineForVisual(static_cast<Size>(std::max(0, visual)), &segment);
-    return static_cast<int>(line);
+    const int total = static_cast<int>(totalDisplayLineCount());
+    return std::clamp(visual, 0, std::max(0, total - 1));
 }
+
+int EditorViewport::visibleFirstDocLine() const {
+    if (document_ == nullptr) return 0;
+    const int visual = visibleFirstVisualLine();
+    return static_cast<int>(docLineForDisplayLine(static_cast<Size>(std::max(0, visual))));
+}
+
+int EditorViewport::visibleFirstLine() const { return visibleFirstDocLine(); }
 
 int EditorViewport::visibleLineCount() const {
     if (lineHeight_ <= 0.0f) return 1;
@@ -792,7 +827,7 @@ void EditorViewport::paint(D2DContext& ctx) {
     }
 
     if (analyzer_ != nullptr) {
-        const int first = visibleFirstLine();
+        const int first = visibleFirstVisualLine();
         // v1.3.0 T2.1: the analyzer viewport is expressed in document lines while
         // screen rows skip folded bodies.
         const Size firstDoc = docLineForDisplayLine(static_cast<Size>(std::max(0, first)));
@@ -855,7 +890,7 @@ void EditorViewport::drawGutter(D2DContext& ctx) {
     ctx.pushClip(gutter);
     ensureFoldLayout();
     const Size currentLine = caret_.position.line;
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     for (int i = 0; i < count; ++i) {
         const Size visual = static_cast<Size>(first + i);
@@ -914,7 +949,7 @@ void EditorViewport::drawSelection(D2DContext& ctx) {
     const Theme& theme = context_.theme->theme();
     const Range selection = caret_.range();
     ensureFoldLayout();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const D2D1_COLOR_F color = focused_ ? theme.code.selectionBackground
                                         : theme.code.selectionInactiveBackground;
@@ -969,7 +1004,7 @@ void EditorViewport::drawSearchHighlights(D2DContext& ctx) {
     if (searchMatches_.empty()) return;
     const Theme& theme = context_.theme->theme();
     ensureFoldLayout();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const Size firstLine = static_cast<Size>(std::max(0, first));
     const Size lastLine = firstLine + static_cast<Size>(count);
@@ -996,7 +1031,7 @@ void EditorViewport::drawIndentGuides(D2DContext& ctx) {
     if (!settings_.showIndentGuides) return;
     const Theme& theme = context_.theme->theme();
     ensureFoldLayout();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const float baseX = bounds_.left + gutterWidth_ - scrollX_;
     for (int i = 0; i < count; ++i) {
@@ -1031,7 +1066,7 @@ void EditorViewport::drawIndentGuides(D2DContext& ctx) {
 void EditorViewport::drawTextLines(D2DContext& ctx) {
     const Theme& theme = context_.theme->theme();
     const auto* analysis = analyzer_ != nullptr ? &analyzer_->lastResult() : nullptr;
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const float baseX = bounds_.left + gutterWidth_ - scrollX_;
     Size lastLogical = static_cast<Size>(-1);
@@ -1146,8 +1181,8 @@ void EditorViewport::drawBracketMatch(D2DContext& ctx) {
         const Position position = document_->buffer().positionAt(offset);
         const Size display = displayLineForDocLine(position.line);
         if (display == static_cast<Size>(-1)) return;
-        if (display < static_cast<Size>(std::max(0, visibleFirstLine())) ||
-            display > static_cast<Size>(visibleFirstLine() + visibleLineCount() + 1)) {
+        if (display < static_cast<Size>(std::max(0, visibleFirstVisualLine())) ||
+            display > static_cast<Size>(visibleFirstVisualLine() + visibleLineCount() + 1)) {
             return;
         }
         const float x = bounds_.left + gutterWidth_ - scrollX_ +
@@ -1174,7 +1209,7 @@ void EditorViewport::drawBracketMatch(D2DContext& ctx) {
 void EditorViewport::drawSquiggles(D2DContext& ctx) {
     const Theme& theme = context_.theme->theme();
     ensureFoldLayout();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const Size firstDisplay = static_cast<Size>(std::max(0, first));
     const Size lastDisplay = firstDisplay + static_cast<Size>(count);
@@ -1376,7 +1411,7 @@ void EditorViewport::drawFoldChips(D2DContext& ctx) {
     ensureFoldLayout();
     if (!foldLayout_.active) return;
     const Theme& theme = context_.theme->theme();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const float baseX = bounds_.left + gutterWidth_ - scrollX_;
     for (int i = 0; i < count; ++i) {
@@ -1562,7 +1597,12 @@ void EditorViewport::refreshSymbolHighlights() {
     // Keep the debounced scan bounded: huge buffers fall back to the old
     // "no same-symbol highlight" behaviour instead of stalling the UI thread.
     if (document_->length() > 8u * 1024u * 1024u) return;
-    const std::string text = document_->buffer().text();
+    // v1.4.0 T4.7 (HL-R9-01 / BR-78): the raw text scan marked every same-named
+    // word inside comments and string literals as a reference. Blank them out
+    // first (same byte length / line breaks preserved through the shared
+    // language-aware lexer) so only real code tokens can become occurrences.
+    const std::string rawText = document_->buffer().text();
+    const std::string text = BlankCommentsAndStrings(rawText, document_->language());
     const Size wordLength = word.size();
     Size lineStart = 0;
     Size line = 0;
@@ -1667,6 +1707,107 @@ bool EditorViewport::dismissTransientOverlays() {
 
 void EditorViewport::endSnippetSession() { snippet_ = SnippetSession{}; }
 
+// v1.4.0 T4.7 (HL-R9-01 / BR-78): map every live placeholder boundary through one
+// buffer replacement ([offset, offset+removedLength) -> insertedLength bytes).
+// Applying it from the document-change listener keeps tabstops exact for typing,
+// Backspace / Delete, paste and undo / redo without per-path bookkeeping.
+void EditorViewport::syncSnippetSlotsForChange(const DocumentChange& change) {
+    if (!snippet_.active || document_ == nullptr) return;
+    // undo()/redo() report an opaque change (offset/length 0): the offsets are
+    // re-derived from the before/after text diff in syncSnippetSlotsAfterTextRestore.
+    if (change.removedLength == 0 && change.insertedLength == 0) return;
+    remapSnippetSlotsForChange(change.offset, change.removedLength, change.insertedLength);
+}
+
+void EditorViewport::remapSnippetSlotsForChange(Size editStartBase, Size removedLength,
+                                                Size insertedLength) {
+    if (!snippet_.active || snippet_.slots.empty() || document_ == nullptr) return;
+    const long long editStart = static_cast<long long>(editStartBase);
+    const long long removed = static_cast<long long>(removedLength);
+    const long long inserted = static_cast<long long>(insertedLength);
+    const long long editEnd = editStart + removed;
+    const long long delta = inserted - removed;
+    const long long limit = static_cast<long long>(document_->length());
+    const auto clampPos = [limit](long long value) {
+        return static_cast<Size>(std::clamp<long long>(value, 0, limit));
+    };
+    for (SnippetSlot& slot : snippet_.slots) {
+        const long long oldStart = static_cast<long long>(slot.start);
+        const long long oldEnd = static_cast<long long>(slot.end);
+        long long start;
+        if (oldStart <= editStart) {
+            start = oldStart;  // before the edit, or the insertion point itself
+        } else if (oldStart >= editEnd) {
+            start = oldStart + delta;  // after the replaced range: net shift
+        } else {
+            start = editStart;  // boundary fell inside the erased range
+        }
+        long long end;
+        if (oldEnd < editStart) {
+            end = oldEnd;
+        } else if (oldEnd >= editEnd) {
+            end = oldEnd + delta;
+        } else {
+            end = editStart + inserted;
+        }
+        if (end < start) end = start;
+        slot.start = clampPos(start);
+        slot.end = clampPos(end);
+    }
+    const long long finalCaret = static_cast<long long>(snippet_.finalCaret);
+    if (finalCaret < editStart) {
+        // unchanged
+    } else if (finalCaret >= editEnd) {
+        snippet_.finalCaret = clampPos(finalCaret + delta);
+    } else {
+        snippet_.finalCaret = clampPos(editStart + inserted);
+    }
+}
+
+// undo()/redo() replace the buffer contents through an opaque change record, so the
+// single replaced range is recovered with a common-prefix / common-suffix diff and
+// the placeholder offsets are mapped through it exactly like a normal edit.
+void EditorViewport::syncSnippetSlotsAfterTextRestore(const std::string& beforeText) {
+    if (!snippet_.active || document_ == nullptr) return;
+    const std::string afterText = document_->buffer().text();
+    constexpr Size kMaxSnippetSyncText = 16u * 1024u * 1024u;
+    if (beforeText.size() > kMaxSnippetSyncText || afterText.size() > kMaxSnippetSyncText) {
+        endSnippetSession();  // huge buffer: never run an O(n) diff on the UI thread
+        return;
+    }
+    Size prefix = 0;
+    const Size maxPrefix = std::min(beforeText.size(), afterText.size());
+    while (prefix < maxPrefix && beforeText[prefix] == afterText[prefix]) ++prefix;
+    Size suffix = 0;
+    while (suffix < maxPrefix - prefix &&
+           beforeText[beforeText.size() - 1 - suffix] == afterText[afterText.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    const Size removed = beforeText.size() - prefix - suffix;
+    const Size inserted = afterText.size() - prefix - suffix;
+    if (removed == 0 && inserted == 0) return;
+    remapSnippetSlotsForChange(prefix, removed, inserted);
+}
+
+// True when the pending deletion still overlaps one of the live placeholders, so
+// an in-place Backspace / Delete must shrink the slot instead of ending the
+// session (Tab has to keep reaching the following tabstops).
+bool EditorViewport::snippetEditStaysInSession(Size editStart, Size editEnd) const {
+    if (!snippet_.active) return false;
+    const Size lo = std::min(editStart, editEnd);
+    const Size hi = std::max(editStart, editEnd);
+    for (const SnippetSlot& slot : snippet_.slots) {
+        if (hi <= slot.start || lo >= slot.end) continue;
+        return true;
+    }
+    if (lo == hi) {
+        for (const SnippetSlot& slot : snippet_.slots) {
+            if (lo >= slot.start && lo <= slot.end) return true;
+        }
+    }
+    return false;
+}
+
 // ------------------------------------------------- v1.3.0 T2.1 code folding
 
 Size EditorViewport::snippetSlotStart(Size index) const {
@@ -1740,6 +1881,22 @@ void EditorViewport::setFoldRegions(std::vector<FoldRegion> regions) {
     for (const FoldRegion& region : regions) {
         if (region.endLine <= region.startLine) continue;  // 1-line "fold" is useless
         clean.push_back(region);
+    }
+    if (clean.empty()) {
+        // v1.4.0 T0.1 (CORE-R9-01 / BR-70): a fresh analysis that no longer reports
+        // any foldable construct must also drop the user's collapsed state.
+        // The v1.3.0 early return kept the old folded ranges alive forever, so
+        // deleting the last foldable block left a body permanently hidden.
+        if (!foldRegions_.empty() || !foldedRegions_.empty()) {
+            foldRegions_.clear();
+            foldedRegions_.clear();
+            foldChipRects_.clear();
+            foldLayoutDirty_ = true;
+            foldLayout_ = FoldLayout{};
+            clampScroll();
+            if (context_.onScrollChanged) context_.onScrollChanged();
+        }
+        return;
     }
     // Outer regions first for equal starts; dedupe afterwards.
     std::sort(clean.begin(), clean.end(), [](const FoldRegion& a, const FoldRegion& b) {
@@ -1911,14 +2068,17 @@ Size EditorViewport::docLineForDisplayLine(Size displayLine) const {
 
 void EditorViewport::syncFoldRegionsFromAnalysis() {
     if (analyzer_ == nullptr || document_ == nullptr) return;
-    const std::vector<FoldRegion>& folds = analyzer_->lastResult().folds;
-    if (folds.empty()) return;  // lazy/partial analysis output: keep what we have
-    setFoldRegions(folds);
+    // v1.4.0 T0.1 (CORE-R9-01 / BR-70): an empty analysis result is authoritative
+    // ("nothing foldable remains"), not a reason to keep stale collapsed regions.
+    // setFoldRegions() now clears both the foldable regions and the collapsed set
+    // when the new list is empty, so this path can never leak old fold state.
+    setFoldRegions(analyzer_->lastResult().folds);
 }
 
 void EditorViewport::compensateFoldsForChange(const DocumentChange& change) {
     if (document_ == nullptr) {
         foldedRegions_.clear();
+        lastKnownLineCount_ = 0;
         return;
     }
     const Size newCount = document_->lineCount();
@@ -1928,44 +2088,54 @@ void EditorViewport::compensateFoldsForChange(const DocumentChange& change) {
         const std::string snapshot = document_->buffer().text();
         const Size offset = std::min<Size>(change.offset, snapshot.size());
         const Size insertedEnd = std::min<Size>(offset + change.insertedLength, snapshot.size());
-        Size insertedLines = 0;
+        long long insertedLines = 0;
         for (Size i = offset; i < insertedEnd; ++i) {
             if (snapshot[i] == '\n') ++insertedLines;
         }
-        const long long removedLines = static_cast<long long>(insertedLines) - delta;
+        // removedLines is derived from the net line-count delta: the edit added
+        // `insertedLines` line breaks and removed `removedLines` of them.
+        const long long removedLines = std::max<long long>(0, insertedLines - delta);
         const Position editPos = document_->buffer().positionAt(offset);
         const long long editLine = static_cast<long long>(editPos.line);
         const bool editAtLineStart = editPos.column == 0;
+        // v1.4.0 T0.1 (CORE-R9-01 / BR-70): a delete+insert (e.g. replacing one
+        // selected line with three) must shift every fold below the change by the
+        // NET offset `delta = insertedLines - removedLines`. The v1.3.0 code
+        // branched on `removedLines > 0` first and dropped `+insertedLines`, so
+        // every fold below a multi-line replace drifted up by the insertion count.
+        //
+        // Old document-line L maps to:
+        //   L > last  -> L + delta   (everything below the changed range)
+        //   L < first -> L           (untouched prefix; `first` is the first line
+        //                             the change starts on / the first fully
+        //                             erased line for column>0 edits)
+        //   otherwise -> editLine    (erased line: collapse onto the edit line)
+        const long long first = editAtLineStart ? editLine : editLine + 1;
+        const long long last = editAtLineStart ? editLine + removedLines - 1
+                                               : editLine + removedLines;
+        const auto mapLine = [&](long long line) -> long long {
+            if (line > last) return line + delta;
+            if (line < first) return line;
+            return editLine;
+        };
+        // Last surviving line of the inserted block; a fold end that fell inside
+        // the erased range is re-anchored here instead of disappearing outright.
+        const long long lastInserted =
+            editAtLineStart ? editLine + insertedLines - 1 : editLine + insertedLines;
         std::map<Size, Size> moved;
         for (const auto& entry : foldedRegions_) {
-            long long start = static_cast<long long>(entry.first);
-            long long end = static_cast<long long>(entry.second);
-            if (removedLines > 0) {
-                const long long removeFirst = editLine;
-                const long long removeLast = removeFirst + removedLines - 1;
-                if (start > removeLast) {
-                    start -= removedLines;
-                    end -= removedLines;
-                } else if (end >= removeFirst) {
-                    if (start >= removeFirst) start = removeFirst;
-                    const long long overlap = std::min<long long>(
-                        removedLines, std::max<long long>(0, end - removeFirst + 1));
-                    end -= overlap;
-                }
-            } else if (delta > 0) {
-                const long long insertAt = editLine;
-                // Lines inserted before the start line (or exactly at column 0 of
-                // it) push the whole region down; an insertion inside keeps the
-                // start and only grows the body.
-                if (start > insertAt || (start == insertAt && editAtLineStart)) {
-                    start += delta;
-                    end += delta;
-                } else if (end >= insertAt) {
-                    end += delta;
-                }
+            const long long oldStart = static_cast<long long>(entry.first);
+            const long long oldEnd = static_cast<long long>(entry.second);
+            long long start = mapLine(oldStart);
+            long long end;
+            if (oldEnd < first) {
+                end = oldEnd;
+            } else if (oldEnd > last) {
+                end = oldEnd + delta;
+            } else {
+                end = std::max<long long>(start, lastInserted);
             }
             if (start < 0) start = 0;
-            if (end <= start) continue;
             if (newCount == 0 || start >= static_cast<long long>(newCount)) continue;
             end = std::min<long long>(end, static_cast<long long>(newCount) - 1);
             if (end <= start) continue;
@@ -2050,7 +2220,7 @@ void EditorViewport::drawSymbolOccurrences(D2DContext& ctx) {
     if (symbolOccurrences_.empty() || context_.theme == nullptr) return;
     const Theme& theme = context_.theme->theme();
     ensureFoldLayout();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const Size firstDisplay = static_cast<Size>(std::max(0, first));
     const Size lastDisplay = firstDisplay + static_cast<Size>(count);
@@ -2321,7 +2491,7 @@ void EditorViewport::drawCodeLens(D2DContext& ctx) {
     if (codeLens_.empty() || context_.theme == nullptr || !document_) return;
     const Theme& theme = context_.theme->theme();
     ensureFoldLayout();
-    const int first = visibleFirstLine();
+    const int first = visibleFirstVisualLine();
     const int count = visibleLineCount() + 2;
     const Size firstDisplay = static_cast<Size>(std::max(0, first));
     const Size lastDisplay = firstDisplay + static_cast<Size>(count);
@@ -2546,6 +2716,9 @@ void EditorViewport::onDocumentChanged(const DocumentChange& change) {
     // inserted / removed, then make sure the caret never sits in a hidden body.
     compensateFoldsForChange(change);
     sanitizeCaretOutOfFolds();
+    // v1.4.0 T4.7 (HL-R9-01 / BR-78): snippet tabstops follow the same change, so
+    // Backspace / Delete / paste / undo / redo can no longer corrupt them.
+    syncSnippetSlotsForChange(change);
     if (analyzer_ != nullptr) analyzer_->notifyChange(change);
     if (document_) {
         const Size count = std::max<Size>(1, document_->lineCount());
@@ -2595,23 +2768,31 @@ void EditorViewport::deleteSelection() {
 
 void EditorViewport::backspace() {
     if (!document_ || readOnly_) return;
-    if (snippet_.active) endSnippetSession();
     if (caret_.hasSelection()) {
+        // v1.4.0 T4.7 (HL-R9-01 / BR-78): an erase that stays inside a live
+        // placeholder shrinks it and keeps the snippet session alive so Tab can
+        // still reach the following tabstops (undo/redo/paste reuse the same
+        // listener-driven offset sync).
+        const Range range = caret_.range();
+        const Size start = document_->buffer().offsetAt(range.start);
+        const Size end = document_->buffer().offsetAt(range.end);
+        if (snippet_.active && !snippetEditStaysInSession(start, end)) endSnippetSession();
         deleteSelection();
         return;
     }
     const Size offset = caretOffset();
     if (offset == 0) return;
+    const std::string snapshot = document_->buffer().text();
+    const Size previous = Utf8PrevCodePoint(snapshot, offset);
+    if (snippet_.active && !snippetEditStaysInSession(previous, offset)) endSnippetSession();
     if (context_.autoFix != nullptr) {
-        const std::string snapshot = document_->buffer().text();
         const auto micro = context_.autoFix->onBackspace(snapshot, offset, document_->language());
         if (micro.has_value() && !micro->edits.empty()) {
             applyMicroEdit(micro->edits, micro->caretAfter, true);
             return;
         }
     }
-    const std::string snapshot = document_->buffer().text();
-    const Size start = Utf8PrevCodePoint(snapshot, offset);
+    const Size start = previous;
     Caret next = caret_;
     next.position = document_->buffer().positionAt(start);
     next.anchor = next.position;
@@ -2623,8 +2804,11 @@ void EditorViewport::backspace() {
 
 void EditorViewport::deleteForward() {
     if (!document_ || readOnly_) return;
-    if (snippet_.active) endSnippetSession();
     if (caret_.hasSelection()) {
+        const Range range = caret_.range();
+        const Size start = document_->buffer().offsetAt(range.start);
+        const Size end = document_->buffer().offsetAt(range.end);
+        if (snippet_.active && !snippetEditStaysInSession(start, end)) endSnippetSession();
         deleteSelection();
         return;
     }
@@ -2632,6 +2816,7 @@ void EditorViewport::deleteForward() {
     if (offset >= document_->length()) return;
     const std::string snapshot = document_->buffer().text();
     const Size end = Utf8NextCodePoint(snapshot, offset);
+    if (snippet_.active && !snippetEditStaysInSession(offset, end)) endSnippetSession();
     document_->eraseRange(offset, end - offset, true);
     resetCaretBlink();
     notifyEdited();
@@ -2730,6 +2915,9 @@ void EditorViewport::insertTextAtCaret(std::string_view text) {
 
 void EditorViewport::undo() {
     if (!document_) return;
+    // v1.4.0 T4.7 (HL-R9-01 / BR-78): DocumentChange for undo is opaque, so keep
+    // the pre-undo text to re-derive the replaced range for live snippet slots.
+    const std::string beforeText = snippet_.active ? document_->buffer().text() : std::string();
     if (!document_->undo()) return;
     lineLayouts_.clear();
     wrapMapDirty_ = true;
@@ -2739,6 +2927,7 @@ void EditorViewport::undo() {
     }
     if (analyzer_ != nullptr) analyzer_->notifyFullReload();
     if (analyzer_ != nullptr) analyzer_->setDocument(document_);
+    if (!beforeText.empty()) syncSnippetSlotsAfterTextRestore(beforeText);
     ensureCaretVisible();
     resetCaretBlink();
     onCaretMoved(true);
@@ -2747,6 +2936,7 @@ void EditorViewport::undo() {
 
 void EditorViewport::redo() {
     if (!document_) return;
+    const std::string beforeText = snippet_.active ? document_->buffer().text() : std::string();
     if (!document_->redo()) return;
     lineLayouts_.clear();
     wrapMapDirty_ = true;
@@ -2756,6 +2946,7 @@ void EditorViewport::redo() {
     }
     if (analyzer_ != nullptr) analyzer_->notifyFullReload();
     if (analyzer_ != nullptr) analyzer_->setDocument(document_);
+    if (!beforeText.empty()) syncSnippetSlotsAfterTextRestore(beforeText);
     ensureCaretVisible();
     resetCaretBlink();
     onCaretMoved(true);
@@ -3111,34 +3302,15 @@ bool EditorViewport::handleChar(wchar_t character) {
             std::string snippetUtf8;
             AppendUtf8(snippetUtf8, code);
             const Size removed = editEnd - editStart;
-            const long long delta = static_cast<long long>(snippetUtf8.size()) -
-                                    static_cast<long long>(removed);
             if (removed > 0) document_->eraseRange(editStart, removed, true);
             document_->insertText(editStart, snippetUtf8, true);
             const Size newEnd = std::min(editStart + snippetUtf8.size(), document_->length());
-            for (Size i = 0; i < snippet_.slots.size(); ++i) {
-                SnippetSlot& slot = snippet_.slots[i];
-                if (i == activeSlot) {
-                    if (removed > 0) {
-                        // The selection inside the placeholder was replaced.
-                        slot.start = editStart;
-                        slot.end = newEnd;
-                    } else {
-                        // Caret insertion: keep the slot anchor and grow the body.
-                        slot.end = static_cast<Size>(static_cast<long long>(slot.end) + delta);
-                    }
-                } else if (slot.start >= editEnd) {
-                    slot.start = static_cast<Size>(static_cast<long long>(slot.start) + delta);
-                    slot.end = static_cast<Size>(static_cast<long long>(slot.end) + delta);
-                } else if (slot.end > editStart) {
-                    slot.end = std::max(slot.start, static_cast<Size>(
-                                                        static_cast<long long>(slot.end) + delta));
-                }
-            }
-            if (snippet_.finalCaret >= editEnd) {
-                snippet_.finalCaret = static_cast<Size>(
-                    static_cast<long long>(snippet_.finalCaret) + delta);
-            }
+            // v1.4.0 T4.7 (HL-R9-01 / BR-78): the document-change listener runs
+            // syncSnippetSlotsForChange() for every replacement, so the active
+            // placeholder is already stretched and every later tabstop / $0
+            // shifted by the net edit delta. Only the caret / overlay callbacks
+            // stay here (the v1.3.0 code duplicated the offset bookkeeping, which
+            // would now double-apply the delta).
             Caret next = caret_;
             next.position = document_->buffer().positionAt(newEnd);
             next.anchor = next.position;
@@ -3178,6 +3350,10 @@ bool EditorViewport::handleChar(wchar_t character) {
             return true;
         }
         if (tedit::shouldSkipClosingChar(snapshot, offset, code)) {
+            // v1.4.0 T4.7 (HL-R9-01 / BR-78): typing over an auto-closed ')' is
+            // still a closing keystroke — the parameter signature card must close
+            // here instead of being left floating over the edited line.
+            if (code == U')') clearSignatureCard();
             Caret next = caret_;
             next.position.column += 1;
             next.anchor = next.position;
@@ -3251,6 +3427,26 @@ void EditorViewport::moveCaretHorizontal(int direction, bool select, bool byWord
     }
     Caret next = caret_;
     next.position = document_->buffer().positionAt(target);
+    // v1.4.0 T0.1 (CORE-R9-01 / BR-70): moving right off the end of a collapsed
+    // header must cross the hidden body instead of landing on a line that
+    // sanitizeCaretOutOfFolds() immediately snaps back to the header — the old
+    // behaviour made the caret dead-lock at the fold, so the arrow keys could
+    // never pass it. Land on the line after the collapsed region (document end:
+    // there is nothing visible to move onto, so stay put).
+    if (direction > 0) {
+        const Size lineCount = document_->lineCount();
+        for (const auto& entry : foldedRegions_) {
+            if (next.position.line > entry.first && next.position.line <= entry.second) {
+                const Size after = entry.second + 1;
+                if (after >= lineCount) {
+                    ensureCaretVisible();
+                    return;
+                }
+                next.position = Position{after, 0};
+                break;
+            }
+        }
+    }
     if (!select) next.anchor = next.position;
     setCaret(next);
     goalColumn_ = -1.0f;

@@ -251,3 +251,142 @@ TEST_CASE("TabBar setTabs reveals the active tab and clamps stale scroll",
     CHECK(bar.scrollOffsetForTest() == Catch::Approx(0.0f));
     CHECK(bar.tabAreaRightForTest() == Catch::Approx(bar.bounds().right).margin(0.01f));
 }
+
+// ---------------------------------------------------------------------------
+// v1.4.0 九次审查 UI-R9-02 / BR-76 / RAC-69 regression
+// ---------------------------------------------------------------------------
+
+TEST_CASE("TabBar setBounds recomputes overflow and clamps a stale scrollOffset",
+          "[ui][tabbar][overflow][v140]") {
+    TabBarFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    TabBar& bar = fixture.bar();
+    bar.setTabs(MakeTabs(25, 0));
+    REQUIRE(bar.overflowForTest());
+
+    // Scroll to the very end, then widen the strip: the v1.3.0 setBounds() only
+    // stored the rect, so the strip kept its old offset and painted an empty
+    // band on the right after a window resize.
+    for (int notch = 0; notch < 64 && bar.scrollOffsetForTest() < bar.maxScrollForTest();
+         ++notch) {
+        REQUIRE(bar.onMouseWheel(bar.bounds().center(), -1.0f));
+    }
+    REQUIRE(bar.scrollOffsetForTest() > 0.0f);
+    bar.setBounds(RectF::FromXYWH(0.0f, 0.0f, 4000.0f, kStripHeight));
+    CHECK_FALSE(bar.overflowForTest());
+    CHECK(bar.scrollOffsetForTest() == Catch::Approx(0.0f));
+    CHECK(bar.maxScrollForTest() == Catch::Approx(0.0f));
+    CHECK(bar.tabAreaRightForTest() == Catch::Approx(bar.bounds().right).margin(0.01f));
+    // The first tab is visible again (no right-hand hole).
+    CHECK(bar.tabRectForTest(0).left >= bar.bounds().left - 0.01f);
+
+    // Growing while still overflowing clamps to the *new* maxScroll().
+    bar.setBounds(RectF::FromXYWH(0.0f, 0.0f, 1200.0f, kStripHeight));
+    REQUIRE(bar.overflowForTest());
+    for (int notch = 0; notch < 64 && bar.scrollOffsetForTest() < bar.maxScrollForTest();
+         ++notch) {
+        REQUIRE(bar.onMouseWheel(bar.bounds().center(), -1.0f));
+    }
+    REQUIRE(bar.scrollOffsetForTest() ==
+            Catch::Approx(bar.maxScrollForTest()).margin(0.01f));
+    bar.setBounds(RectF::FromXYWH(0.0f, 0.0f, 1400.0f, kStripHeight));
+    REQUIRE(bar.overflowForTest());
+    CHECK(bar.scrollOffsetForTest() <= bar.maxScrollForTest() + 0.01f);
+    CHECK(bar.scrollOffsetForTest() ==
+          Catch::Approx(bar.maxScrollForTest()).margin(0.01f));
+    // Full paint pass still succeeds after the resizes.
+    bar.paint(fixture.context());
+}
+
+TEST_CASE("TabBar overflow right-hand band is fully interactive including the 2 DIP gap",
+          "[ui][tabbar][overflow][v140]") {
+    TabBarFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    TabBar& bar = fixture.bar();
+    bar.setTabs(MakeTabs(25, 0));
+    REQUIRE(bar.overflowForTest());
+    const RectF prev = bar.prevPageRectForTest();
+    const RectF next = bar.nextPageRectForTest();
+    const RectF allTabs = bar.allTabsDropdownRectForTest();
+    REQUIRE_FALSE(prev.empty());
+    REQUIRE_FALSE(next.empty());
+    REQUIRE_FALSE(allTabs.empty());
+
+    // The 2 DIP separator gap between ">" and "v" used to be a dead strip:
+    // WM_NCHITTEST treated it as HTCAPTION and a click there dragged the window.
+    const float gapLeft = next.right;
+    const float gapRight = allTabs.left;
+    REQUIRE(gapRight - gapLeft == Catch::Approx(2.0f).margin(0.01f));
+    const float centerY = bar.bounds().center().y;
+    CHECK(bar.isInteractive(PointF{gapLeft + 0.5f, centerY}));
+    CHECK(bar.isInteractive(PointF{(gapLeft + gapRight) * 0.5f, centerY}));
+    CHECK(bar.isInteractive(PointF{gapRight - 0.5f, centerY}));
+
+    // Every point of the fixed control band is interactive (no dead pixels at
+    // the strip edges either).
+    const float bandLeft = bar.tabAreaRightForTest();
+    const float bandRight = bar.bounds().right;
+    CHECK(bandLeft == Catch::Approx(bandRight - TabBar::kOverflowControlsWidth).margin(0.01f));
+    for (float x = bandLeft + 0.25f; x < bandRight; x += 1.0f) {
+        CHECK(bar.isInteractive(PointF{x, centerY}));
+    }
+    CHECK(bar.isInteractive(PointF{bandRight - 0.25f, centerY}));
+    // Points outside the strip are still not interactive.
+    CHECK_FALSE(bar.isInteractive(PointF{bandLeft, bar.bounds().top - 4.0f}));
+}
+
+TEST_CASE("TabBar clears residual hover when the pointer leaves the strip",
+          "[ui][tabbar][overflow][v140]") {
+    TabBarFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    TabBar& bar = fixture.bar();
+    bar.setTabs(MakeTabs(25, 0));
+    REQUIRE(bar.overflowForTest());
+    const RectF firstTab = bar.tabRectForTest(0);
+    REQUIRE(bar.onMouseMove(firstTab.center()));
+    CHECK(bar.hoveredIndex() == 0);
+
+    // The host keeps forwarding moves; a move below the strip must clear every
+    // hover flag instead of leaving the last tab/control lit.
+    CHECK(bar.onMouseMove(PointF{firstTab.center().x, bar.bounds().bottom + 40.0f}));
+    CHECK(bar.hoveredIndex() == -1);
+    CHECK_FALSE(bar.onMouseMove(PointF{firstTab.center().x, bar.bounds().bottom + 40.0f}));
+    // Same for the right-hand control band.
+    CHECK(bar.onMouseMove(bar.allTabsDropdownRectForTest().center()));
+    CHECK(bar.onMouseMove(PointF{-40.0f, bar.bounds().center().y}));
+    CHECK(bar.hoveredIndex() == -1);
+}
+
+TEST_CASE("TabBar vertical drag out of the strip reaches onDetachTab",
+          "[ui][tabbar][overflow][v140]") {
+    TabBarFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    TabBar& bar = fixture.bar();
+    bar.setTabs(MakeTabs(5, 0));
+    REQUIRE_FALSE(bar.overflowForTest());
+
+    int detachedIndex = -1;
+    TabBar::Delegate delegate;
+    delegate.onDetachTab = [&detachedIndex](int index, PointF) { detachedIndex = index; };
+    bar.setDelegate(std::move(delegate));
+
+    const RectF tab = bar.tabRectForTest(2);
+    REQUIRE(bar.onMouseDown(tab.center(), MouseButton::Left));
+    REQUIRE(bar.hasActiveDrag());
+    // Pull straight down out of the strip: the forwarded out-of-bounds move must
+    // accumulate dragMoved_ (v1.3.0 returned early because MainWindow only
+    // forwarded in-bounds moves, so a vertical detach could never trigger).
+    bar.onMouseMove(PointF{tab.center().x, bar.bounds().bottom + 6.0f});
+    bar.onMouseMove(PointF{tab.center().x, bar.bounds().bottom + 60.0f});
+    bar.onMouseUp(PointF{tab.center().x, bar.bounds().bottom + 60.0f}, MouseButton::Left);
+    CHECK(detachedIndex == 2);
+    CHECK_FALSE(bar.hasActiveDrag());
+}

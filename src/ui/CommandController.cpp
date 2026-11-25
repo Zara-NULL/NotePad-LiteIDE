@@ -98,6 +98,8 @@ constexpr CommandIdEntry kCommandIds[] = {
     {Command::ZoomReset, "editor.zoom_reset"},
     {Command::CycleTheme, "view.cycle_theme"},
     {Command::ToggleThemeMode, "view.toggle_theme_mode"},
+    // v1.4.0 (SR-22 / ACP-R9-01): AgentPanel toggle (ACP mode A dock).
+    {Command::ToggleAgentPanel, "view.toggle_agent_panel"},
     // Build / toolchain
     {Command::Build, "build.build"},
     {Command::BuildAndRun, "build.build_and_run"},
@@ -433,6 +435,9 @@ void CommandController::installDefaultShortcuts() {
     addShortcut(Command::ZoomOut, Chord(VK_OEM_MINUS, kCtrl, false), L"Ctrl+-");
     addShortcut(Command::ZoomOut, Chord(VK_OEM_MINUS, kCtrl, true), L"Ctrl+Shift+-");
     addShortcut(Command::ZoomReset, Chord('0', kCtrl, false), L"Ctrl+0");
+    // v1.4.0 (SR-22 / ACP-R9-01): Ctrl+Shift+A is free in the built-in table
+    // (Ctrl+Shift+N/S/W/Z/O/B/F/F5 are taken); the ACP dock is user-rebindable.
+    addShortcut(Command::ToggleAgentPanel, Chord('A', kCtrl, true), L"Ctrl+Shift+A");
     // Build
     addShortcut(Command::Build, Chord(VK_F7, false, false, false), L"F7");
     addShortcut(Command::BuildAndRun, Chord(VK_F5, false, false, false), L"F5");
@@ -497,8 +502,15 @@ const wchar_t* CommandController::DisplayName(Command command) {
         case Command::ZoomReset: return L"重置缩放";
         case Command::CycleTheme: return L"切换配色主题";
         case Command::ToggleThemeMode: return L"切换浅色/深色";
-        case Command::Build: return L"编译 (F7)";
-        case Command::BuildAndRun: return L"编译并运行 (F5)";
+        // v1.4.0 (SR-22): ACP dock. The accelerator is appended by the menu
+        // builder from shortcutText(); never hard-code a chord here.
+        case Command::ToggleAgentPanel: return L"Agent 助手面板";
+        // v1.4.0 (UI-R9-01 / BR-75): DisplayName is reused outside the menu bar
+        // (shortcut map rows, a11y names, tooltips). Hard-coding "(F7)"/"(F5)"
+        // there went stale as soon as the user rebound Build/BuildAndRun, so the
+        // shortcut text is now resolved dynamically through shortcutText().
+        case Command::Build: return L"编译";
+        case Command::BuildAndRun: return L"编译并运行";
         case Command::RunLastBuild: return L"运行上次编译结果";
         case Command::StopBuild: return L"停止编译";
         case Command::BuildDebugPreset: return L"Debug 预设";

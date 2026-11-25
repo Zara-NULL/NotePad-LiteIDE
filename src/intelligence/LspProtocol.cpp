@@ -244,22 +244,75 @@ std::string makeErrorResponse(int id, int code, std::string_view message) {
     return response.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+std::string makeResultForRequest(const Message& request, std::string_view resultJson) {
+    // Echo the exact id type: a server using `"id": "abc"` (or `"id": 0`) only
+    // matches a response whose id has the same JSON type and value.
+    json response = json::object();
+    response["jsonrpc"] = "2.0";
+    if (request.hasId) {
+        if (request.idIsString) {
+            response["id"] = request.stringId;
+        } else {
+            response["id"] = request.id;
+        }
+    } else {
+        response["id"] = nullptr;
+    }
+    const json result = json::parse(resultJson, nullptr, false);
+    response["result"] = result.is_discarded() ? json() : result;
+    return response.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+std::string makeErrorForRequest(const Message& request, int code, std::string_view message) {
+    json response = json::object();
+    response["jsonrpc"] = "2.0";
+    if (request.hasId) {
+        if (request.idIsString) {
+            response["id"] = request.stringId;
+        } else {
+            response["id"] = request.id;
+        }
+    } else {
+        response["id"] = nullptr;
+    }
+    json error = json::object();
+    error["code"] = code;
+    error["message"] = std::string(message);
+    response["error"] = std::move(error);
+    return response.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
 Message parseMessage(std::string_view jsonText) {
     Message message;
     message.raw = std::string(jsonText);
     const json parsed = json::parse(jsonText, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) return message;
-    if (parsed.contains("id") && parsed["id"].is_number_integer()) {
-        message.id = parsed["id"].get<int>();
+    // T2.1 / SR-20: `hasId` is the discriminator, never `id != 0`. JSON-RPC 2.0
+    // allows integer ids (including 0) and string ids; both must be recognised
+    // as ServerRequest and echoed back with the same JSON type.
+    const auto idIt = parsed.find("id");
+    if (idIt != parsed.end()) {
+        if (idIt->is_number_integer()) {
+            message.hasId = true;
+            message.id = idIt->get<int>();
+        } else if (idIt->is_number_unsigned()) {
+            message.hasId = true;
+            message.id = static_cast<int>(idIt->get<unsigned long long>());
+        } else if (idIt->is_string()) {
+            message.hasId = true;
+            message.idIsString = true;
+            message.stringId = idIt->get<std::string>();
+        } else if (idIt->is_number()) {
+            // JSON-RPC forbids fractional ids; treat them as an integer id.
+            message.hasId = true;
+            message.id = static_cast<int>(idIt->get<double>());
+        }
+        // `"id": null` is only legal on a Response (parse error): no request id.
     }
     if (parsed.contains("method") && parsed["method"].is_string()) {
         message.method = parsed["method"].get<std::string>();
         if (parsed.contains("params")) message.params = parsed["params"].dump();
-        if (message.id != 0) {
-            message.kind = MessageKind::ServerRequest;
-        } else {
-            message.kind = MessageKind::Notification;
-        }
+        message.kind = message.hasId ? MessageKind::ServerRequest : MessageKind::Notification;
         return message;
     }
     if (parsed.contains("error")) {

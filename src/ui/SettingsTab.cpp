@@ -47,6 +47,9 @@ enum Action : int {
     ActionBuildDebug = 500,
     ActionBuildRelease = 501,
     ActionMica = 502,
+    // v1.4.0 (BR-74 / T3.2): dynamic preset pills + "manage presets" button.
+    ActionPresetBase = 600,  // + active-preset list index
+    ActionManagePresets = 700,
 };
 
 enum SwitchField : int {
@@ -63,21 +66,6 @@ enum SwitchField : int {
 };
 
 std::wstring ToWide(std::string_view text) { return D2DContext::Utf8ToWideText(text); }
-
-// Monospace families offered by the font dropdown (FUNC-R6-09). A custom
-// configured family is remembered separately and appended as an extra entry.
-// v1.2.0 UI-R7-03: monospace-only list - the proportional UI face
-// "Microsoft YaHei UI" must never be offered as a *code* font.
-constexpr const char* kFontFamilies[] = {"Cascadia Mono",    "Consolas",      "Courier New",
-                                         "Cascadia Code",    "Lucida Console", "JetBrains Mono",
-                                         "Fira Code",        "Source Code Pro"};
-
-bool IsKnownFontFamily(const std::string& family) {
-    for (const char* known : kFontFamilies) {
-        if (family == known) return true;
-    }
-    return false;
-}
 
 // A single row helper: keeps drawing, hit recording and the y cursor in lockstep
 // so the 30 DIP paint/hit drift of v1.1.0 cannot come back.
@@ -102,9 +90,18 @@ void SettingsTab::initialize(FontManager* fonts, ThemeManager* theme, ImageAsset
 void SettingsTab::setSettings(const AppSettings& settings, std::string themeName) {
     settings_ = settings;
     themeName_ = std::move(themeName);
-    // v1.1.2 T2.3: keep a custom (non-listed) family so the dropdown can always
-    // cycle back to it instead of permanently overwriting the user choice.
-    if (!settings_.editor.fontFamily.empty() && !IsKnownFontFamily(settings_.editor.fontFamily)) {
+    // v1.4.0 (BR-74): the legacy pill state mirrors the structured active
+    // preset's debug-symbol switch (never the other way around).
+    if (const BuildPreset* active = settings_.activePreset(); active != nullptr) {
+        buildDebugPreset_ = active->debugSymbols;
+    }
+    // v1.1.2 T2.3 + v1.4.0 BR-77/T4.6: keep a custom (non-enumerated) family so
+    // the dropdown can always cycle back to it. The decision uses DirectWrite's
+    // installed-monospace enumeration instead of the removed hard-coded table,
+    // so picking a system font like "Sarasa Mono SC" no longer overwrites the
+    // hand-written custom memory.
+    if (!settings_.editor.fontFamily.empty() &&
+        !IsInstalledMonospaceFamily(settings_.editor.fontFamily)) {
         customFontFamily_ = settings_.editor.fontFamily;
     }
 }
@@ -165,6 +162,37 @@ bool SettingsTab::rowVisible(std::wstring_view label) const {
     return lowerLabel.find(lowerFilter) != std::wstring::npos;
 }
 
+bool SettingsTab::IsInstalledMonospaceFamily(const std::string& family) const {
+    // v1.4.0 (BR-77 / T4.6): DirectWrite is the single source of truth. Before
+    // initialize()/without a FontManager nothing is known, so treat the name as
+    // user-custom (it is only remembered, never applied to another field).
+    return fonts_ != nullptr && fonts_->isMonospaceFamilyInstalled(family);
+}
+
+int SettingsTab::presetPillActionForTest(int index) const { return ActionPresetBase + index; }
+
+int SettingsTab::managePresetsActionForTest() const { return ActionManagePresets; }
+
+int SettingsTab::activePresetIndex() const {
+    const std::string active = settings_.effectiveActivePresetId();
+    for (std::size_t index = 0; index < settings_.presets.size(); ++index) {
+        if (settings_.presets[index].id == active) return static_cast<int>(index);
+    }
+    return -1;
+}
+
+void SettingsTab::switchActivePreset(const std::string& presetId) {
+    const BuildPreset* preset = settings_.findPreset(presetId);
+    if (preset == nullptr) return;
+    // v1.4.0 (BUILD-R9-01): switching changes ONLY activePresetId; every stored
+    // preset detail stays byte-identical.
+    if (!settings_.setActivePreset(presetId)) return;
+    buildDebugPreset_ = preset->debugSymbols;
+    if (delegate_.onActivePresetChanged) delegate_.onActivePresetChanged(presetId);
+    if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(buildDebugPreset_);
+    notifyChanged();
+}
+
 std::vector<std::string> SettingsTab::FontFamilyChoices(const std::string& current) const {
     // v1.3.0 BR-57: the list is the DirectWrite-enumerated monospace collection
     // (recommended developer fonts first, then the remaining installed faces).
@@ -187,7 +215,9 @@ bool SettingsTab::hitRectForTest(int action, RectF* out) const {
 
 void SettingsTab::setFontFamily(const std::string& family) {
     if (family.empty() || family == settings_.editor.fontFamily) return;
-    if (!IsKnownFontFamily(family)) customFontFamily_ = family;
+    // v1.4.0 (BR-77): only a family DirectWrite does not enumerate as installed
+    // monospace is remembered as the user's hand-written custom family.
+    if (!IsInstalledMonospaceFamily(family)) customFontFamily_ = family;
     settings_.editor.fontFamily = family;
     notifyChanged();
 }
@@ -327,13 +357,35 @@ void SettingsTab::activate(int action) {
         notifyChanged();
         return;
     }
+    if (action >= ActionPresetBase && action < ActionPresetBase + 64) {
+        // v1.4.0 (BR-74): switch the structured active preset; the stored
+        // details of every preset are preserved verbatim.
+        const int index = action - ActionPresetBase;
+        if (index >= 0 && index < static_cast<int>(settings_.presets.size())) {
+            switchActivePreset(settings_.presets[static_cast<std::size_t>(index)].id);
+        }
+        return;
+    }
+    if (action == ActionManagePresets) {
+        if (delegate_.onRequestToolchainDialog) delegate_.onRequestToolchainDialog();
+        return;
+    }
     if (action == ActionBuildDebug) {
         // UI-R5-01: real preset switch through the host window (no fake op).
+        // v1.4.0 (BR-74): prefer the structured built-in "debug" preset.
+        if (settings_.findPreset("debug") != nullptr) {
+            switchActivePreset("debug");
+            return;
+        }
         buildDebugPreset_ = true;
         if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(true);
         return;
     }
     if (action == ActionBuildRelease) {
+        if (settings_.findPreset("release") != nullptr) {
+            switchActivePreset("release");
+            return;
+        }
         buildDebugPreset_ = false;
         if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(false);
         return;
@@ -391,6 +443,10 @@ void SettingsTab::layoutForTest(const RectF& area) {
     contentBottom_ = 0.0f;
     sliderRect_ = {};
     stepperRect_ = {};
+    // v1.4.0 (BR-77 / T4.6): the font dropdown anchor is recomputed (and then
+    // clipped to contentRect_) on every paint pass; a stale rectangle from the
+    // previous frame must never survive scrolling or page switches.
+    fontDropdownRect_ = {};
     addChromeHit(filterRect_, ActionFilter);
     addChromeHit(openConfigRect_, ActionOpenConfigJson);
     for (int i = 0; i < 4; ++i) addChromeHit(navItemRect(i), ActionNavBase + i);
@@ -569,7 +625,16 @@ void SettingsTab::drawEditor(D2DContext& context, const RectF& content) {
         const RectF rowRect = cursor.row(content, kRowHeight);
         const RectF dropdown =
             RectF::FromXYWH(content.left + 120.0f, cursor.y + 8.0f, 240.0f, kRowHeight - 12.0f);
-        fontDropdownRect_ = dropdown;
+        // v1.4.0 (BR-77 / T4.6): the host anchors its popup at this rectangle,
+        // so clip it to the scroll viewport. A half/fully scrolled-out row can
+        // never hand out an off-viewport anchor (and no stale rect survives a
+        // frame where the row is filtered away).
+        RectF clipped = dropdown;
+        clipped.left = std::max(clipped.left, contentRect_.left);
+        clipped.top = std::max(clipped.top, contentRect_.top);
+        clipped.right = std::min(clipped.right, contentRect_.right);
+        clipped.bottom = std::min(clipped.bottom, contentRect_.bottom);
+        fontDropdownRect_ = clipped.empty() ? RectF{} : clipped;
         context.drawText(fontLabel, fonts_->uiSmall(),
                          RectF::FromXYWH(content.left, cursor.y, 120.0f, kRowHeight),
                          theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -657,11 +722,89 @@ void SettingsTab::drawIntelligence(D2DContext& context, const RectF& content) {
 void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
     const Theme& theme = theme_->theme();
     RowCursor cursor{content.top - scrollOffset_};
+    // ---- v1.4.0 (BR-74 / T3.2): multi build-preset switcher ----------------
+    if (!settings_.presets.empty()) {
+        const bool presetVisible = filter_.empty() || rowVisible(L"构建预设");
+        if (presetVisible) {
+            const RectF section = cursor.row(content, 28.0f);
+            kit_.drawSectionHeader(context, section, L"构建预设");
+            recordContentRow(section);
+            cursor.advance(34.0f);
+            const RectF hintRow = cursor.row(content, 22.0f);
+            context.drawTextEllipsis(
+                "切换预设只改变当前选择；已保存的预设细节不会被覆写", fonts_->uiSmall(), hintRow,
+                theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            recordContentRow(hintRow);
+            cursor.advance(26.0f);
+            // Pills: up to four presets + "管理预设…" (opens ToolchainDialog).
+            const RectF pillRow = cursor.row(content, kRowHeight);
+            float pillX = content.left;
+            const int presetCount = static_cast<int>(settings_.presets.size());
+            const int maxPills = 4;
+            const std::string activeId = settings_.effectiveActivePresetId();
+            for (int index = 0; index < presetCount && index < maxPills; ++index) {
+                const BuildPreset& preset = settings_.presets[static_cast<std::size_t>(index)];
+                const std::wstring label = ToWide(preset.name);
+                const float pillWidth = std::clamp(
+                    fonts_->measureWidth(label, fonts_->uiSmall()) + 30.0f, 76.0f, 168.0f);
+                const RectF pill =
+                    RectF::FromXYWH(pillX, cursor.y + 7.0f, pillWidth, 30.0f);
+                const int action = ActionPresetBase + index;
+                kit_.drawPillButton(context, pill, label, preset.id == activeId,
+                                    hoverAction_ == action, focusAction_ == action);
+                addContentHit(pill, action);
+                pillX += pillWidth + 8.0f;
+            }
+            if (presetCount > maxPills) {
+                const RectF more = RectF::FromXYWH(pillX, cursor.y + 7.0f, 62.0f, 30.0f);
+                context.drawText("+" + std::to_string(presetCount - maxPills), fonts_->uiSmall(),
+                                 more, theme.panelMutedForeground,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+                pillX += 70.0f;
+            }
+            const RectF manage = RectF::FromXYWH(pillX, cursor.y + 7.0f, 96.0f, 30.0f);
+            kit_.drawPillButton(context, manage, L"管理预设…", false,
+                                hoverAction_ == ActionManagePresets,
+                                focusAction_ == ActionManagePresets);
+            addContentHit(manage, ActionManagePresets);
+            cursor.advance(48.0f);
+            (void)pillRow;
+            // Read-only summary of the active preset (all 17 structured fields).
+            if (const BuildPreset* active = settings_.activePreset(); active != nullptr) {
+                const auto infoRow = [&](const std::string& text) {
+                    const RectF row = cursor.row(content, 20.0f);
+                    context.drawTextEllipsis(text, fonts_->uiSmall(), row,
+                                             theme.panelMutedForeground,
+                                             DWRITE_TEXT_ALIGNMENT_LEADING,
+                                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    recordContentRow(row);
+                    cursor.advance(20.0f);
+                };
+                infoRow("C/C++ 标准: " + active->cStandard + " / " + active->cppStandard +
+                        "    优化: " + active->optimization + "    警告: " + active->warningLevel +
+                        "    调试符号: " + (active->debugSymbols ? "有" : "无"));
+                infoRow("宏: " + JoinFlagText(active->defines) + "    头目录: " +
+                        JoinFlagText(active->includeDirs));
+                infoRow("库目录: " + JoinFlagText(active->libraryDirs) + "    链接库: " +
+                        JoinFlagText(active->libraries));
+                infoRow("输出: " +
+                        (active->outputDirectory.empty() ? std::string("构建缓存") :
+                                                           active->outputDirectory) +
+                        "/" + (active->outputName.empty() ? std::string("自动命名") :
+                                                            active->outputName));
+                infoRow("运行参数: " + JoinFlagText(active->runArguments) + "    环境: " +
+                        JoinFlagText(active->runEnvVars) + "    子系统: " + active->subsystem);
+                cursor.advance(6.0f);
+            }
+        }
+    }
     const bool debugVisible = rowVisible(L"Debug 预设");
     const bool releaseVisible = rowVisible(L"Release 预设");
     if (debugVisible || releaseVisible) {
         const RectF section = cursor.row(content, 28.0f);
-        kit_.drawSectionHeader(context, section, L"构建预设");
+        kit_.drawSectionHeader(context, section, L"快捷切换（Debug / Release）");
         recordContentRow(section);
         cursor.advance(34.0f);
         const RectF hintRow = cursor.row(content, 24.0f);

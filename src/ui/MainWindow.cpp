@@ -2,6 +2,8 @@
 // Main window: lifecycle, custom Mica chrome, layout, painting and input route.
 #include "ui/MainWindow.hpp"
 
+#include "ui/AgentPanel.hpp"
+#include "ui/LspPanel.hpp"
 #include "ui/SettingsTab.hpp"
 #include "ui/ShortcutMapDialog.hpp"
 #include "ui/WelcomeView.hpp"
@@ -70,6 +72,8 @@ constexpr UINT_PTR kTimerIdleTrim = 7;
 constexpr UINT_PTR kTimerBenchmark = 8;
 constexpr UINT_PTR kTimerAnim = 9;
 constexpr UINT_PTR kTimerStatusPulse = 10;
+// v1.4.0 (RAC-61): one-shot screenshot aid that folds a line after analysis.
+constexpr UINT_PTR kTimerFoldShot = 14;
 
 constexpr float kTitleBarHeight = 40.0f;
 constexpr float kMenuBarHeight = 28.0f;
@@ -178,6 +182,7 @@ MainWindow::~MainWindow() {
         ::KillTimer(hwnd_, kTimerSymbolHighlight);
         ::KillTimer(hwnd_, kTimerIndexUpdate);
         ::KillTimer(hwnd_, kTimerSemanticTokens);
+        ::KillTimer(hwnd_, kTimerFoldShot);
         caretTimer_ = 0;
         draftTimer_ = 0;
         externalTimer_ = 0;
@@ -384,7 +389,20 @@ void MainWindow::initializeSubsystems() {
             commands_.execute(debug ? Command::BuildDebugPreset : Command::BuildReleasePreset);
         },
         [this](RectF anchor, const std::vector<std::string>& choices,
-               const std::string& current) { showFontFamilyMenu(anchor, choices, current); }});
+               const std::string& current) { showFontFamilyMenu(anchor, choices, current); },
+        // v1.4.0 (BR-74 / T3.2): the preset pill only moves activePresetId; the
+        // legacy mirror and the persisted settings must follow.
+        [this](const std::string& presetId) {
+            services_->settings.setActivePreset(presetId);
+            if (const BuildPreset* active = services_->settings.activePreset()) {
+                buildDebugPreset_ = active->id == "debug";
+                customBuildFlags_ = active->legacyFlagsText();
+            }
+            if (settingsTab_ != nullptr) settingsTab_->setBuildDebugPreset(buildDebugPreset_);
+            saveSettings();
+            relayoutAndPaint();
+        },
+        [this]() { openToolchainDialog(); }});
     settingsTab_->setBuildDebugPreset(buildDebugPreset_);
     // ---- components --------------------------------------------------------
     tabBar_.initialize(&fonts_, &theme_, &icons_);
@@ -692,7 +710,27 @@ void MainWindow::initializeSubsystems() {
             if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(flags);
         },
         [this](const std::string& flags) { customBuildFlags_ = flags; },
-        [this]() { relayoutAndPaint(); }});
+        [this]() { relayoutAndPaint(); },
+        // v1.4.0 (BR-74): structured presets are the source of truth; keep the
+        // legacy mirror in sync and persist atomically.
+        [this](const std::vector<BuildPreset>& presets, const std::string& activePresetId) {
+            services_->settings.presets = presets;
+            services_->settings.setActivePreset(activePresetId);
+            if (const BuildPreset* active = services_->settings.activePreset()) {
+                buildDebugPreset_ = active->id == "debug";
+                customBuildFlags_ = active->legacyFlagsText();
+            }
+            if (settingsTab_ != nullptr) {
+                settingsTab_->setSettings(
+                    services_->settings,
+                    services_->config != nullptr
+                        ? services_->config->getString("appearance.themeName", "")
+                        : std::string());
+                settingsTab_->setBuildDebugPreset(buildDebugPreset_);
+            }
+            saveSettings();
+            relayoutAndPaint();
+        }});
     // ---- editor viewport context ------------------------------------------
     EditorViewportContext editorContext;
     editorContext.d2d = &d2d_;
@@ -785,6 +823,16 @@ void MainWindow::initializeSubsystems() {
                 updateStatusBar();
             });
         });
+        // v1.4.0 (BR-73 / LSP-R9-03): per-language state changes refresh the status
+        // bar and an open diagnostics panel immediately. The callback can fire from
+        // a worker thread, so hop back to the UI queue.
+        services_->lsp->setStatusChangedCallback([this]() {
+            queueUiTask([this]() {
+                updateStatusBar();
+                if (lspPanel_ && lspPanel_->visible()) lspPanel_->refresh();
+                invalidateAll();
+            });
+        });
     }
     if (!services_->startupFallbackReason.empty()) {
         setTransientMessage("配置目录已降级: " + services_->startupFallbackReason);
@@ -796,9 +844,23 @@ void MainWindow::initializeSubsystems() {
         // Scripted/screenshot mode: open userdata/config.json once ready.
         queueUiTask([this]() { commands_.execute(Command::OpenSettings); });
     }
+    if (options_.openAgentPanel) {
+        queueUiTask([this]() { toggleAgentPanel(); });
+    }
+    if (options_.openLspPanel) {
+        queueUiTask([this]() { openLspStatusPanel(); });
+    }
     if (options_.openShortcuts) {
         // v1.3.0 BR-59: scripted/screenshot mode for the interactive shortcut map.
         queueUiTask([this]() { openShortcutMapDialog(); });
+    }
+    if (options_.foldLine > 0) {
+        // v1.4.0 (RAC-61): fold a document line for screenshot evidence.
+        const int foldLine = options_.foldLine;
+        queueUiTask([this, foldLine]() {
+            foldShotLine_ = foldLine;
+            ::SetTimer(hwnd_, kTimerFoldShot, 200, nullptr);
+        });
     }
     if (options_.debugOpenMenu >= 0) {
         const int menuIndex = options_.debugOpenMenu;
@@ -853,10 +915,18 @@ void MainWindow::shutdown() {
         ::KillTimer(hwnd_, kTimerSymbolHighlight);
         ::KillTimer(hwnd_, kTimerIndexUpdate);
         ::KillTimer(hwnd_, kTimerSemanticTokens);
+        ::KillTimer(hwnd_, kTimerFoldShot);
         symbolTimer_ = 0;
         indexTimer_ = 0;
         semanticTimer_ = 0;
     }
+    // v1.4.0 (BR-73): drop the LSP status callback before the window dies - the
+    // manager can outlive MainWindow during teardown.
+    if (services_ != nullptr && services_->lsp != nullptr) {
+        services_->lsp->setStatusChangedCallback(nullptr);
+    }
+    if (lspPanel_) lspPanel_->hide();
+    if (agentPanel_) agentPanel_->hide();
     animClock_.shutdown();
     flushDrafts();
     saveSessionState();
@@ -1157,6 +1227,19 @@ void MainWindow::onTimer(UINT_PTR timerId) {
             break;
         case kTimerAnim:
             animClock_.tick(kTimerAnim);
+            break;
+        case kTimerFoldShot:
+            // The initial analysis may not have produced fold ranges yet; retry
+            // until toggleFold() actually collapses something (bounded).
+            if (foldShotLine_ > 0 && foldShotAttempts_ < 25) {
+                ++foldShotAttempts_;
+                if (editor_.toggleFold(static_cast<Size>(foldShotLine_ - 1))) {
+                    ::KillTimer(hwnd_, kTimerFoldShot);
+                    relayoutAndPaint();
+                } else if (foldShotAttempts_ >= 25) {
+                    ::KillTimer(hwnd_, kTimerFoldShot);
+                }
+            }
             break;
         case kTimerStatusPulse:
             if (statusBar_.needsAnimation()) {
@@ -1505,6 +1588,10 @@ void MainWindow::paint() {
     editor_.paint(d2d_);
     if (welcomeVisible_) welcome_.paint(d2d_);
     if (settingsVisible_ && settingsTab_) settingsTab_->paint(d2d_, editorRect_);
+    // v1.4.0: feature overlays (LSP status/config panel, ACP agent dock). Each panel
+    // is a self-drawn card over the editor workspace while visible.
+    if (lspPanel_ && lspPanel_->visible()) lspPanel_->paint(d2d_, editorRect_);
+    if (agentPanel_ && agentPanel_->visible()) agentPanel_->paint(d2d_, editorRect_);
     if (buildPanelVisible_) buildPanel_.paint(d2d_);
     if (services_->settings.showStatusBar) {
         updateStatusBar();
@@ -1680,6 +1767,15 @@ void MainWindow::persistLayoutSizes() {
 }
 
 void MainWindow::onMouseMove(PointF point, bool dragging) {
+    // v1.4.0: overlays track hover first.
+    if (lspPanel_ && lspPanel_->visible() && lspPanel_->onMouseMove(point)) {
+        invalidateAll();
+        return;
+    }
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->onMouseMove(point)) {
+        invalidateAll();
+        return;
+    }
     if (!trackingMouse_) {
         TRACKMOUSEEVENT track{};
         track.cbSize = sizeof(track);
@@ -1734,9 +1830,10 @@ void MainWindow::onMouseMove(PointF point, bool dragging) {
         hoverCaptionButton_ = captionButton;
         changed = true;
     }
-    if (tabBar_.bounds().contains(point)) {
-        changed = tabBar_.onMouseMove(point) || changed;
-    }
+    // v1.4.0 (UI-R9-02): always forward. TabBar ignores points outside its
+    // strip for hover, but the active drag must keep tracking (vertical detach)
+    // and leaving the strip must clear residual overflow-button hover.
+    changed = tabBar_.onMouseMove(point) || changed;
     if (menuBar_.contains(point)) changed = menuBar_.onMouseMove(point) || changed;
     if (breadcrumbVisible_ && breadcrumbRect_.contains(point)) {
         changed = breadcrumb_.onMouseMove(point) || changed;
@@ -1852,6 +1949,14 @@ void MainWindow::showFontFamilyMenu(RectF anchor, const std::vector<std::string>
                        static_cast<LONG>(std::lround(anchor.bottom * scale()))};
     ::ClientToScreen(hwnd_, &screenAnchor);
     const bool above = ShouldOpenMenuAbove(hwnd_, screenAnchor, rows, separators);
+    // v1.4.0 (BR-77): opened upwards the menu grows from this anchor, so anchor at
+    // the control's top edge; otherwise it covered the font input box.
+    if (above) {
+        POINT topAnchor{static_cast<LONG>(std::lround(anchor.left * scale())),
+                        static_cast<LONG>(std::lround(anchor.top * scale()))};
+        ::ClientToScreen(hwnd_, &topAnchor);
+        screenAnchor.y = topAnchor.y;
+    }
     const UINT selected = showThemedMenu(std::move(items), screenAnchor, above,
                                          ThemedPopupMenu::OpenTrigger::LeftClick);
     if (selected == 0 || selected > selectable.size()) return;
@@ -1901,6 +2006,10 @@ void MainWindow::showAllTabsMenu(RectF anchor) {
     const UINT selected = showThemedMenu(std::move(items), screenAnchor, above,
                                          ThemedPopupMenu::OpenTrigger::LeftClick);
     if (selected == 0 || selected > selectable.size()) return;
+    // v1.4.0 (UI-R9-02): picking a document tab from the overflow list leaves the
+    // Settings page - the v1.3.0 menu switched the active tab behind a settings
+    // page that stayed open.
+    if (settingsVisible_) closeSettingsTab();
     // activateTab() ends in updateTabStrip() -> TabBar::setTabs(), which
     // re-clamps the scroll and reveals the newly active tab (BR-58).
     activateTab(selectable[selected - 1]);
@@ -1987,6 +2096,15 @@ std::wstring MainWindow::statusTooltipText(int region) {
 
 void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
     tooltip_.hide();
+    // v1.4.0: overlays get the first chance at the click.
+    if (lspPanel_ && lspPanel_->visible() && lspPanel_->onMouseDown(point, button)) {
+        invalidateAll();
+        return;
+    }
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->onMouseDown(point, button)) {
+        invalidateAll();
+        return;
+    }
     // GUI-PNL-04: any click outside the panel body releases its keyboard focus.
     if (buildPanel_.hasKeyboardFocus() &&
         !(buildPanelVisible_ && buildPanelRect_.contains(point))) {
@@ -2142,6 +2260,15 @@ void MainWindow::onMouseDown(PointF point, MouseButton button, int clickCount) {
 }
 
 void MainWindow::onMouseUp(PointF point, MouseButton button) {
+    // v1.4.0: overlays consume their own releases first.
+    if (lspPanel_ && lspPanel_->visible() && lspPanel_->onMouseUp(point, button)) {
+        invalidateAll();
+        return;
+    }
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->onMouseUp(point, button)) {
+        invalidateAll();
+        return;
+    }
     // v1.3.0 BR-66 / UI-R8-01: releasing a splitter drag must always win, even
     // while the Settings page is open (the v1.2.0 early return left the splitter
     // "stuck" because resizeDragMode_ was never cleared).
@@ -2179,6 +2306,15 @@ void MainWindow::onMouseUp(PointF point, MouseButton button) {
 }
 
 void MainWindow::onMouseWheel(PointF point, float delta) {
+    // v1.4.0: overlay panels own the wheel while visible.
+    if (lspPanel_ && lspPanel_->visible() && lspPanel_->onMouseWheel(point, delta)) {
+        invalidateAll();
+        return;
+    }
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->onMouseWheel(point, delta)) {
+        invalidateAll();
+        return;
+    }
     if (settingsVisible_ && settingsTab_ && editorRect_.contains(point)) {
         settingsTab_->onMouseWheel(point, delta); invalidateAll(); return;
     }
@@ -2221,6 +2357,15 @@ void MainWindow::handleCaptionButton(PointF point) {
 }
 
 void MainWindow::onKeyDown(WPARAM virtualKey) {
+    // v1.4.0: overlays get keys first (Esc closes them).
+    if (lspPanel_ && lspPanel_->visible() && lspPanel_->onKeyDown(virtualKey)) {
+        invalidateAll();
+        return;
+    }
+    if (agentPanel_ && agentPanel_->visible() && agentPanel_->onKeyDown(virtualKey)) {
+        invalidateAll();
+        return;
+    }
     if (settingsVisible_ && settingsTab_) {
         if (virtualKey == VK_ESCAPE) {
             closeSettingsTab();
@@ -2298,6 +2443,17 @@ void MainWindow::onKeyDown(WPARAM virtualKey) {
 }
 
 void MainWindow::onChar(wchar_t character) {
+    // v1.4.0: the ACP agent dock owns typing while visible.
+    if (agentPanel_ && agentPanel_->visible()) {
+        // AgentPanel::onChar feeds the prompt/executable fields (void API).
+        agentPanel_->onChar(character);
+        invalidateAll();
+        return;
+    }
+    if (lspPanel_ && lspPanel_->visible() && lspPanel_->onChar(character)) {
+        invalidateAll();
+        return;
+    }
     if (settingsVisible_ && settingsTab_) {
         settingsTab_->onChar(character);
         invalidateAll();

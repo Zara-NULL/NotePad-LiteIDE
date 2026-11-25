@@ -226,7 +226,11 @@ std::string executableSyntaxDirectory() {
 
 struct SyntaxRuleEngine::Impl {
     mutable std::mutex mutex;
-    std::unordered_map<std::uint32_t, RuleSet> rules;  // LanguageId -> rules
+    // Rules are shared_ptr-owned: highlight()/lineStateAt() keep the rules alive
+    // while scanning even if another thread calls setResourceDirectory() /
+    // setExternalRulesEnabled() and clears the map. Returning a raw pointer into
+    // the map was a use-after-free race (HL-R9-01 / BR-78).
+    std::unordered_map<std::uint32_t, std::shared_ptr<const RuleSet>> rules;
     std::optional<fs::path> resourceDirectory;
 
     static std::uint32_t key(LanguageId language) { return static_cast<std::uint32_t>(language); }
@@ -408,8 +412,8 @@ struct SyntaxRuleEngine::Impl {
 
     static std::string worldLowerIf(bool lower, std::string word) { return lower ? lowerAscii(word) : word; }
 
-    void load() {
-        std::lock_guard<std::mutex> lock(mutex);
+    // Caller must hold `mutex`.
+    void ensureLoadedLocked() {
         if (!rules.empty() || loaded) return;
         loaded = true;
         // Strict single-exe product: only the embedded rule tables are legal.
@@ -437,7 +441,9 @@ struct SyntaxRuleEngine::Impl {
             if (content.empty()) content = std::string(syntaxes::ruleJson(token));
             if (content.empty()) continue;
             RuleSet parsed = parseRules(language, content);
-            if (parsed.language != LanguageId::PlainText) rules[key(language)] = std::move(parsed);
+            if (parsed.language != LanguageId::PlainText) {
+                rules[key(language)] = std::make_shared<const RuleSet>(std::move(parsed));
+            }
         }
     }
 
@@ -445,14 +451,16 @@ struct SyntaxRuleEngine::Impl {
         RuleSet parsed = parseRules(language, content);
         std::lock_guard<std::mutex> lock(mutex);
         loaded = true;
-        rules[key(language)] = std::move(parsed);
+        rules[key(language)] = std::make_shared<const RuleSet>(std::move(parsed));
     }
 
-    const RuleSet* find(LanguageId language) {
-        load();
+    // Returns a shared owner of the language rule set (nullptr when unsupported).
+    // The caller stays safe across concurrent clear()/reload calls.
+    std::shared_ptr<const RuleSet> find(LanguageId language) {
         std::lock_guard<std::mutex> lock(mutex);
+        ensureLoadedLocked();
         const auto found = rules.find(key(language));
-        return found == rules.end() ? nullptr : &found->second;
+        return found == rules.end() ? nullptr : found->second;
     }
 
     bool loaded = false;
@@ -514,6 +522,23 @@ bool findStringClose(const StringRule& rule, std::string_view line, std::size_t 
         if (!rule.end.empty() && line.compare(i, rule.end.size(), rule.end) == 0) {
             closeStart = i;
             closeEnd = i + rule.end.size();
+            // Triple-quote literals may close with 3-5 quotes: the extra quotes
+            // are content (TOML """..."""" / '''...''''' and Python/C# raw
+            // strings). Consume the whole run so no stray quote re-opens a
+            // string on the same line (TOML-R9-01 / RAC-62).
+            if (rule.end.size() >= 3 && rule.start == rule.end) {
+                const char endChar = rule.end.front();
+                bool allSame = true;
+                for (const char c : rule.end) {
+                    if (c != endChar) {
+                        allSame = false;
+                        break;
+                    }
+                }
+                if (allSame) {
+                    while (closeEnd < line.size() && line[closeEnd] == endChar) ++closeEnd;
+                }
+            }
             return true;
         }
         ++i;
@@ -977,7 +1002,7 @@ bool SyntaxRuleEngine::supports(LanguageId language) const {
 std::vector<StyledSpan> SyntaxRuleEngine::highlight(std::string_view text, LanguageId language,
                                                     Size firstLine, Size lineCount) const {
     std::vector<StyledSpan> spans;
-    const RuleSet* rules = impl_->find(language);
+    const std::shared_ptr<const RuleSet> rules = impl_->find(language);
     const std::size_t lastLine = firstLine + lineCount;
     if (rules != nullptr) scanText(*rules, text, firstLine, lineCount, spans);
     // Tree-sitter languages also keep the richer hand-written lexical layer
@@ -1007,7 +1032,7 @@ std::vector<StyledSpan> SyntaxRuleEngine::highlight(std::string_view text, Langu
 }
 
 std::uint64_t SyntaxRuleEngine::lineStateAt(std::string_view text, LanguageId language, Size line) const {
-    const RuleSet* rules = impl_->find(language);
+    const std::shared_ptr<const RuleSet> rules = impl_->find(language);
     if (rules == nullptr) return 0;
     // Replays the state machine from line 0 and returns the real state at the
     // start of `line` (0 == ordinary code), instead of guessing from whether the

@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 namespace npide {
 
 class ConfigStore;
@@ -15,6 +17,76 @@ class ConfigStore;
 enum class ThemeMode : std::uint8_t { System = 0, Light = 1, Dark = 2 };
 const char* ToString(ThemeMode mode);
 ThemeMode ThemeModeFromName(std::string_view name);
+
+// v1.4.0 (BUILD-R9-01 / BR-74 / RAC-67): structured, user-editable compile
+// preset. The whole build command line is derived from this schema instead of
+// being hard-coded per compiler family; every field round-trips through
+// config.json ("build.presets" array) and can be cloned / edited in the UI.
+//   * cStandard     - "c11" | "c17" | "c23"
+//   * cppStandard   - "c++17" | "c++20" | "c++23"
+//   * optimization  - "O0" | "Od" | "O1" | "O2" | "O3" | "Os" | "Oz"
+//   * warningLevel  - "W0" | "W3" | "W4" | "Wall" | "Wextra"
+//   * defines       - macro names without the -D//D prefix ("TEST=1")
+//   * libraries     - "-l" names without the -l prefix ("winmm") or a
+//                     literal ".lib"/".a" path
+//   * extraCompileFlags / extraLinkFlags - raw user flags; the link ones are
+//                     emitted AFTER the source / after /link (BUILD-R9-01).
+//   * runEnvVars    - "KEY=VALUE" strings handed to the child process
+//   * runWorkingDir - empty means "use the output executable directory"
+//   * subsystem     - "Console" | "Windows"
+struct BuildPreset {
+    std::string id;
+    std::string name;
+    std::string toolchainId;  // empty -> follow the active toolchain
+    std::string cStandard = "c17";
+    std::string cppStandard = "c++20";
+    std::string optimization = "O2";
+    std::string warningLevel = "W4";
+    bool debugSymbols = false;
+    std::vector<std::string> defines;
+    std::vector<std::string> includeDirs;
+    std::vector<std::string> libraryDirs;
+    std::vector<std::string> libraries;
+    std::vector<std::string> extraCompileFlags;
+    std::vector<std::string> extraLinkFlags;
+    std::string outputDirectory;  // empty -> toolchain build-cache directory
+    std::string outputName;       // empty -> source stem; ".exe" appended if absent
+    std::vector<std::string> runArguments;
+    std::vector<std::string> runEnvVars;
+    std::string runWorkingDir;
+    std::string subsystem = "Console";
+
+    static BuildPreset MakeDefaultDebug();
+    static BuildPreset MakeDefaultRelease();
+
+    // Tolerant JSON mapping: a malformed / missing field falls back to the
+    // struct default (or the matching Debug/Release default) instead of
+    // throwing. Never throws; returns a fully populated preset.
+    static BuildPreset FromJson(const nlohmann::json& document);
+    nlohmann::json ToJson() const;
+
+    // Normalises enum-like fields and list sizes so neither a hand-edited
+    // config.json nor the UI can inject invalid compiler arguments (bounded
+    // lists, canonical enum spellings, non-empty id/name). Never throws.
+    void Normalize();
+    // Canonical text of every build-affecting field. BuildManager hashes this
+    // string (SHA-256) into the rebuild sidecar so A -> B -> A can never reuse a
+    // stale artifact; the display name is excluded so renaming a preset does
+    // not invalidate caches.
+    std::string SpecificationText() const;
+
+    // v1.4.0 (BR-74): human-readable legacy "-D/-I/-L/-l/..." mirror of the preset
+    // for the v1.3.0 custom-flags widgets (display and migration only).
+    std::string legacyFlagsText() const;
+};
+
+// Quote-aware user flag tokenizer / joiner shared by the settings migration and
+// CompilerFlagPolicy::splitFlags(): `-I"C:\Program Files\..."` stays one token,
+// single quotes are accepted too, and the serializer re-quotes tokens that
+// contain spaces. This replaces the v1.3.0 whitespace split that tore
+// `-I"C:\Program Files\..."` apart (BUILD-R9-01).
+std::vector<std::string> SplitFlagText(std::string_view text);
+std::string JoinFlagText(const std::vector<std::string>& flags);
 
 struct EditorSettings {
     std::string fontFamily = "Cascadia Mono";
@@ -75,8 +147,42 @@ struct AppSettings {
     // applies them (NFR-09).
     std::unordered_map<std::string, std::string> keybindings;
 
+    // v1.4.0 (BUILD-R9-01 / BR-74): structured compile presets. `presets` is
+    // never empty after FromConfig() (built-in Debug/Release are materialised
+    // and are freely cloneable / deletable down to one). `activePresetId` is
+    // persisted as "build.activePresetId" and resolved through
+    // effectiveActivePresetId() so an unknown id can never crash the build path.
+    std::vector<BuildPreset> presets;
+    std::string activePresetId;
+
     static AppSettings FromConfig(const ConfigStore& config);
     void SaveTo(ConfigStore& config) const;
+
+    // ---- v1.4.0 build-preset accessors -------------------------------------
+    // Returns the preset with `id` or nullptr. The active preset falls back to
+    // the first preset when activePresetId is empty/unknown.
+    const BuildPreset* findPreset(std::string_view id) const;
+    BuildPreset* findPreset(std::string_view id);
+    const BuildPreset* activePreset() const;
+    BuildPreset* activePreset();
+    // Non-empty id that always addresses an existing preset.
+    std::string effectiveActivePresetId() const;
+    // Switches the active preset id only: saved preset details are preserved
+    // verbatim (BUILD-R9-01: switching must never overwrite another preset).
+    bool setActivePreset(std::string_view id);
+    // Adds a deep copy of the active preset under a fresh unique id/name and
+    // makes it active. Returns the new id (empty when no preset exists).
+    std::string cloneActivePreset(std::string_view newName = {});
+    // Removes a preset; the last remaining preset cannot be removed. When the
+    // deleted preset was active the first remaining preset becomes active.
+    bool removePreset(std::string_view id);
+    bool renamePreset(std::string_view id, std::string_view newName);
+    // Legacy compatibility (v1.3.0 "build.customFlags"): tokens are folded into
+    // the active preset's compile/link fields without losing any flag.
+    void applyLegacyCustomFlags(std::string_view flags);
+    // The active preset serialized back to a v1.3.0 style customFlags string
+    // (used by the legacy ToolchainDialog flags edit box / MainWindow field).
+    std::string activePresetFlagsText() const;
 
     // Cold-start materialisation (FUNC-R4-01 / T0.1): when configFile is
     // missing, writes a full-schema default config.json; an existing file is

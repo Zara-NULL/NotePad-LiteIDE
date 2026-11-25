@@ -60,6 +60,10 @@ namespace npide::ui {
 
 class SettingsTab;
 class ShortcutMapDialog;
+// v1.4.0: feature panels. Their .cpp files are owned by the lsp / acp work
+// packages; the declarations here are the stable MainWindow contract.
+class LspPanel;
+class AgentPanel;
 
 class MainWindow {
 public:
@@ -87,6 +91,11 @@ public:
     // Public because the Help menu handler lives in MainWindowCommands.cpp; the
     // body is implemented in MainWindowShortcutWiring.cpp.
     void openShortcutMapDialog();
+
+    // v1.4.0 (BR-73 / BR-75): LSP status/config panel and ACP agent dock.
+    // Bodies live in MainWindowLspWiring.cpp / MainWindowAcpWiring.cpp.
+    void openLspStatusPanel();
+    void toggleAgentPanel();
 
     // ---- v1.3.0 BR-67 / UI-R8-02: build preset state + persistence --------
     // The Settings-tab preset callback (setDelegate in initializeSubsystems)
@@ -281,7 +290,10 @@ private:
     bool welcomeShouldShow() const;
     void refreshWelcomeRecentFiles();
     void showWorkspaceSymbolPopup();
-    void showQuickFixMenu();
+    // v1.4.0 (BR-76): explicit trigger source - keyboard chords must not be
+    // inferred from GetKeyState() (a non-Ctrl trigger used to swallow the
+    // first click). Mouse entry points pass false.
+    void showQuickFixMenu(bool fromKeyboard = false);
     void showGoToLinePrompt();
     std::vector<PopupItem> buildPathPopupItems(int pathIndex);
     std::vector<PopupItem> buildOutlineItems();
@@ -454,6 +466,9 @@ private:
     app::CommandLineOptions options_;
     HWND hwnd_ = nullptr;
     bool quitting_ = false;
+    // v1.4.0 (RAC-61): --fold-line screenshot aid target (1-based, 0 = off).
+    int foldShotLine_ = 0;
+    int foldShotAttempts_ = 0;
     UINT dpi_ = 96;
     int exitCode_ = 0;
 
@@ -462,6 +477,9 @@ private:
     std::unique_ptr<SettingsTab> settingsTab_;
     // v1.3.0 (BR-59/UX-R8-03): lazily created interactive shortcut map window.
     std::unique_ptr<ShortcutMapDialog> shortcutDialog_;
+    // v1.4.0: lazily created overlays (owned by their wiring files).
+    std::unique_ptr<LspPanel> lspPanel_;
+    std::unique_ptr<AgentPanel> agentPanel_;
     bool settingsVisible_ = false;
     WindowChrome chrome_;
     D2DContext d2d_;

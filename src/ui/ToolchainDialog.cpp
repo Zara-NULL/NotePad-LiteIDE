@@ -16,6 +16,7 @@
 #include "core/Encoding.hpp"
 #include "core/PathUtil.hpp"
 #include "core/Settings.hpp"
+#include "core/StringUtil.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/DpiGeometry.hpp"
 #include "ui/FontManager.hpp"
@@ -34,12 +35,19 @@ constexpr int kBtnRefresh = 1;
 constexpr int kBtnActivate = 2;
 constexpr int kBtnBrowse = 3;
 constexpr int kBtnClose = 4;
+// v1.4.0 (BR-74 / T3.2): build-preset manager controls.
+constexpr int kBtnPresetNew = 20;
+constexpr int kBtnPresetClone = 21;
+constexpr int kBtnPresetRename = 22;
+constexpr int kBtnPresetDelete = 23;
 
 constexpr float kPadding = 14.0f;
 constexpr float kHeaderHeight = 52.0f;
 constexpr float kCardHeight = 64.0f;
 constexpr float kCardGap = 6.0f;
-constexpr float kFlagsRowHeight = 40.0f;
+constexpr float kPresetBarHeight = 34.0f;
+constexpr float kFormRowHeight = 24.0f;
+constexpr float kFormLabelWidth = 96.0f;
 constexpr float kActionHeight = 36.0f;
 constexpr float kButtonHeight = 32.0f;
 
@@ -84,6 +92,75 @@ const char* ArchLabel(TargetArch arch) {
         case TargetArch::X86: return "x86";
         case TargetArch::X64: return "x64";
         case TargetArch::Arm64: return "ARM64";
+        default: return nullptr;
+    }
+}
+
+// ---- v1.4.0 (BR-74 / T3.2) structured preset field metadata ----------------
+const char* PresetFieldLabelImpl(int field) {
+    switch (static_cast<ToolchainDialog::PresetField>(field)) {
+        case ToolchainDialog::PresetField::CStandard: return "C 标准";
+        case ToolchainDialog::PresetField::CppStandard: return "C++ 标准";
+        case ToolchainDialog::PresetField::Optimization: return "优化等级";
+        case ToolchainDialog::PresetField::WarningLevel: return "警告等级";
+        case ToolchainDialog::PresetField::DebugSymbols: return "调试符号";
+        case ToolchainDialog::PresetField::Defines: return "宏 (-D)";
+        case ToolchainDialog::PresetField::IncludeDirs: return "头文件目录 (-I)";
+        case ToolchainDialog::PresetField::LibraryDirs: return "库目录 (-L)";
+        case ToolchainDialog::PresetField::Libraries: return "链接库 (-l)";
+        case ToolchainDialog::PresetField::ExtraCompileFlags: return "额外编译参数";
+        case ToolchainDialog::PresetField::ExtraLinkFlags: return "额外链接参数";
+        case ToolchainDialog::PresetField::OutputDirectory: return "输出目录";
+        case ToolchainDialog::PresetField::OutputName: return "输出文件名";
+        case ToolchainDialog::PresetField::RunArguments: return "运行参数";
+        case ToolchainDialog::PresetField::RunEnvVars: return "运行环境变量";
+        case ToolchainDialog::PresetField::RunWorkingDir: return "运行工作目录";
+        case ToolchainDialog::PresetField::Subsystem: return "子系统";
+        default: return "";
+    }
+}
+
+std::vector<std::string> PresetFieldChoicesImpl(int field) {
+    switch (static_cast<ToolchainDialog::PresetField>(field)) {
+        case ToolchainDialog::PresetField::CStandard: return {"c11", "c17", "c23"};
+        case ToolchainDialog::PresetField::CppStandard: return {"c++17", "c++20", "c++23"};
+        case ToolchainDialog::PresetField::Optimization:
+            return {"O0", "Od", "O1", "O2", "O3", "Os", "Oz"};
+        case ToolchainDialog::PresetField::WarningLevel:
+            return {"W0", "W3", "W4", "Wall", "Wextra"};
+        case ToolchainDialog::PresetField::DebugSymbols: return {"关", "开"};
+        case ToolchainDialog::PresetField::Subsystem: return {"Console", "Windows"};
+        default: return {};
+    }
+}
+
+std::vector<std::string>* PresetFieldListFor(ToolchainDialog::PresetField field,
+                                             npide::BuildPreset* preset) {
+    if (preset == nullptr) return nullptr;
+    switch (field) {
+        case ToolchainDialog::PresetField::Defines: return &preset->defines;
+        case ToolchainDialog::PresetField::IncludeDirs: return &preset->includeDirs;
+        case ToolchainDialog::PresetField::LibraryDirs: return &preset->libraryDirs;
+        case ToolchainDialog::PresetField::Libraries: return &preset->libraries;
+        case ToolchainDialog::PresetField::ExtraCompileFlags: return &preset->extraCompileFlags;
+        case ToolchainDialog::PresetField::ExtraLinkFlags: return &preset->extraLinkFlags;
+        case ToolchainDialog::PresetField::RunArguments: return &preset->runArguments;
+        case ToolchainDialog::PresetField::RunEnvVars: return &preset->runEnvVars;
+        default: return nullptr;
+    }
+}
+
+std::string* PresetFieldStringFor(ToolchainDialog::PresetField field, npide::BuildPreset* preset) {
+    if (preset == nullptr) return nullptr;
+    switch (field) {
+        case ToolchainDialog::PresetField::CStandard: return &preset->cStandard;
+        case ToolchainDialog::PresetField::CppStandard: return &preset->cppStandard;
+        case ToolchainDialog::PresetField::Optimization: return &preset->optimization;
+        case ToolchainDialog::PresetField::WarningLevel: return &preset->warningLevel;
+        case ToolchainDialog::PresetField::OutputDirectory: return &preset->outputDirectory;
+        case ToolchainDialog::PresetField::OutputName: return &preset->outputName;
+        case ToolchainDialog::PresetField::RunWorkingDir: return &preset->runWorkingDir;
+        case ToolchainDialog::PresetField::Subsystem: return &preset->subsystem;
         default: return nullptr;
     }
 }
@@ -231,6 +308,10 @@ void ToolchainDialog::setRefreshing(bool refreshing) {
 std::string ToolchainDialog::customFlags() const { return customFlags_; }
 
 void ToolchainDialog::setCustomFlags(const std::string& flags) {
+    // Display-only mirror of the legacy v1.3.0 flags box: the host may still
+    // hand us the flat string before it calls setBuildPresets(). It never
+    // rewrites stored preset details (BUILD-R9-01: switching/opening must not
+    // lose another preset's configuration).
     customFlags_ = flags;
     flagsCaret_ = customFlags_.size();
     if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -245,7 +326,284 @@ void ToolchainDialog::setFlagsText(std::string flags, bool notify) {
 }
 
 void ToolchainDialog::notifyFlagsChanged() {
+    applyEditBufferToField();
     if (delegate_.onCustomFlagsChanged) delegate_.onCustomFlagsChanged(customFlags_);
+}
+
+// ---- v1.4.0 build-preset model (BR-74 / T3.2) -----------------------------
+const char* ToolchainDialog::PresetFieldLabel(PresetField field) {
+    return PresetFieldLabelImpl(static_cast<int>(field));
+}
+
+bool ToolchainDialog::IsEnumPresetField(PresetField field) {
+    return !PresetFieldChoicesImpl(static_cast<int>(field)).empty();
+}
+
+std::vector<std::string> ToolchainDialog::PresetFieldChoices(PresetField field) {
+    return PresetFieldChoicesImpl(static_cast<int>(field));
+}
+
+bool ToolchainDialog::IsListPresetField(PresetField field) {
+    switch (field) {
+        case PresetField::Defines:
+        case PresetField::IncludeDirs:
+        case PresetField::LibraryDirs:
+        case PresetField::Libraries:
+        case PresetField::ExtraCompileFlags:
+        case PresetField::ExtraLinkFlags:
+        case PresetField::RunArguments:
+        case PresetField::RunEnvVars:
+            return true;
+        default:
+            return false;
+    }
+}
+
+const BuildPreset* ToolchainDialog::activePreset() const {
+    if (presets_.empty()) return nullptr;
+    for (const BuildPreset& preset : presets_) {
+        if (preset.id == activePresetId_) return &preset;
+    }
+    return &presets_.front();
+}
+
+BuildPreset* ToolchainDialog::mutableActivePreset() {
+    if (presets_.empty()) return nullptr;
+    for (BuildPreset& preset : presets_) {
+        if (preset.id == activePresetId_) return &preset;
+    }
+    return &presets_.front();
+}
+
+std::string ToolchainDialog::activePresetId() const {
+    const BuildPreset* active = activePreset();
+    return active == nullptr ? std::string() : active->id;
+}
+
+void ToolchainDialog::setBuildPresets(std::vector<BuildPreset> presets,
+                                      std::string activePresetId) {
+    if (presets.empty()) {
+        presets.push_back(BuildPreset::MakeDefaultDebug());
+        presets.push_back(BuildPreset::MakeDefaultRelease());
+    }
+    for (BuildPreset& preset : presets) preset.Normalize();
+    presets_ = std::move(presets);
+    activePresetId_ = std::move(activePresetId);
+    const bool found =
+        std::any_of(presets_.begin(), presets_.end(),
+                    [this](const BuildPreset& preset) { return preset.id == activePresetId_; });
+    if (!found) activePresetId_ = presets_.front().id;
+    syncLegacyFlagsFromActivePreset();
+    if (focusField_ >= 0) focusPresetField(focusField_);
+    layoutControls();
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool ToolchainDialog::selectBuildPreset(const std::string& id) {
+    const bool exists = std::any_of(presets_.begin(), presets_.end(),
+                                    [&id](const BuildPreset& preset) { return preset.id == id; });
+    if (!exists) return false;
+    const bool changed = id != activePresetId();
+    activePresetId_ = id;  // ONLY the selection changes (BUILD-R9-01)
+    presetMenuOpen_ = false;
+    flagsFocused_ = false;
+    focusField_ = kFocusFieldNone;
+    syncLegacyFlagsFromActivePreset();
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+    if (changed) notifyPresetsChanged();
+    return changed;
+}
+
+std::string ToolchainDialog::cloneActiveBuildPreset() {
+    const BuildPreset* source = activePreset();
+    if (source == nullptr) {
+        presets_.push_back(BuildPreset::MakeDefaultRelease());
+        activePresetId_ = presets_.back().id;
+        notifyPresetsChanged();
+        return activePresetId_;
+    }
+    BuildPreset copy = *source;
+    static int cloneCounter = 0;
+    for (;;) {
+        ++cloneCounter;
+        const std::string candidate =
+            source->id + "-copy" + (cloneCounter > 1 ? std::to_string(cloneCounter) : "");
+        const bool taken = std::any_of(
+            presets_.begin(), presets_.end(),
+            [&candidate](const BuildPreset& preset) { return preset.id == candidate; });
+        if (taken) continue;
+        copy.id = candidate;
+        break;
+    }
+    copy.name = source->name + " 副本";
+    copy.Normalize();
+    presets_.push_back(std::move(copy));
+    activePresetId_ = presets_.back().id;
+    syncLegacyFlagsFromActivePreset();
+    notifyPresetsChanged();
+    return activePresetId_;
+}
+
+std::string ToolchainDialog::newBuildPreset() {
+    BuildPreset preset = BuildPreset::MakeDefaultRelease();
+    static int newCounter = 0;
+    for (;;) {
+        ++newCounter;
+        const std::string candidate = "preset-" + std::to_string(newCounter);
+        const bool taken = std::any_of(
+            presets_.begin(), presets_.end(),
+            [&candidate](const BuildPreset& exists) { return exists.id == candidate; });
+        if (taken) continue;
+        preset.id = candidate;
+        break;
+    }
+    preset.name = "自定义预设 " + std::to_string(newCounter);
+    preset.Normalize();
+    presets_.push_back(std::move(preset));
+    activePresetId_ = presets_.back().id;
+    syncLegacyFlagsFromActivePreset();
+    notifyPresetsChanged();
+    return activePresetId_;
+}
+
+bool ToolchainDialog::renameActiveBuildPreset(std::string_view name) {
+    BuildPreset* active = mutableActivePreset();
+    if (active == nullptr) return false;
+    const std::string trimmed = str::TrimCopy(name);
+    if (trimmed.empty() || trimmed == active->name) return false;
+    active->name = trimmed;
+    active->Normalize();
+    notifyPresetsChanged();
+    return true;
+}
+
+bool ToolchainDialog::deleteActiveBuildPreset() {
+    if (presets_.size() <= 1) return false;  // always keep one usable preset
+    const auto it = std::find_if(presets_.begin(), presets_.end(),
+                                 [this](const BuildPreset& preset) {
+                                     return preset.id == activePresetId_;
+                                 });
+    if (it == presets_.end()) return false;
+    presets_.erase(it);
+    activePresetId_ = presets_.front().id;
+    focusField_ = kFocusFieldNone;
+    flagsFocused_ = false;
+    syncLegacyFlagsFromActivePreset();
+    notifyPresetsChanged();
+    return true;
+}
+
+bool ToolchainDialog::setActivePresetField(PresetField field, std::string value) {
+    BuildPreset* active = mutableActivePreset();
+    if (active == nullptr) return false;
+    if (std::vector<std::string>* list = PresetFieldListFor(field, active); list != nullptr) {
+        *list = SplitFlagText(value);
+    } else if (field == PresetField::DebugSymbols) {
+        const std::string trimmed = str::TrimCopy(value);
+        if (trimmed == "开" || trimmed == "1" || str::EqualsI(trimmed, "true") ||
+            str::EqualsI(trimmed, "yes")) {
+            active->debugSymbols = true;
+        } else if (trimmed == "关" || trimmed == "0" || str::EqualsI(trimmed, "false") ||
+                   str::EqualsI(trimmed, "no")) {
+            active->debugSymbols = false;
+        } else {
+            return false;
+        }
+    } else if (std::string* stringField = PresetFieldStringFor(field, active);
+               stringField != nullptr) {
+        *stringField = value;
+    } else {
+        return false;
+    }
+    active->Normalize();
+    syncLegacyFlagsFromActivePreset();
+    notifyPresetsChanged();
+    return true;
+}
+
+bool ToolchainDialog::cycleActivePresetField(PresetField field, int delta) {
+    if (field == PresetField::DebugSymbols) {
+        const BuildPreset* active = activePreset();
+        if (active == nullptr) return false;
+        return setActivePresetField(field, active->debugSymbols ? "关" : "开");
+    }
+    const std::vector<std::string> choices = PresetFieldChoices(field);
+    if (choices.empty()) return false;
+    const std::string current = activePresetField(field);
+    int index = 0;
+    for (std::size_t i = 0; i < choices.size(); ++i) {
+        if (str::EqualsI(choices[i], current)) index = static_cast<int>(i);
+    }
+    const int count = static_cast<int>(choices.size());
+    index = ((index + (delta >= 0 ? 1 : -1)) % count + count) % count;
+    const bool changed = setActivePresetField(field, choices[static_cast<std::size_t>(index)]);
+    if (changed && focusField_ == static_cast<int>(field)) {
+        customFlags_ = activePresetField(field);
+        flagsCaret_ = customFlags_.size();
+    }
+    return changed;
+}
+
+std::string ToolchainDialog::activePresetField(PresetField field) const {
+    const BuildPreset* active = activePreset();
+    if (active == nullptr) return {};
+    if (field == PresetField::DebugSymbols) return active->debugSymbols ? "开" : "关";
+    // Read-only view over the list fields (const_cast is used exclusively for
+    // the non-const helper lookup; nothing is mutated here).
+    if (const std::vector<std::string>* list =
+            PresetFieldListFor(field, const_cast<BuildPreset*>(active));
+        list != nullptr) {
+        return JoinFlagText(*list);
+    }
+    if (const std::string* text = PresetFieldStringFor(field, const_cast<BuildPreset*>(active));
+        text != nullptr) {
+        return *text;
+    }
+    return {};
+}
+
+void ToolchainDialog::syncLegacyFlagsFromActivePreset() {
+    const BuildPreset* active = activePreset();
+    if (active == nullptr) return;
+    customFlags_ = JoinFlagText(active->extraCompileFlags);
+    flagsCaret_ = customFlags_.size();
+    presetDebug_ = active->debugSymbols;
+}
+
+void ToolchainDialog::notifyPresetsChanged() {
+    layoutControls();
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+    if (delegate_.onBuildPresetsChanged) {
+        delegate_.onBuildPresetsChanged(presets_, activePresetId());
+    }
+}
+
+void ToolchainDialog::focusPresetField(int field) {
+    if (field < 0 || field >= static_cast<int>(PresetField::Count)) {
+        focusField_ = kFocusFieldNone;
+        flagsFocused_ = false;
+        return;
+    }
+    focusField_ = field;
+    flagsFocused_ = true;
+    flagsSelectAll_ = false;
+    customFlags_ = activePresetField(static_cast<PresetField>(field));
+    flagsCaret_ = customFlags_.size();
+    if (field < static_cast<int>(fieldRects_.size())) {
+        inputRect_ = fieldRects_[static_cast<std::size_t>(field)];
+    }
+    if (hwnd_ != nullptr) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ToolchainDialog::applyEditBufferToField() {
+    if (!flagsFocused_) return;
+    if (focusField_ == kFocusRename) return;  // committed on Tab/Enter/click-away
+    if (focusField_ < 0 || focusField_ >= static_cast<int>(PresetField::Count)) return;
+    setActivePresetField(static_cast<PresetField>(focusField_), customFlags_);
+}
+
+std::string ToolchainDialog::presetFieldDisplay(PresetField field) const {
+    return activePresetField(field);
 }
 
 CompilerFamily ToolchainDialog::activeFamily() const {
@@ -269,6 +627,16 @@ const ToolchainInfo* ToolchainDialog::selectedInfo() const {
 
 void ToolchainDialog::applyPreset(bool debugPreset) {
     presetDebug_ = debugPreset;
+    // v1.4.0 (BR-74): prefer the structured built-in Debug/Release preset when
+    // present. Switching touches only activePresetId - never stored details.
+    const std::string wantedId = debugPreset ? "debug" : "release";
+    for (const BuildPreset& preset : presets_) {
+        if (preset.id == wantedId) {
+            selectBuildPreset(preset.id);
+            if (delegate_.onPresetApplied) delegate_.onPresetApplied(debugPreset, customFlags_);
+            return;
+        }
+    }
     std::string flags;
     switch (activeFamily()) {
         case CompilerFamily::Gcc:
@@ -293,30 +661,77 @@ void ToolchainDialog::layoutControls() {
                                   kHeaderHeight - 16.0f);
     actionRowRect_ = RectF::FromXYWH(kPadding, height - kPadding - kActionHeight,
                                      std::max(80.0f, width - kPadding * 2.0f), kActionHeight);
-    flagsRowRect_ = RectF::FromXYWH(kPadding, actionRowRect_.top - 10.0f - kFlagsRowHeight,
-                                    std::max(80.0f, width - kPadding * 2.0f), kFlagsRowHeight);
-    const float listTop = headerRect_.bottom + 4.0f;
-    const float listBottom = flagsRowRect_.top - 6.0f;
-    listRect_ = RectF::FromXYWH(kPadding, listTop, std::max(80.0f, width - kPadding * 2.0f),
-                                std::max(120.0f, listBottom - listTop));
-    // Flush the action row to the bottom even when the window is very small.
-    if (listRect_.bottom > flagsRowRect_.top - 4.0f) {
-        listRect_.bottom = std::max(listRect_.top + 80.0f, flagsRowRect_.top - 4.0f);
+    // ---- v1.4.0 preset bar + structured field form (BR-74 / T3.2) ---------
+    presetBarRect_ = RectF::FromXYWH(kPadding, actionRowRect_.top - 8.0f - kPresetBarHeight,
+                                     std::max(80.0f, width - kPadding * 2.0f),
+                                     kPresetBarHeight);
+    const int fieldCount = static_cast<int>(PresetField::Count);
+    const int formRows = (fieldCount + 1) / 2;
+    float formHeight = static_cast<float>(formRows) * kFormRowHeight + 8.0f;
+    RectF form = RectF::FromXYWH(kPadding, presetBarRect_.top - 6.0f - formHeight,
+                                 std::max(80.0f, width - kPadding * 2.0f), formHeight);
+    // Never let the form collide with the header on a very small window.
+    const float minimumListHeight = 96.0f;
+    const float available = presetBarRect_.top - 6.0f - (headerRect_.bottom + 4.0f) -
+                            minimumListHeight - 8.0f;
+    if (available < formHeight) {
+        formHeight = std::max(72.0f, available);
+        form = RectF::FromXYWH(kPadding, presetBarRect_.top - 6.0f - formHeight,
+                               std::max(80.0f, width - kPadding * 2.0f), formHeight);
     }
+    formRect_ = form;
+    const float listTop = headerRect_.bottom + 4.0f;
+    const float listBottom = formRect_.top - 8.0f;
+    listRect_ = RectF::FromXYWH(kPadding, listTop, std::max(80.0f, width - kPadding * 2.0f),
+                                std::max(80.0f, listBottom - listTop));
     listTrack_ = RectF::FromXYWH(listRect_.right - 8.0f, listRect_.top + 2.0f, 4.0f,
                                  std::max(10.0f, listRect_.height() - 4.0f));
-
-    // Preset pills.
-    presetPills_.clear();
-    const float pillY = flagsRowRect_.top + (flagsRowRect_.height() - 30.0f) * 0.5f;
-    const float debugWidth = 74.0f;
-    const float releaseWidth = 84.0f;
-    presetPills_.push_back(RectF::FromXYWH(flagsRowRect_.left, pillY, debugWidth, 30.0f));
-    presetPills_.push_back(
-        RectF::FromXYWH(flagsRowRect_.left + debugWidth + 6.0f, pillY, releaseWidth, 30.0f));
-    const float inputLeft = presetPills_[1].right + 10.0f;
-    inputRect_ = RectF::FromXYWH(inputLeft, pillY, std::max(60.0f, flagsRowRect_.right - inputLeft),
-                                 30.0f);
+    // Preset selector + manager buttons.
+    presetComboRect_ = RectF::FromXYWH(presetBarRect_.left, presetBarRect_.top + 2.0f, 220.0f,
+                                       kPresetBarHeight - 4.0f);
+    presetButtons_.clear();
+    float presetButtonX = presetComboRect_.right + 10.0f;
+    const auto addPresetButton = [&](int id, float buttonWidth) {
+        presetButtons_.push_back(ButtonRect{
+            RectF::FromXYWH(presetButtonX, presetBarRect_.top + 2.0f, buttonWidth,
+                            kPresetBarHeight - 4.0f),
+            id});
+        presetButtonX += buttonWidth + 6.0f;
+    };
+    addPresetButton(kBtnPresetNew, 62.0f);
+    addPresetButton(kBtnPresetClone, 62.0f);
+    addPresetButton(kBtnPresetRename, 76.0f);
+    addPresetButton(kBtnPresetDelete, 62.0f);
+    // Preset dropdown menu rows (only while open).
+    presetMenuRows_.clear();
+    presetMenuRect_ = RectF{};
+    if (presetMenuOpen_ && !presets_.empty()) {
+        const std::size_t visibleCount = std::min<std::size_t>(presets_.size(), 8);
+        presetMenuRect_ = RectF::FromXYWH(
+            presetComboRect_.left, presetComboRect_.bottom + 2.0f, 240.0f,
+            static_cast<float>(visibleCount) * 24.0f + 6.0f);
+        for (std::size_t index = 0; index < visibleCount; ++index) {
+            presetMenuRows_.push_back(RectF::FromXYWH(
+                presetMenuRect_.left + 3.0f, presetMenuRect_.top + 3.0f +
+                                                 static_cast<float>(index) * 24.0f,
+                presetMenuRect_.width() - 6.0f, 24.0f));
+        }
+    }
+    // Two-column field grid: row = index / 2, column = index % 2.
+    fieldRects_.assign(static_cast<std::size_t>(fieldCount), RectF{});
+    const float columnGap = 14.0f;
+    const float columnWidth = std::max(60.0f, (formRect_.width() - columnGap - 8.0f) * 0.5f);
+    for (int index = 0; index < fieldCount; ++index) {
+        const int row = index / 2;
+        const int column = index % 2;
+        fieldRects_[static_cast<std::size_t>(index)] = RectF::FromXYWH(
+            formRect_.left + 4.0f + static_cast<float>(column) * (columnWidth + columnGap),
+            formRect_.top + 4.0f + static_cast<float>(row) * kFormRowHeight,
+            columnWidth, kFormRowHeight - 2.0f);
+    }
+    if (focusField_ >= 0 && focusField_ < static_cast<int>(fieldRects_.size())) {
+        inputRect_ = fieldRects_[static_cast<std::size_t>(focusField_)];
+    }
 
     // Action buttons: left group (refresh/activate/browse) + right (close).
     buttons_.clear();
@@ -596,66 +1011,9 @@ void ToolchainDialog::paint() {
             theme.scrollbarThumb);
     }
 
-    // ---- region 2: preset pills + custom flags input ---------------------
-    for (int i = 0; i < 2; ++i) {
-        const bool debug = i == 0;
-        const bool active = presetDebug_ == debug;
-        const char* label = debug ? "Debug" : "Release";
-        const RectF pill = presetPills_[static_cast<std::size_t>(i)];
-        ctx.fillRoundedRect(pill, pill.height() * 0.5f,
-                            active ? theme.accent
-                                   : (hoverButton_ == 10 + i ? theme.panelHoverBackground
-                                                             : theme.controlBackground));
-        if (!active) ctx.strokeRoundedRect(pill, pill.height() * 0.5f, theme.controlBorder, 1.0f);
-        ctx.drawText(label, fonts_->uiSmall(), pill,
-                     active ? theme.accentForeground : theme.panelForeground,
-                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    }
-    if (flagsFocused_) {
-        ctx.strokeRoundedRect(inputRect_.inset(-2.0f), 7.0f, WithAlpha(theme.focusRing, 0.4f),
-                              2.0f);
-    }
-    ctx.fillRoundedRect(inputRect_, 5.0f, theme.controlBackground);
-    ctx.strokeRoundedRect(inputRect_, 5.0f, flagsFocused_ ? theme.focusRing : theme.controlBorder,
-                          1.0f);
-    const float inputTextLeft = inputRect_.left + 10.0f;
-    const float inputTextWidth = inputRect_.width() - 20.0f;
-    if (customFlags_.empty()) {
-        ctx.drawText("自定义编译参数（空格分隔，仅作用于单文件编译）", fonts_->uiSmall(),
-                     RectF::FromXYWH(inputTextLeft, inputRect_.top, inputTextWidth,
-                                     inputRect_.height()),
-                     theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    }
-    if (flagsSelectAll_ && !customFlags_.empty()) {
-        ctx.fillRect(RectF::FromXYWH(inputTextLeft, inputRect_.top + 5.0f,
-                                     fonts_->measureWidth(customFlags_, fonts_->uiSmall()),
-                                     inputRect_.height() - 10.0f),
-                     WithAlpha(theme.accent, 0.22f));
-    }
-    ctx.drawText(customFlags_, fonts_->uiSmall(),
-                 RectF::FromXYWH(inputTextLeft, inputRect_.top, inputTextWidth,
-                                 inputRect_.height()),
-                 theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-    const std::wstring prefix = Utf8ToWide(
-        std::string_view(customFlags_).substr(0, std::min(flagsCaret_, customFlags_.size())));
-    const float caretX = inputTextLeft + fonts_->measureWidth(prefix, fonts_->uiSmall());
-    if (!composition_.empty()) {
-        ctx.drawText(composition_, fonts_->uiSmall(),
-                     RectF::FromXYWH(caretX, inputRect_.top, std::max(10.0f, inputTextWidth),
-                                     inputRect_.height()),
-                     theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false);
-        ctx.drawLine({caretX, inputRect_.bottom - 6.0f},
-                     {caretX + fonts_->measureWidth(composition_, fonts_->uiSmall()),
-                      inputRect_.bottom - 6.0f},
-                     theme.code.imeUnderline, 1.0f);
-    }
-    if (flagsFocused_ && !flagsSelectAll_) {
-        ctx.drawLine({caretX, inputRect_.top + 6.0f}, {caretX, inputRect_.bottom - 6.0f},
-                     theme.code.caret, 1.3f);
-    }
+    // ---- region 2: build-preset manager (BR-74 / T3.2) ------------------
+    drawPresetBar(ctx);
+    drawPresetForm(ctx);
 
     // ---- region 3: action row --------------------------------------------
     // Status message squeezed between the browse button and 关闭.
@@ -708,38 +1066,139 @@ void ToolchainDialog::paint() {
     if (!ctx.endDraw()) ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void ToolchainDialog::handleClick(PointF point) {
-    // Preset pills.
-    for (int i = 0; i < 2; ++i) {
-        if (presetPills_[static_cast<std::size_t>(i)].contains(point)) {
-            applyPreset(i == 0);
-            return;
+void ToolchainDialog::drawPresetBar(D2DContext& context) {
+    if (fonts_ == nullptr || theme_ == nullptr) return;
+    const Theme& theme = theme_->theme();
+    const BuildPreset* active = activePreset();
+    const std::string comboText = active != nullptr ? "预设: " + active->name + "  ▼"
+                                                    : std::string("预设: (无)  ▼");
+    context.fillRoundedRect(presetComboRect_, 5.0f, theme.controlBackground);
+    context.strokeRoundedRect(presetComboRect_, 5.0f,
+                              (hoverPresetCombo_ || presetMenuOpen_) ? theme.focusRing
+                                                                     : theme.controlBorder,
+                              1.0f);
+    context.drawTextEllipsis(comboText, fonts_->uiSmall(),
+                             RectF::FromXYWH(presetComboRect_.left + 10.0f, presetComboRect_.top,
+                                             presetComboRect_.width() - 16.0f,
+                                             presetComboRect_.height()),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    for (const ButtonRect& button : presetButtons_) {
+        const bool hovered = hoverPresetButton_ == button.id;
+        const bool disabled = button.id == kBtnPresetDelete && presets_.size() <= 1;
+        const char* label = "";
+        switch (button.id) {
+            case kBtnPresetNew: label = "新建"; break;
+            case kBtnPresetClone: label = "克隆"; break;
+            case kBtnPresetRename: label = "重命名"; break;
+            case kBtnPresetDelete: label = "删除"; break;
+            default: break;
         }
+        context.fillRoundedRect(button.rect, 5.0f,
+                                hovered && !disabled ? theme.controlHoverBackground
+                                                     : theme.controlBackground);
+        context.strokeRoundedRect(button.rect, 5.0f, theme.controlBorder, 1.0f);
+        const D2D1_COLOR_F textColor = disabled ? theme.panelMutedForeground : theme.panelForeground;
+        context.drawText(label, fonts_->uiSmall(), button.rect, textColor,
+                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+                         true);
     }
-    if (inputRect_.contains(point)) {
-        flagsFocused_ = true;
-        flagsSelectAll_ = false;
-        // Place the caret nearest the click.
-        const float textLeft = inputRect_.left + 10.0f;
-        std::size_t offset = 0;
-        std::size_t best = 0;
-        float bestDistance = 1.0e9f;
-        while (true) {
-            const std::wstring prefix = Utf8ToWide(customFlags_.substr(0, offset));
-            const float distance =
-                std::fabs(textLeft + fonts_->measureWidth(prefix, fonts_->uiSmall()) - point.x);
-            if (distance < bestDistance) {
-                bestDistance = distance;
-                best = offset;
+    if (presetMenuOpen_ && !presetMenuRows_.empty()) {
+        context.fillRoundedRect(presetMenuRect_, 6.0f, theme.popupBackground);
+        context.strokeRoundedRect(presetMenuRect_, 6.0f, theme.controlBorder, 1.0f);
+        const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            const RectF row = presetMenuRows_[index];
+            const bool hovered = hoverPresetMenu_ == static_cast<int>(index);
+            if (hovered) context.fillRoundedRect(row, 4.0f, theme.menuHoverBackground);
+            const bool isActive = presets_[index].id == activePresetId();
+            context.drawText(presets_[index].name, fonts_->uiSmall(),
+                             RectF::FromXYWH(row.left + 8.0f, row.top, row.width() - 26.0f,
+                                             row.height()),
+                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+            if (isActive) {
+                context.drawText("✓", fonts_->uiSmall(),
+                                 RectF::FromXYWH(row.right - 22.0f, row.top, 18.0f,
+                                                 row.height()),
+                                 theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
             }
-            if (offset >= customFlags_.size()) break;
-            offset = NextUtf8(customFlags_, offset);
         }
-        flagsCaret_ = best;
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
     }
+}
+
+void ToolchainDialog::drawPresetForm(D2DContext& context) {
+    if (fonts_ == nullptr || theme_ == nullptr) return;
+    const Theme& theme = theme_->theme();
+    context.fillRoundedRect(formRect_, 6.0f, theme.panelBackground);
+    context.strokeRoundedRect(formRect_, 6.0f, theme.panelBorder, 1.0f);
+    const int fieldCount = static_cast<int>(PresetField::Count);
+    for (int index = 0; index < fieldCount; ++index) {
+        if (static_cast<std::size_t>(index) >= fieldRects_.size()) break;
+        const RectF row = fieldRects_[static_cast<std::size_t>(index)];
+        const PresetField field = static_cast<PresetField>(index);
+        const bool isEnum = IsEnumPresetField(field);
+        context.drawText(PresetFieldLabel(field), fonts_->uiSmall(),
+                         RectF::FromXYWH(row.left + 4.0f, row.top, kFormLabelWidth,
+                                         row.height()),
+                         theme.panelMutedForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        const RectF valueRect = RectF::FromXYWH(row.left + kFormLabelWidth, row.top,
+                                                std::max(40.0f, row.width() - kFormLabelWidth),
+                                                row.height());
+        const bool focused = flagsFocused_ && focusField_ == index;
+        const bool hovered = hoverField_ == index;
+        context.fillRoundedRect(valueRect, 4.0f,
+                                isEnum ? theme.controlBackground
+                                       : (focused ? theme.surfaceRaised
+                                                  : theme.controlBackground));
+        context.strokeRoundedRect(valueRect, 4.0f,
+                                  focused ? theme.focusRing
+                                          : (hovered ? theme.controlHoverBackground
+                                                     : theme.controlBorder),
+                                  1.0f);
+        const std::string value = activePresetField(field);
+        const D2D1_COLOR_F textColor =
+            value.empty() ? theme.panelMutedForeground : theme.panelForeground;
+        context.drawTextEllipsis(value.empty() ? std::string("（未设置）") : value,
+                                 fonts_->uiSmall(),
+                                 RectF::FromXYWH(valueRect.left + 8.0f, valueRect.top,
+                                                 valueRect.width() - 14.0f, valueRect.height()),
+                                 textColor, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (focused && !isEnum && !flagsSelectAll_) {
+            const std::wstring prefix = Utf8ToWide(customFlags_.substr(
+                0, std::min(flagsCaret_, customFlags_.size())));
+            const float caretX =
+                valueRect.left + 8.0f + fonts_->measureWidth(prefix, fonts_->uiSmall());
+            context.drawLine({caretX, valueRect.top + 4.0f},
+                             {caretX, valueRect.bottom - 4.0f}, theme.code.caret, 1.3f);
+            if (!composition_.empty()) {
+                context.drawText(composition_, fonts_->uiSmall(),
+                                 RectF::FromXYWH(caretX, valueRect.top,
+                                                 std::max(10.0f, valueRect.right - caretX - 6.0f),
+                                                 valueRect.height()),
+                                 theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false);
+            }
+        }
+    }
+}
+
+
+void ToolchainDialog::handleClick(PointF point) {
+    // Commit an in-progress rename before anything else.
+    if (flagsFocused_ && focusField_ == kFocusRename) {
+        renameActiveBuildPreset(customFlags_);
+        focusField_ = kFocusFieldNone;
+        flagsFocused_ = false;
+    }
+    if (clickPresetBar(point)) return;
+    if (clickPresetForm(point)) return;
+    presetMenuOpen_ = false;
     flagsFocused_ = false;
+    focusField_ = kFocusFieldNone;
     // Header refresh shortcut.
     const RectF headerRefresh = RectF::FromXYWH(headerRect_.right - 92.0f,
                                                 headerRect_.top + 8.0f, 92.0f, 24.0f);
@@ -791,6 +1250,102 @@ void ToolchainDialog::handleClick(PointF point) {
         dragStartScroll_ = listScroll_;
         ::SetCapture(hwnd_);
     }
+}
+
+bool ToolchainDialog::clickPresetBar(PointF point) {
+    if (presetMenuOpen_) {
+        const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            if (presetMenuRows_[index].contains(point)) {
+                selectBuildPreset(presets_[index].id);
+                return true;
+            }
+        }
+        presetMenuOpen_ = false;
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (presetComboRect_.contains(point)) {
+        presetMenuOpen_ = !presetMenuOpen_;
+        layoutControls();
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    for (const ButtonRect& button : presetButtons_) {
+        if (!button.rect.contains(point)) continue;
+        switch (button.id) {
+            case kBtnPresetNew:
+                newBuildPreset();
+                break;
+            case kBtnPresetClone:
+                cloneActiveBuildPreset();
+                break;
+            case kBtnPresetRename: {
+                const BuildPreset* active = activePreset();
+                presetMenuOpen_ = false;
+                focusField_ = kFocusRename;
+                flagsFocused_ = true;
+                flagsSelectAll_ = true;
+                customFlags_ = active != nullptr ? active->name : std::string();
+                flagsCaret_ = customFlags_.size();
+                inputRect_ = presetComboRect_;
+                statusMessage_ = "输入新的预设名称，回车确认";
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
+            case kBtnPresetDelete:
+                if (!deleteActiveBuildPreset()) {
+                    statusMessage_ = "至少保留一个预设，无法删除";
+                }
+                break;
+            default:
+                break;
+        }
+        layoutControls();
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    return presetBarRect_.contains(point);
+}
+
+bool ToolchainDialog::clickPresetForm(PointF point) {
+    if (!formRect_.contains(point)) return false;
+    for (std::size_t index = 0; index < fieldRects_.size(); ++index) {
+        if (!fieldRects_[index].contains(point)) continue;
+        const PresetField field = static_cast<PresetField>(static_cast<int>(index));
+        if (IsEnumPresetField(field)) {
+            cyclePresetField(field, 1);
+            return true;
+        }
+        focusPresetField(static_cast<int>(index));
+        // Place the caret nearest the click.
+        const RectF valueRect = RectF::FromXYWH(
+            fieldRects_[index].left + kFormLabelWidth, fieldRects_[index].top,
+            std::max(40.0f, fieldRects_[index].width() - kFormLabelWidth),
+            fieldRects_[index].height());
+        const float textLeft = valueRect.left + 8.0f;
+        std::size_t offset = 0;
+        std::size_t best = 0;
+        float bestDistance = 1.0e9f;
+        while (true) {
+            const std::wstring prefix = Utf8ToWide(customFlags_.substr(0, offset));
+            const float distance =
+                std::fabs(textLeft + fonts_->measureWidth(prefix, fonts_->uiSmall()) - point.x);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = offset;
+            }
+            if (offset >= customFlags_.size()) break;
+            offset = NextUtf8(customFlags_, offset);
+        }
+        flagsCaret_ = best;
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    return true;  // clicks inside the form panel never fall through
+}
+
+void ToolchainDialog::cyclePresetField(PresetField field, int delta) {
+    cycleActivePresetField(field, delta);
 }
 
 LRESULT CALLBACK ToolchainDialog::StaticWndProc(HWND hwnd, UINT message, WPARAM wParam,
@@ -879,13 +1434,28 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             for (const auto& button : buttons_) {
                 if (button.rect.contains(point)) hoverButton = button.id;
             }
-            for (int i = 0; i < 2; ++i) {
-                if (presetPills_[static_cast<std::size_t>(i)].contains(point)) hoverButton = 10 + i;
-            }
             if (hoverButton == -1) {
                 const RectF headerRefresh = RectF::FromXYWH(headerRect_.right - 92.0f,
                                                             headerRect_.top + 8.0f, 92.0f, 24.0f);
                 if (headerRefresh.contains(point)) hoverButton = kBtnRefresh;
+            }
+            int hoverPresetButton = -1;
+            for (const ButtonRect& button : presetButtons_) {
+                if (button.rect.contains(point)) hoverPresetButton = button.id;
+            }
+            const bool hoverPresetCombo = presetComboRect_.contains(point);
+            int hoverPresetMenu = -1;
+            if (presetMenuOpen_) {
+                const std::size_t count = std::min(presetMenuRows_.size(), presets_.size());
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (presetMenuRows_[index].contains(point)) {
+                        hoverPresetMenu = static_cast<int>(index);
+                    }
+                }
+            }
+            int hoverField = -1;
+            for (std::size_t index = 0; index < fieldRects_.size(); ++index) {
+                if (fieldRects_[index].contains(point)) hoverField = static_cast<int>(index);
             }
             int hoverCard = -1;
             for (const auto& card : cards_) {
@@ -895,11 +1465,21 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                 }
             }
             const bool hoverInput = inputRect_.contains(point);
-            if (hoverButton != hoverButton_ || hoverCard != hoverCard_ || hoverInput != hoverInput_) {
+            if (hoverButton != hoverButton_ || hoverCard != hoverCard_ ||
+                hoverInput != hoverInput_) {
                 hoverButton_ = hoverButton;
                 hoverCard_ = hoverCard;
                 hoverInput_ = hoverInput;
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            if (hoverPresetButton != hoverPresetButton_ ||
+                hoverPresetCombo != hoverPresetCombo_ ||
+                hoverPresetMenu != hoverPresetMenu_ || hoverField != hoverField_) {
+                hoverPresetButton_ = hoverPresetButton;
+                hoverPresetCombo_ = hoverPresetCombo;
+                hoverPresetMenu_ = hoverPresetMenu;
+                hoverField_ = hoverField;
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
@@ -983,6 +1563,11 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                     default: break;
                 }
                 if (key == VK_TAB || key == VK_RETURN) {
+                    // Commit a pending rename, then leave inline editing. Text
+                    // field edits are applied per keystroke (notifyFlagsChanged),
+                    // so no extra flush is required here.
+                    if (focusField_ == kFocusRename) renameActiveBuildPreset(customFlags_);
+                    focusField_ = kFocusFieldNone;
                     flagsFocused_ = false;
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
@@ -1015,7 +1600,8 @@ LRESULT ToolchainDialog::handleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                 }
             }
             if (key == VK_TAB) {
-                flagsFocused_ = true;
+                // v1.4.0: Tab enters the first structured preset field again.
+                focusPresetField(static_cast<int>(PresetField::Defines));
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }

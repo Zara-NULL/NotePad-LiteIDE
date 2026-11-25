@@ -512,6 +512,173 @@ bool LooksLikeIniSection(std::string_view line) {
     return true;
 }
 
+// True for a single-line TOML table header (`[a.b]`, `["quoted key"]`,
+// `[[array-of-table]]`). Unlike the INI check this accepts dotted and quoted
+// keys while still rejecting JSON-ish arrays (`[1, 2]`).
+bool LooksLikeTomlTableHeader(std::string_view line) {
+    if (line.size() <= 2 || line.front() != '[' || line.back() != ']') return false;
+    const bool arrayTable = line.size() >= 4 && line[1] == '[';
+    const std::size_t open = arrayTable ? 2 : 1;
+    const std::size_t close = line.size() - (arrayTable ? 2 : 1);
+    if (open >= close) return false;
+    const std::string_view body = line.substr(open, close - open);
+    std::size_t segmentStart = 0;
+    while (segmentStart <= body.size()) {
+        const std::size_t dot = body.find('.', segmentStart);
+        const std::size_t end = dot == std::string_view::npos ? body.size() : dot;
+        const std::string_view segment = body.substr(segmentStart, end - segmentStart);
+        if (segment.empty()) return false;
+        if ((segment.front() == '"' && segment.back() == '"') ||
+            (segment.front() == '\'' && segment.back() == '\'')) {
+            // Quoted key: keep it simple, only require the matching quotes.
+        } else {
+            for (const char c : segment) {
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsAsciiDigit(c) || c == '_' ||
+                      c == '-')) {
+                    return false;
+                }
+            }
+        }
+        if (dot == std::string_view::npos) break;
+        segmentStart = dot + 1;
+    }
+    return true;
+}
+
+bool IsTomlBooleanValue(std::string_view value) {
+    return value == "true" || value == "false";
+}
+
+// Extension-less TOML sniffing (TOML-R9-02 / BR-72 / RAC-63): a `[[table]]`,
+// a known TOML/Cargo section name (`[package]`), or a section followed by a
+// quoted/array/inline-table value means TOML. `[core]` + bare `name=demo`
+// keeps the legacy INI classification.
+bool PrefixLooksLikeToml(std::string_view prefix) {
+    constexpr std::string_view kKnownTomlTables[] = {
+        "package", "dependencies", "dev-dependencies", "build-dependencies", "workspace",
+        "features", "profile", "tool", "target", "lib", "bin", "patch", "replace"};
+    bool sawSection = false;
+    bool sawTomlValue = false;
+    bool sawKnownTable = false;
+    std::size_t lineStart = 0;
+    while (lineStart <= prefix.size()) {
+        std::size_t lineEnd = prefix.find('\n', lineStart);
+        if (lineEnd == std::string_view::npos) lineEnd = prefix.size();
+        std::string_view line = prefix.substr(lineStart, lineEnd - lineStart);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        const std::string_view body = TrimLeadingSpaces(line);
+        if (!body.empty() && body.front() != '#') {
+            if (body.size() >= 4 && body.substr(0, 2) == "[[" && body.back() == ']') {
+                return true;  // array-of-tables is uniquely TOML
+            }
+            if (LooksLikeTomlTableHeader(body)) {
+                sawSection = true;
+                const std::string_view inner = body.substr(
+                    1, body.size() - 2 - ((body.size() >= 4 && body[1] == '[') ? 1 : 0));
+                const std::size_t dot = inner.find('.');
+                const std::string_view first =
+                    inner.substr(0, dot == std::string_view::npos ? inner.size() : dot);
+                for (const std::string_view known : kKnownTomlTables) {
+                    if (first == known) {
+                        sawKnownTable = true;
+                        break;
+                    }
+                }
+            } else {
+                const std::size_t equals = body.find('=');
+                if (equals != std::string_view::npos && equals > 0) {
+                    std::string_view value = body.substr(equals + 1);
+                    value = TrimLeadingSpaces(value);
+                    if (!value.empty()) {
+                        const char front = value.front();
+                        if (front == '"' || front == '\'' || front == '[' || front == '{' ||
+                            IsTomlBooleanValue(value)) {
+                            sawTomlValue = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (lineEnd >= prefix.size()) break;
+        lineStart = lineEnd + 1;
+    }
+    return (sawSection && (sawTomlValue || sawKnownTable)) || sawTomlValue;
+}
+
+// Dockerfile instructions (case-insensitive) that may start a line.
+bool DockerInstructionWord(std::string_view word) {
+    constexpr std::string_view kInstructions[] = {
+        "FROM", "RUN", "CMD", "LABEL", "MAINTAINER", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT",
+        "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL"};
+    for (const std::string_view candidate : kInstructions) {
+        if (EqualsIgnoreCaseAscii(word, candidate)) return true;
+    }
+    return false;
+}
+
+// Validates `FROM <image> [AS <stage>]`: the old code accepted any prose line
+// starting with "FROM " (HL-R9-01 / BR-78).
+bool ValidDockerFromArguments(std::string_view rest) {
+    std::string_view tokens[4];
+    std::size_t tokenCount = 0;
+    std::size_t cursor = 0;
+    while (cursor < rest.size() && tokenCount < std::size(tokens)) {
+        while (cursor < rest.size() && (rest[cursor] == ' ' || rest[cursor] == '\t')) ++cursor;
+        if (cursor >= rest.size()) break;
+        const std::size_t start = cursor;
+        while (cursor < rest.size() && rest[cursor] != ' ' && rest[cursor] != '\t') ++cursor;
+        tokens[tokenCount++] = rest.substr(start, cursor - start);
+    }
+    if (tokenCount == 0 || tokenCount > 3) return false;
+    const std::string_view image = tokens[0];
+    for (const char c : image) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsAsciiDigit(c) || c == '.' ||
+              c == '_' || c == '-' || c == '/' || c == ':' || c == '@' || c == '$' || c == '(' ||
+              c == ')' || c == '{' || c == '}')) {
+            return false;
+        }
+    }
+    if (tokenCount == 1) return true;
+    if (tokenCount == 3) return EqualsIgnoreCaseAscii(tokens[1], "AS");
+    return false;
+}
+
+// A Dockerfile needs a valid `FROM <image> [AS stage]` plus at least one
+// following instruction line; plain prose starting with FROM/ADD/... no longer
+// sniffs as Dockerfile (HL-R9-01 / BR-78).
+bool PrefixLooksLikeDockerfile(std::string_view prefix) {
+    bool sawFrom = false;
+    std::size_t laterInstructions = 0;
+    std::size_t lineStart = 0;
+    while (lineStart <= prefix.size()) {
+        std::size_t lineEnd = prefix.find('\n', lineStart);
+        if (lineEnd == std::string_view::npos) lineEnd = prefix.size();
+        std::string_view line = prefix.substr(lineStart, lineEnd - lineStart);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        const std::string_view body = TrimLeadingSpaces(line);
+        if (!body.empty() && body.front() != '#') {
+            const std::size_t space = body.find_first_of(" \t");
+            const std::string_view word = body.substr(0, space == std::string_view::npos ? body.size() : space);
+            if (space == std::string_view::npos || !DockerInstructionWord(word)) return false;
+            std::string_view rest = body.substr(space);
+            while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+            if (rest.empty()) return false;
+            if (EqualsIgnoreCaseAscii(word, "FROM")) {
+                if (!ValidDockerFromArguments(rest)) return false;
+                sawFrom = true;
+            } else if (sawFrom) {
+                ++laterInstructions;
+            } else if (!EqualsIgnoreCaseAscii(word, "ARG")) {
+                // Only ARG may legally precede the first FROM.
+                return false;
+            }
+        }
+        if (lineEnd >= prefix.size()) break;
+        lineStart = lineEnd + 1;
+    }
+    return sawFrom && laterInstructions > 0;
+}
+
 }  // namespace
 
 LanguageId LanguageFromContent(std::string_view prefix) {
@@ -530,13 +697,19 @@ LanguageId LanguageFromContent(std::string_view prefix) {
         ContainsIgnoreCase(trimmed.substr(0, 6), "<html")) {
         return LanguageId::Html;
     }
+    // TOML before INI: `[package]` + `name = "demo"` is a Cargo-style TOML
+    // document, while a bare INI section + unquoted values stays INI
+    // (TOML-R9-02 / BR-72 / RAC-63).
+    if (PrefixLooksLikeToml(prefix)) {
+        return LanguageId::Toml;
+    }
     if (LooksLikeIniSection(trimmed)) {
         return LanguageId::Ini;
     }
-    for (const char* instruction : {"FROM ", "RUN ", "COPY ", "ADD ", "ENTRYPOINT ", "CMD ", "WORKDIR ",
-                                    "ENV ", "ARG ", "EXPOSE ", "VOLUME ", "USER ", "LABEL "}) {
-        if (trimmed.rfind(instruction, 0) == 0) return LanguageId::Dockerfile;
-    }
+    // A Dockerfile needs a valid FROM (optionally preceded by ARG) plus at
+    // least one following instruction line; prose like "FROM the docs" no
+    // longer sniffs as Dockerfile (HL-R9-01 / BR-78).
+    if (PrefixLooksLikeDockerfile(prefix)) return LanguageId::Dockerfile;
     // Makefile detection looks at the whole 4 KB prefix: only a real rule
     // (target line) followed by a tab-indented recipe counts. Neither a lone
     // `key: value` nor a tab-indented first line is enough any more.

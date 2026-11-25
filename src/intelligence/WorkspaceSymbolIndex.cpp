@@ -303,12 +303,13 @@ public:
             return true;
         };
         // Scans a single-line quoted literal (`quote`), honouring backslash
-        // escapes. Returns the exclusive end offset (newline not consumed).
-        const auto scanSingleLineString = [&](Size start, char quote) -> Size {
+        // escapes unless `literalNoEscapes` is set (TOML `'...'`).
+        const auto scanSingleLineString = [&](Size start, char quote,
+                                              bool literalNoEscapes = false) -> Size {
             Size j = start + 1;
             while (j < size) {
                 const char c = text_[j];
-                if (c == '\\' && j + 1 < size) {
+                if (!literalNoEscapes && c == '\\' && j + 1 < size) {
                     j += 2;
                     continue;
                 }
@@ -318,15 +319,24 @@ public:
             }
             return size;
         };
-        const auto scanTripleString = [&](Size start, char quote) -> Size {
-            const std::string_view triple = (quote == '"') ? "\"\"\"" : "'''";
+        // Triple-quoted strings: `'''` is a TOML literal (no escapes), `"""`
+        // honours escapes; both accept a 3-5 quote closing run
+        // (TOML-R9-01 / BR-71 / RAC-62).
+        const auto scanTripleString = [&](Size start, char quote,
+                                          bool literalNoEscapes = false) -> Size {
             Size j = start + 3;
             while (j < size) {
-                if (text_[j] == '\\' && j + 1 < size) {
+                if (!literalNoEscapes && text_[j] == '\\' && j + 1 < size) {
                     j += 2;
                     continue;
                 }
-                if (text_.compare(j, 3, triple) == 0) return j + 3;
+                if (text_[j] == quote) {
+                    Size run = 0;
+                    while (j + run < size && text_[j + run] == quote) ++run;
+                    if (run >= 3) return j + run;
+                    j += run;
+                    continue;
+                }
                 ++j;
             }
             return size;
@@ -372,6 +382,10 @@ public:
                 }
                 ++j;
             }
+            // Degenerate empty raw literal `""""""`: the opening run is
+            // opener + closer, so stop at the run instead of masking the rest
+            // of the file (HL-R9-01 / BR-78).
+            if (quoteCount >= 6) return firstQuote + quoteCount;
             return size;
         };
         const auto scanLuaLong = [&](Size start) -> Size {
@@ -541,14 +555,15 @@ public:
                         continue;
                     }
                 }
-                const Size end = scanTripleString(i, c);
+                const Size end = scanTripleString(i, c, traits_.tomlTriple && c == '\'');
                 emit(text_.substr(i, end - i), tokenLine, tokenColumn, TokenKind::String, directive);
                 mask(i, end);
                 advance(end);
                 continue;
             }
             if (c == '"' || c == '\'') {
-                const Size end = scanSingleLineString(i, c);
+                // TOML literal `'...'`: no backslash escapes (TOML-R9-01).
+                const Size end = scanSingleLineString(i, c, traits_.tomlTriple && c == '\'');
                 emit(text_.substr(i, end - i), tokenLine, tokenColumn, TokenKind::String, directive);
                 mask(i, end);
                 advance(end);

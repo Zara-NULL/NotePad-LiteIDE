@@ -4,6 +4,7 @@
 #include "ui/MainWindow.hpp"
 
 #include "ui/SettingsTab.hpp"
+#include "ui/ShortcutMapDialog.hpp"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -28,6 +29,8 @@
 #include "core/StringUtil.hpp"
 #include "core/ThreadPool.hpp"
 #include "editor/SearchEngine.hpp"
+#include "toolchain/BuildManager.hpp"
+#include "toolchain/CompilerFlagPolicy.hpp"
 #include "editor/TextDocument.hpp"
 #include "editor/TextEditOperations.hpp"
 #include "editor/ViewModel.hpp"
@@ -59,6 +62,12 @@ constexpr UINT_PTR kTimerBreadcrumb = 4;
 std::string BracketWrap(const std::string& text) { return "[" + text + "]"; }
 
 std::vector<std::string> splitFlags(const std::string& text) {
+    // v1.4.0 (RAC-67): delegate to the quote-aware splitter so paths such as
+    // -I"C:\Program Files\SDK\include" stay one argument.
+    return npide::CompilerFlagPolicy::splitFlags(text);
+}
+
+[[maybe_unused]] std::vector<std::string> splitFlagsLegacy(const std::string& text) {
     std::vector<std::string> flags;
     std::string current;
     for (const char ch : text) {
@@ -535,7 +544,7 @@ void MainWindow::bindCommands() {
     c.bind(Command::FindReferences, [this]() { findReferences(); });
     c.bind(Command::Outline, [this]() { showOutlinePopup(); });
     c.bind(Command::WorkspaceSymbol, [this]() { showWorkspaceSymbolPopup(); });
-    c.bind(Command::QuickFix, [this]() { showQuickFixMenu(); });
+    c.bind(Command::QuickFix, [this]() { showQuickFixMenu(true); });
     c.bind(Command::ToggleWordWrap, [this]() {
         services_->settings.editor.wordWrap = !services_->settings.editor.wordWrap;
         editor_.setSettings(services_->settings.editor);
@@ -592,21 +601,45 @@ void MainWindow::bindCommands() {
     });
     c.bind(Command::StopBuild, [this]() { stopBuild(); });
     c.bind(Command::BuildDebugPreset, [this]() {
-        buildDebugPreset_ = true;
-        if (settingsTab_) settingsTab_->setBuildDebugPreset(true);
-        customBuildFlags_ = defaultBuildFlags(true);
-        if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(customBuildFlags_);
+        // v1.4.0 (BR-74): prefer the structured preset; fall back to the legacy
+        // mirror only when the user renamed/removed the built-in presets.
+        if (!services_->settings.setActivePreset("debug")) {
+            buildDebugPreset_ = true;
+            customBuildFlags_ = defaultBuildFlags(true);
+        }
+        if (const BuildPreset* active = services_->settings.activePreset()) {
+            if (active->id == "debug") buildDebugPreset_ = true;
+            customBuildFlags_ = active->legacyFlagsText();
+        }
+        if (settingsTab_) settingsTab_->setBuildDebugPreset(buildDebugPreset_);
+        if (toolchainDialog_.visible()) {
+            toolchainDialog_.setBuildPresets(services_->settings.presets,
+                                             services_->settings.effectiveActivePresetId());
+            toolchainDialog_.setCustomFlags(customBuildFlags_);
+        }
         setTransientMessage("已切换 Debug 预设: " + customBuildFlags_);
         saveSettings();
     });
     c.bind(Command::BuildReleasePreset, [this]() {
-        buildDebugPreset_ = false;
-        if (settingsTab_) settingsTab_->setBuildDebugPreset(false);
-        customBuildFlags_ = defaultBuildFlags(false);
-        if (toolchainDialog_.visible()) toolchainDialog_.setCustomFlags(customBuildFlags_);
+        if (!services_->settings.setActivePreset("release")) {
+            buildDebugPreset_ = false;
+            customBuildFlags_ = defaultBuildFlags(false);
+        }
+        if (const BuildPreset* active = services_->settings.activePreset()) {
+            if (active->id == "release") buildDebugPreset_ = false;
+            customBuildFlags_ = active->legacyFlagsText();
+        }
+        if (settingsTab_) settingsTab_->setBuildDebugPreset(buildDebugPreset_);
+        if (toolchainDialog_.visible()) {
+            toolchainDialog_.setBuildPresets(services_->settings.presets,
+                                             services_->settings.effectiveActivePresetId());
+            toolchainDialog_.setCustomFlags(customBuildFlags_);
+        }
         setTransientMessage("已切换 Release 预设: " + customBuildFlags_);
         saveSettings();
     });
+    // v1.4.0 (SR-22 / BR-75): ACP agent dock toggle (Ctrl+Shift+A by default).
+    c.bind(Command::ToggleAgentPanel, [this]() { toggleAgentPanel(); });
     c.bind(Command::ToolchainPanel, [this]() { openToolchainDialog(); });
     c.bind(Command::RefreshToolchain, [this]() { refreshToolchain(true); });
     c.bind(Command::TrustWorkspace, [this]() { trustWorkspace(); });
@@ -722,6 +755,7 @@ void MainWindow::buildMenus() {
         MenuDefinition view;
         view.title = L"视图";
         view.items = {item(Command::ToggleSidebar), item(Command::TogglePanel),
+                      item(Command::ToggleAgentPanel),
                       item(Command::ToggleBreadcrumb), item(Command::ToggleFocusMode),
                       separator(), item(Command::ToggleWordWrap), item(Command::ToggleWhitespace),
                       item(Command::ToggleIndentGuides), separator(), item(Command::ZoomIn),
@@ -959,6 +993,11 @@ void MainWindow::onStatusRegionClick(int region) {
         case StatusBar::RegionTrust:
             trustWorkspace();
             break;
+        case StatusBar::RegionLsp:
+            // v1.4.0 (BR-73 / LSP-R9-03): per-language LSP state, block reason and
+            // manual server path configuration.
+            openLspStatusPanel();
+            break;
         case StatusBar::RegionEncoding: {
             TabState* tab = activeTab();
             if (tab == nullptr || !tab->document) return;
@@ -1031,6 +1070,12 @@ void MainWindow::onStatusRegionClick(int region) {
                 const LanguageId language = languages[static_cast<std::size_t>(selected - 1)];
                 tab->document->setLanguage(language);
                 if (tab->analyzer) tab->analyzer->setLanguage(language);
+                // v1.4.0 (LSP-R9-03): the LSP server is language-bound; re-open the
+                // document with the new language's client (drop the opened mark).
+                if (!tab->document->isUntitled()) {
+                    lspOpenedFiles_.erase(npide::path::PathToUtf8(tab->document->path()));
+                }
+                notifyLspDocumentOpen(*tab);
                 updateStatusBar();
                 rebuildBreadcrumbs();
                 relayoutAndPaint();
@@ -1325,14 +1370,12 @@ void MainWindow::showWorkspaceSymbolPopup() {
     invalidateAll();
 }
 
-void MainWindow::showQuickFixMenu() {
-    // v1.3.0 T3.1 (UI-R8-01 / BR-66): Ctrl+. opens the fix list from the keyboard.
-    // Passing OpenTrigger::LeftClick made ThemedPopupMenu arm ignoreLeftRelease_,
-    // which swallowed the very first WM_LBUTTONUP, so the menu needed two clicks.
-    // A Ctrl chord is the keyboard entry point; the gutter light bulb and the
-    // editor context menu are mouse entry points and keep LeftClick (a physical
-    // button down still arms the guard in that case).
-    const bool fromKeyboard = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+void MainWindow::showQuickFixMenu(bool fromKeyboard) {
+    // v1.4.0 (BR-76 / UI-R9-01): the trigger source is explicit. It used to be
+    // inferred from GetKeyState(VK_CONTROL), so any non-Ctrl binding of the
+    // QuickFix command (e.g. F1 or Alt+Enter) still armed the LeftClick release
+    // guard and swallowed the first click.
+    (void)fromKeyboard;
     TabState* tab = activeTab();
     if (tab == nullptr || !tab->document || tab->autoFix == nullptr) return;
     const std::vector<Diagnostic> diagnostics = activeDiagnostics();
@@ -1693,11 +1736,21 @@ void MainWindow::startBuild(bool runAfter) {
         trustWorkspace();
     }
     BuildTarget target;
-    target.sourceFile = tab->document->path();
-    target.toolchainId = activeToolchainId_;
-    target.debugBuild = buildDebugPreset_;
+    // v1.4.0 (BR-74 / RAC-67): structured preset drives standards/optimization,
+    // link order (-l after source), output name and run arguments.
+    const BuildPreset* activePreset = services_->settings.activePreset();
+    if (activePreset != nullptr) {
+        target = BuildManager::makePresetTarget(tab->document->path(), *activePreset, false);
+        target.toolchainId = activeToolchainId_;
+        buildDebugPreset_ = activePreset->id == "debug";
+        customBuildFlags_ = activePreset->legacyFlagsText();
+    } else {
+        target.sourceFile = tab->document->path();
+        target.toolchainId = activeToolchainId_;
+        target.debugBuild = buildDebugPreset_;
+        target.extraFlags = splitFlags(customBuildFlags_);
+    }
     target.runAfterBuild = false;
-    target.extraFlags = splitFlags(customBuildFlags_);
     buildRunAfter_ = runAfter;
     building_ = true;
     buildPanel_.clearProblems();
@@ -1931,6 +1984,10 @@ void MainWindow::onToolchainProbeFinished(const ProbeReport& report) {
 void MainWindow::openToolchainDialog() {
     if (toolchainSnapshot_ == nullptr) refreshToolchain(true);
     if (customBuildFlags_.empty()) customBuildFlags_ = defaultBuildFlags(buildDebugPreset_);
+    // v1.4.0 (BR-74): the dialog edits the structured preset list directly, so it
+    // must open with the persisted presets and the active one selected.
+    toolchainDialog_.setBuildPresets(services_->settings.presets,
+                                     services_->settings.effectiveActivePresetId());
     toolchainDialog_.setCustomFlags(customBuildFlags_);
     toolchainDialog_.show(hwnd_, toolchainSnapshot_, activeToolchainId_);
     toolchainDialog_.setRefreshing(toolchainRefreshing_);
@@ -2396,6 +2453,11 @@ void MainWindow::applyHotReloadedSettings() {
     }
     configReloadFailed_ = false;
     services_->settings = AppSettings::FromConfig(*services_->config);
+    // v1.4.0 (UI-R9-01): a hot-reloaded config may change keybindings; re-apply
+    // the overrides, refresh the open shortcut map and rebuild the menu labels.
+    commands_.installOverrides(services_->settings.keybindings);
+    if (shortcutDialog_) shortcutDialog_->requestRefresh();
+    buildMenus();
     // FUNC-R5-04: full live re-apply, including the named theme / code theme /
     // overlay scrollbars / persisted splitter sizes and the embedded settings tab.
     const std::string themeName = services_->config->getString("appearance.themeName", "");

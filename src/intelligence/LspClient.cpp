@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,6 +34,7 @@
 #include "intelligence/LspTypes.hpp"
 #include "platform/ProcessRunner.hpp"
 #include "security/Limits.hpp"
+#include "security/SanitizedLogger.hpp"
 
 #pragma warning(push)
 #pragma warning(disable : 4244 4267 4456 4458 4459 4611 4820)
@@ -86,11 +88,52 @@ json rangeJson(const LspRange& range) {
     return value;
 }
 
+// T2.2 / SR-21 (LSP-R9-02): the v1.3.0 list stripped PATHEXT/COMSPEC/HOME from
+// every server child, so rust-analyzer could not find its rustup toolchain and
+// gopls / csharp-ls / pyright / clangd failed on missing profile variables.
+// Keep the full documented core environment for LSP children.
 std::vector<std::string> minimalEnvironmentKeys() {
-    return {"PATH",        "SystemRoot",  "windir",       "TEMP",       "TMP",
-            "USERPROFILE", "APPDATA",     "LOCALAPPDATA", "ProgramData", "ProgramFiles",
-            "ProgramFiles(x86)", "ProgramW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-            "PROCESSOR_IDENTIFIER", "SystemDrive"};
+    return {"PATH",
+            "PATHEXT",
+            "COMSPEC",
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "OS",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "USERNAME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "PROCESSOR_IDENTIFIER",
+            // Language / package-manager toolchain anchors (RAC-65).
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "GOROOT",
+            "DOTNET_ROOT",
+            "DOTNET_CLI_HOME",
+            "NUGET_PACKAGES",
+            "VIRTUAL_ENV",
+            "CONDA_PREFIX",
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "NODE_PATH",
+            "NVM_HOME",
+            "NVM_SYMLINK",
+            "MSYS2_ROOT",
+            "LUA_PATH",
+            "LUA_CPATH"};
 }
 
 std::vector<std::pair<std::string, std::string>> minimalEnvironment() {
@@ -156,6 +199,55 @@ struct LspClient::Impl {
 
     mutable std::mutex docsMutex;
     std::map<std::string, std::string> documents;  // uri -> latest UTF-8 text
+    // T2.3 / BR-73: the exact set of uris whose didOpen reached the wire. The
+    // 400 ms external-change poll re-enters openDocument repeatedly while the
+    // server warms up; without this set every poll re-sent didOpen and made
+    // servers rebuild their state / re-publish diagnostics in a loop.
+    std::set<std::string> openedOnWire;  // guarded by docsMutex
+
+    // T2.3 / BR-73 (LSP-R9-03): stderr is no longer discarded. A capped ring
+    // buffer keeps the newest sanitized lines for the diagnostics panel, and
+    // only the first few lines are forwarded to the redacting logger so a
+    // chatty server cannot flood the log inside one process.
+    mutable std::mutex stderrMutex;
+    std::string stderrTail;
+    std::size_t stderrLoggedBytes = 0;
+    std::size_t stderrDroppedBytes = 0;
+
+    void recordStderr(std::string_view chunk) {
+        std::string tail;
+        std::size_t forwardBytes = 0;
+        {
+            std::lock_guard<std::mutex> lock(stderrMutex);
+            stderrTail.append(chunk);
+            constexpr std::size_t kTailLimit = 4096;
+            if (stderrTail.size() > kTailLimit) {
+                const std::size_t drop = stderrTail.size() - kTailLimit;
+                stderrTail.erase(0, drop);
+                stderrDroppedBytes += drop;
+            }
+            constexpr std::size_t kLogForwardLimit = 8 * 1024;
+            if (stderrLoggedBytes < kLogForwardLimit) {
+                forwardBytes = std::min(kLogForwardLimit - stderrLoggedBytes, chunk.size());
+                stderrLoggedBytes += forwardBytes;
+                tail.assign(chunk.substr(0, forwardBytes));
+            }
+        }
+        if (forwardBytes == 0) return;
+        std::string line;
+        line.reserve(tail.size());
+        for (const char c : tail) {
+            if (c == '\r') continue;
+            line.push_back(c == '\n' ? ' ' : c);
+        }
+        if (line.empty()) return;
+        Log::warn("lsp", "server stderr: " + SanitizedLogger::sanitize(line));
+    }
+
+    std::string stderrSummary() const {
+        std::lock_guard<std::mutex> lock(stderrMutex);
+        return stderrTail;
+    }
 
     // didOpen / didChange arriving while the initialize handshake is still in
     // flight must be delayed: per LSP spec no document notification may be sent
@@ -205,6 +297,12 @@ struct LspClient::Impl {
     }
 
     void sendDidOpen(const std::string& uri, const PendingOpen& open) {
+        {
+            // T2.3: remember the wire-open so repeated warm-up polls never send
+            // a second didOpen for the same uri.
+            std::lock_guard<std::mutex> lock(docsMutex);
+            openedOnWire.insert(uri);
+        }
         json params = json::object();
         json document = json::object();
         document["uri"] = uri;
@@ -351,19 +449,39 @@ struct LspClient::Impl {
             }
             json values = json::array();
             for (std::size_t i = 0; i < items; ++i) values.push_back(settings);
-            send(lsp::makeResultResponse(message.id, values.dump()));
+            send(lsp::makeResultForRequest(message, values.dump()));
             return;
         }
         if (message.method == "workspace/workspaceFolders") {
-            send(lsp::makeResultResponse(message.id, "null"));
+            // T2.1 / SR-20: answer with the real workspace folders instead of a
+            // hard-coded `null`. The v1.3.0 client advertised
+            // `workspace.workspaceFolders = true` and then always returned null,
+            // so servers that indexed per folder refused to open the project.
+            json folders = json::array();
+            if (!config.rootUri.empty()) {
+                json folder = json::object();
+                folder["uri"] = config.rootUri;
+                folder["name"] = "workspace";
+                folders.push_back(std::move(folder));
+            }
+            if (folders.empty()) {
+                send(lsp::makeResultForRequest(message, "null"));
+            } else {
+                send(lsp::makeResultForRequest(message, folders.dump()));
+            }
             return;
         }
         if (message.method == "client/registerCapability" || message.method == "client/unregisterCapability" ||
-            message.method == "window/workDoneProgress/create") {
-            send(lsp::makeResultResponse(message.id, "null"));
+            message.method == "window/workDoneProgress/create" ||
+            message.method == "window/showMessageRequest" ||
+            message.method == "workspace/codeLens/refresh" ||
+            message.method == "workspace/inlayHint/refresh" ||
+            message.method == "workspace/semanticTokens/refresh") {
+            send(lsp::makeResultForRequest(message, "null"));
             return;
         }
-        send(lsp::makeErrorResponse(message.id, kLspMethodNotFound, "method not supported"));
+        // T2.1: echo the request id type (integer incl. 0 / string).
+        send(lsp::makeErrorForRequest(message, kLspMethodNotFound, "method not supported"));
     }
 
     void handleNotification(const lsp::Message& message) {
@@ -399,7 +517,13 @@ struct LspClient::Impl {
     }
 
     void onOutput(std::string_view chunk, bool isStderr) {
-        if (isStderr) return;
+        // T2.3 / BR-73: stderr used to be dropped with `if (isStderr) return;`.
+        // It is now sanitized into a capped ring buffer + the redacting logger so
+        // "LSP 未连接" always has a diagnosable cause in the panel.
+        if (isStderr) {
+            recordStderr(chunk);
+            return;
+        }
         // Serialise the complete decode loop: concurrent DeliverChunk callbacks
         // used to mutate the same std::string from multiple pool threads.
         // handleMessage only posts callbacks / writes stdin (writeMutex), so it
@@ -416,6 +540,12 @@ struct LspClient::Impl {
         if (stopping.load()) {
             setState(LspServerState::Stopped, "已停止");
             failPending();
+            {
+                std::lock_guard<std::mutex> lock(docsMutex);
+                documents.clear();
+                pendingOpens.clear();
+                openedOnWire.clear();
+            }
             return;
         }
         int crashes = 0;
@@ -432,6 +562,15 @@ struct LspClient::Impl {
             crashes = static_cast<int>(crashTimes.size());
         }
         failPending();
+        // T2.3 / BR-73: a dead server has no open documents any more. Clearing
+        // both maps is what allows the manager to reopen every tab and lets a
+        // restarted client start from a clean wire state.
+        {
+            std::lock_guard<std::mutex> lock(docsMutex);
+            documents.clear();
+            pendingOpens.clear();
+            openedOnWire.clear();
+        }
         if (crashes >= limits::kLspCrashCircuitThreshold) {
             circuitOpen.store(true);
             setState(LspServerState::CircuitOpen,
@@ -471,6 +610,14 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
     impl_->config = config;
     impl_->stopping.store(false);
     impl_->decoder.reset();
+    {
+        // A fresh child process has no open documents: never replay the previous
+        // session's didOpen bookkeeping into the new process.
+        std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        impl_->documents.clear();
+        impl_->pendingOpens.clear();
+        impl_->openedOnWire.clear();
+    }
 
     ProcessOptions options;
     options.executable = pathToUtf8(config.executable);
@@ -525,17 +672,27 @@ std::string LspClient::makeInitializeParamsJson(const LspServerConfig& config) {
     clientInfo["name"] = "NotePad-LiteIDE";
     clientInfo["version"] = NPIDE_VERSION_STRING;
     params["clientInfo"] = std::move(clientInfo);
-    params["rootUri"] = config.rootUri;
+    // T2.1 / SR-20: a single file opened outside any project MUST send a legal
+    // `rootUri: null`. The v1.3.0 LspManager built "file:///" from an empty
+    // path, which every server rejected as an invalid project root.
+    if (config.rootUri.empty()) {
+        params["rootUri"] = nullptr;
+    } else {
+        params["rootUri"] = config.rootUri;
+    }
     params["initializationOptions"] = std::move(initializationOptions);
     params["trace"] = "off";
-    json workspaceFolders = json::array();
-    if (!config.rootUri.empty()) {
+    if (config.rootUri.empty()) {
+        // No workspace folder to announce (per spec: WorkspaceFolder[] | null).
+        params["workspaceFolders"] = nullptr;
+    } else {
+        json workspaceFolders = json::array();
         json folder = json::object();
         folder["uri"] = config.rootUri;
         folder["name"] = "workspace";
         workspaceFolders.push_back(std::move(folder));
+        params["workspaceFolders"] = std::move(workspaceFolders);
     }
-    params["workspaceFolders"] = std::move(workspaceFolders);
 
     json capabilities = json::object();
     json textDocument = json::object();
@@ -634,6 +791,10 @@ void LspClient::didOpen(const std::string& uri, const std::string& languageId, s
             open.version = version;
             return;
         }
+        // T2.3 / BR-73: idempotent didOpen. The 400 ms warm-up poll calls
+        // openDocument repeatedly; a duplicate didOpen would reset the server
+        // document state and re-run the full diagnostics pass every time.
+        if (impl_->openedOnWire.count(uri) != 0) return;
     }
     Impl::PendingOpen open;
     open.languageId = languageId;
@@ -647,7 +808,8 @@ void LspClient::didChange(const std::string& uri, std::string_view text, int ver
     {
         std::lock_guard<std::mutex> lock(impl_->docsMutex);
         if (impl_->state.load() != LspServerState::Ready) {
-            // Keep the queued full text in sync; no wire traffic before Ready.
+            // T2.3: while Starting, coalesce every edit into the queued didOpen
+            // (one full-text didOpen on Ready) instead of losing the changes.
             const auto found = impl_->pendingOpens.find(uri);
             if (found != impl_->pendingOpens.end()) {
                 found->second.text = std::string(text);
@@ -655,8 +817,8 @@ void LspClient::didChange(const std::string& uri, std::string_view text, int ver
             }
             return;
         }
+        if (impl_->openedOnWire.count(uri) == 0) return;
     }
-    if (impl_->state.load() != LspServerState::Ready) return;
     json params = json::object();
     json identifier = json::object();
     identifier["uri"] = uri;
@@ -671,12 +833,14 @@ void LspClient::didChange(const std::string& uri, std::string_view text, int ver
 }
 
 void LspClient::didClose(const std::string& uri) {
+    bool wasOpen = false;
     {
         std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        wasOpen = impl_->openedOnWire.erase(uri) != 0;
         impl_->documents.erase(uri);
         impl_->pendingOpens.erase(uri);
     }
-    if (impl_->state.load() != LspServerState::Ready) return;
+    if (!wasOpen || impl_->state.load() != LspServerState::Ready) return;
     json params = json::object();
     json document = json::object();
     document["uri"] = uri;
@@ -685,12 +849,33 @@ void LspClient::didClose(const std::string& uri) {
 }
 
 void LspClient::didSave(const std::string& uri) {
+    // T2.3 / BR-73: didSave is a real document-sync event now (Ctrl+S must
+    // trigger a fresh diagnostics pass). Only valid for a document the server
+    // actually knows about and only after Ready.
+    {
+        std::lock_guard<std::mutex> lock(impl_->docsMutex);
+        if (impl_->state.load() != LspServerState::Ready) return;
+        if (impl_->openedOnWire.count(uri) == 0) return;
+    }
     json params = json::object();
     json document = json::object();
     document["uri"] = uri;
     params["textDocument"] = std::move(document);
     impl_->send(lsp::makeNotification("textDocument/didSave", params.dump()));
 }
+
+void LspClient::resetCircuit() {
+    impl_->circuitOpen.store(false);
+    {
+        std::lock_guard<std::mutex> lock(impl_->crashMutex);
+        impl_->crashTimes.clear();
+    }
+    if (impl_->state.load() == LspServerState::CircuitOpen) {
+        impl_->setState(LspServerState::Stopped, "熔断已重置");
+    }
+}
+
+std::string LspClient::recentStderr() const { return impl_->stderrSummary(); }
 
 void LspClient::requestCompletion(const std::string& uri, std::size_t line, std::size_t utf16Char,
                                   CompletionCallback callback) {

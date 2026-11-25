@@ -25,6 +25,18 @@ struct CommandLineOptions {
     bool safeMode = false;              // --safe-mode (no LSP / no probing)
     bool benchmarkMode = false;         // --benchmark (headless exit)
     bool smokeTest = false;             // --smoke (create window, exit after N ms)
+    // v1.4.0 (SR-22 / ACP-R9-01): headless ACP server mode B. `--acp-server`
+    // bypasses SingleInstance, never opens a window or a MessageBoxW and uses
+    // stdin/stdout as the NDJSON protocol channel; `--acp-workspace <dir>` names
+    // the trusted workspace root exposed to the upstream agent.
+    bool acpServer = false;             // --acp-server
+    std::filesystem::path acpWorkspace; // --acp-workspace <dir>
+    // v1.4.0 (SR-22 / ACP-R9-01): print the ACP server capability manifest as one
+    // NDJSON line on stdout and exit (screenshot / CI self-test aid).
+    bool acpPrintCaps = false;          // --acp-print-caps
+    // Screenshot/debug aids (lead wires them in the MainWindow startup hook).
+    bool openAgentPanel = false;        // --open-agent-panel
+    bool openLspPanel = false;          // --open-lsp-panel
     bool showHelp = false;              // --help
     bool showVersion = false;           // --version
     bool portable = false;
@@ -40,6 +52,10 @@ struct CommandLineOptions {
     // v1.3.0 (BR-59 / RAC-54): screenshot/interaction aid that opens the
     // interactive keyboard-shortcut map once the main window is ready.
     bool openShortcuts = false;              // --open-shortcuts
+    // v1.4.0 (RAC-61): screenshot aid - fold the given 1-based document line once
+    // the initial analysis has produced fold ranges (used to prove that a folded
+    // viewport keeps rendering code after scrolling).
+    int foldLine = -1;                       // --fold-line <line>
     bool imeSelfTest = false;                // --ime-self-test (headless IME probe)
     bool selfTestSingleInstance = false;     // --self-test-single-instance
     int smokeMilliseconds = 1500;

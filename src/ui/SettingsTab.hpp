@@ -53,6 +53,13 @@ public:
         std::function<void(RectF anchor, const std::vector<std::string>& choices,
                            const std::string& current)>
             onRequestFontDropdown;
+        // v1.4.0 (BR-74 / T3.2): the user switched the active build preset on
+        // the Toolchain page. The host only has to keep its legacy
+        // customBuildFlags_/buildDebugPreset_ mirror in sync and saveSettings();
+        // the preset details themselves already live in settings()/onChanged.
+        std::function<void(const std::string& presetId)> onActivePresetChanged;
+        // v1.4.0 (BR-74): "管理构建预设…" asks the host to open ToolchainDialog.
+        std::function<void()> onRequestToolchainDialog;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -93,7 +100,12 @@ public:
     bool sliderDraggingForTest() const { return draggingSlider_; }
     int visibleHitCountForTest() const { return static_cast<int>(hits_.size()); }
     // v1.3.0 BR-57: painted dropdown widget rectangle in DIP client space.
+    // v1.4.0 (BR-77): recomputed (cleared then clipped to contentRect_) on every
+    // paint pass so a scrolled-away row can never hand the host a stale anchor.
     RectF fontDropdownRectForTest() const { return fontDropdownRect_; }
+    // v1.4.0 (BR-74): dynamic preset-pill action ids for the UI regression test.
+    int presetPillActionForTest(int index) const;
+    int managePresetsActionForTest() const;
     // v1.1.2: action -> last painted hit rectangle (tests click the real rect
     // after a filtering repaint instead of assuming preserved layout slots).
     bool hitRectForTest(int action, RectF* out) const;
@@ -129,6 +141,16 @@ private:
     // v1.1.2 T2.3 / v1.3.0 BR-57: DirectWrite-enumerated monospace menu model
     // that preserves a custom configured family instead of overwriting it.
     std::vector<std::string> FontFamilyChoices(const std::string& current) const;
+    // v1.4.0 (BR-77 / T4.6): true only for a monospace family DirectWrite
+    // actually reports as installed. Replaces the v1.1.x hard-coded 8-name
+    // kFontFamilies[] table that treated a system font (e.g. "Sarasa Mono SC")
+    // as a custom user family and overwrote customFontFamily_.
+    bool IsInstalledMonospaceFamily(const std::string& family) const;
+    // v1.4.0 (BR-74): switches the active preset id only (never overwrites
+    // stored preset details) and funnels the state change through onChanged +
+    // onActivePresetChanged + onBuildPresetChanged.
+    void switchActivePreset(const std::string& presetId);
+    int activePresetIndex() const;
     // Keyboard fallback (Left/Right/Enter): walks the font menu model by one
     // entry without opening the popup (accessibility). Empty entries are
     // separators and are skipped.

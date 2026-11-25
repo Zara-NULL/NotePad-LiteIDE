@@ -204,6 +204,19 @@ public:
     void scrollToLine(Size line, bool center = false);
     void revealOffset(Size offset, bool select = false);
     void gotoPosition(Position position, bool select = false);
+    // v1.4.0 T0.1 (CORE-R9-01 / BR-70): visibleFirstLine() used to conflate two
+    // spaces — it returned a *document* line, while every paint/layout loop fed
+    // it back into logicalLineForVisual() as a *visual* row index, so a single
+    // collapsed block made the row numbers explode and the whole viewport went
+    // blank after scrolling. The two queries are now separate:
+    //   * visibleFirstVisualLine() — display row at the top of the viewport;
+    //   * visibleFirstDocLine()    — document line shown on that row.
+    // Render code must start from the visual index and map each row exactly once
+    // through docLineForDisplayLine()/logicalLineForVisual().
+    int visibleFirstVisualLine() const;
+    int visibleFirstDocLine() const;
+    // Backwards-compatible alias for visibleFirstDocLine() (the pre-v1.4.0
+    // contract of this public accessor).
     int visibleFirstLine() const;
     int visibleLineCount() const;
     Size lineCount() const;
@@ -413,6 +426,16 @@ private:
     void syncFoldRegionsFromAnalysis();
     void compensateFoldsForChange(const DocumentChange& change);
     void sanitizeCaretOutOfFolds();
+    // v1.4.0 T4.7 (HL-R9-01 / BR-78): keep live snippet placeholder byte offsets
+    // in sync with every buffer change (typing / Backspace / Delete / undo /
+    // redo / paste). One mapping for all edit paths means the session survives
+    // in-place placeholder edits and Tab still reaches the following tabstops.
+    void syncSnippetSlotsForChange(const DocumentChange& change);
+    void remapSnippetSlotsForChange(Size editStart, Size removedLength, Size insertedLength);
+    // undo()/redo() only emit an opaque DocumentChange (offset/length 0), so the
+    // placeholder offsets are re-derived from the before/after text diff.
+    void syncSnippetSlotsAfterTextRestore(const std::string& beforeText);
+    bool snippetEditStaysInSession(Size editStart, Size editEnd) const;
     int diagnosticAt(PointF point) const;
     float scrollbarInset() const;
     RectF verticalScrollbarRect() const;

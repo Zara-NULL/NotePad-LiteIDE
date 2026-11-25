@@ -9,7 +9,7 @@
 // length >= 3 and chroma >= 60, grouped into 12 HSV hue buckets, >= 4 strong
 // buckets required) and applies it to a raster built from the REAL
 // SyntaxRuleEngine output + REAL theme syntax palette. The end-to-end screenshot
-// pixel gate remains tools/check_highlight_colors.py in capture_v120_matrix.sh.
+// pixel gate remains tools/check_highlight_colors.py in capture_v140_matrix.sh.
 //
 // Also verifies that rendering no longer depends on treeSitterAvailable
 // (HL-R7-01): languages without a tree-sitter grammar still produce spans.

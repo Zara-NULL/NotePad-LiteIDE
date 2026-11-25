@@ -37,6 +37,27 @@ struct DiscoveredLspServer {
     std::string version;
     bool available = false;
     std::string source;  // "ProgramFiles" / "PATH" / "VS" / "npm" / "go" / "manifest"
+    // T2.2 / SR-21: discovery priority. 0 = automatic probing, 1 = servers.json
+    // (external or embedded) entry. Manual user picks live in a separate map and
+    // always outrank both: 用户手动 > servers.json > 自动探测.
+    int priority = 0;
+};
+
+// T2.3 / BR-73: one row of the LSP diagnostics panel. Purely data - the panel
+// renders it, so the whole status model is unit-testable without a window.
+struct LspServerStatus {
+    LanguageId language = LanguageId::PlainText;
+    std::string languageToken;
+    LspServerState state = LspServerState::Stopped;
+    std::string statusText;      // live client status ("就绪（clangd）" / "启动中…")
+    std::string executable;      // discovered / manual server path (UTF-8, may be empty)
+    std::string source;          // "PATH [L2]" / "manifest" / "manual" / empty
+    std::string launchError;     // last sanitized failure reason for this language
+    std::string stderrSummary;   // last sanitized server stderr lines
+    std::string installHint;     // how to install a server for this language
+    bool circuitOpen = false;
+    bool discovered = false;
+    bool manual = false;
 };
 
 // T2.6 follow-up / RAC-58: the launch plan LspManager will really use. On
@@ -68,6 +89,12 @@ public:
     std::vector<DiscoveredLspServer> discovered() const;
     std::vector<DiscoveredLspServer> discoveredFor(LanguageId language) const;
     void addManualServer(LanguageId language, const std::filesystem::path& executable);
+    // T2.3 / BR-73: manual pick with an explicit argument list (the diagnostics
+    // panel uses the 2-argument form; tests and advanced users may pass args,
+    // e.g. a server that needs `--stdio`). Non-empty arguments are treated as
+    // an explicit list and are never replaced by the language default.
+    void addManualServer(LanguageId language, const std::filesystem::path& executable,
+                         std::vector<std::string> arguments);
 
     // Human readable server suggestion / install hint for the Settings page
     // (empty when the language has no LSP support).
@@ -87,6 +114,17 @@ public:
     // Shell/Lua/Rust get an empty object. Exposed for the RAC-58 tests.
     static std::string initializationOptionsJsonFor(const DependencyContext& context,
                                                     LanguageId language);
+
+    // T2.2 / SR-21: the servers.json payload embedded into the binary at build
+    // time (cmake/GenerateLspManifest.cmake). Exposed so the embedded-manifest
+    // fallback is testable without a resources/ directory on disk.
+    static std::string_view embeddedServersJson();
+
+    // T2.2 / SR-21: 用户手动 > servers.json(priority 1) > 自动探测(0) selection
+    // over a discovered-server list. Returns servers.size() when none matches.
+    // Exposed for the priority regression test.
+    static std::size_t selectPreferredServerIndex(const std::vector<DiscoveredLspServer>& servers,
+                                                  LanguageId language);
 
     // T2.6 follow-up / RAC-58: resolve an npm/pip batch shim (`.cmd`/`.bat`,
     // <= 64 KB, UTF-8 or GBK best-effort decode) into a direct node launch.
@@ -148,9 +186,28 @@ public:
     std::string statusText() const;
     void shutdown();
 
+    // ---- T2.3 / BR-73 observability + manual recovery -------------------
+    // Per-language status rows for the LSP diagnostics panel (MainWindow's
+    // RegionLsp click -> LspPanel): discovery state, block/launch reason, last
+    // sanitized stderr and the live client state.
+    std::vector<LspServerStatus> statusSnapshot() const;
+    // Last fail-closed launch diagnostic (sanitized; empty when healthy).
+    std::string launchError() const;
+    // Optional UI invalidation hook, called from client state transitions
+    // (Ready / Failed / CircuitOpen / Stopped). May be invoked from a worker
+    // thread - the UI must marshal it back (queueUiTask).
+    void setStatusChangedCallback(std::function<void()> callback);
+    // Stop + relaunch the server for `language` and replay every open document.
+    // Used by the panel's "重启" button; also the recovery path after a crash.
+    bool restart(LanguageId language);
+    // Clears the crash circuit breaker for one language (panel "重置熔断").
+    void resetCircuit(LanguageId language);
+    // document sync: textDocument/didSave (Ctrl+S / Save As call sites).
+    void saveDocument(const std::filesystem::path& file);
+
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace npide

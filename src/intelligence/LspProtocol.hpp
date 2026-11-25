@@ -42,15 +42,45 @@ enum class MessageKind { Invalid = 0, Response, ErrorResponse, Notification, Ser
 
 struct Message {
     MessageKind kind = MessageKind::Invalid;
-    int id = 0;
+    // T2.1 / SR-20: presence of an `id` member - NOT `id != 0` - decides whether
+    // a message with a method is a ServerRequest or a Notification. `"id": 0`
+    // is a perfectly valid request (rust-analyzer / pyright / lua-language-server
+    // / tsserver send it for their first server->client request) and JSON
+    // string ids are equally valid (`"id": "npide-1"`).
+    bool hasId = false;
+    bool idIsString = false;
+    int id = 0;                 // integer id (valid when hasId && !idIsString)
+    std::string stringId;       // string id  (valid when hasId && idIsString)
     std::string method;
     std::string params;
     std::string result;
     std::string errorMessage;
     std::string raw;
+
+    // JSON text of the request id exactly as received (integer, quoted string or
+    // empty when the message carries no id). Used to echo the id type back.
+    std::string idJson() const {
+        if (!hasId) return {};
+        if (idIsString) {
+            std::string quoted = "\"";
+            for (const char c : stringId) {
+                if (c == '"' || c == '\\') quoted.push_back('\\');
+                quoted.push_back(c);
+            }
+            quoted.push_back('"');
+            return quoted;
+        }
+        return std::to_string(id);
+    }
 };
 
 Message parseMessage(std::string_view json);
+
+// T2.1: response builders that preserve the incoming request's id type (integer
+// including 0, or string). A server that sent `"id": "x"` must receive
+// `{"id":"x"}` back; sending numeric 0 instead would leave it waiting forever.
+std::string makeResultForRequest(const Message& request, std::string_view resultJson);
+std::string makeErrorForRequest(const Message& request, int code, std::string_view message);
 
 // ---- typed payload parsing ------------------------------------------------
 // publishDiagnostics params -> uri + diagnostics (positions stay UTF-16).

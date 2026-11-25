@@ -8,23 +8,34 @@
 //     Alt+Left reacts, forward branch truncation and the 100-entry cap.
 #include <windows.h>
 
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "catch_amalgamated.hpp"
 #include "core/Types.hpp"
+#include "editor/TextDocument.hpp"
+#include "intelligence/AutoFixEngine.hpp"
 #include "ui/EditorViewport.hpp"
 
 namespace {
 
+using npide::AutoFixEngine;
 using npide::Position;
 using npide::Size;
+using npide::TextDocument;
+using npide::ui::EditorViewport;
+using npide::ui::EditorViewportContext;
 using npide::ui::IsMemberAccessContext;
 using npide::ui::NavigationHistoryBack;
 using npide::ui::NavigationHistoryForward;
 using npide::ui::NavigationHistoryPush;
 using npide::ui::ScanSignatureContext;
+using npide::ui::SignatureCard;
 using npide::ui::SignatureScan;
 
 std::string CalleeOf(const SignatureScan& scan, std::string_view text) {
@@ -33,6 +44,22 @@ std::string CalleeOf(const SignatureScan& scan, std::string_view text) {
 }
 
 using History = std::vector<std::pair<std::string, Position>>;
+
+std::filesystem::path MakeFixture(const std::string& name, const std::string& text) {
+    const std::filesystem::path file = std::filesystem::current_path() / name;
+    std::ofstream output(file, std::ios::out | std::ios::binary | std::ios::trunc);
+    REQUIRE(output.is_open());
+    output << text;
+    output.close();
+    return file;
+}
+
+std::shared_ptr<TextDocument> LoadDocument(const std::filesystem::path& file) {
+    std::string error;
+    std::shared_ptr<TextDocument> document = TextDocument::load(file, &error);
+    REQUIRE(document != nullptr);
+    return document;
+}
 
 }  // namespace
 
@@ -115,6 +142,36 @@ TEST_CASE("Signature scan finds the innermost unclosed call after a comma",
         const std::string text = "foo(\n  a,\n  b";
         const SignatureScan scan = ScanSignatureContext(text, text.size());
         REQUIRE(scan.found);
+        CHECK(scan.activeParameter == 1);
+    }
+    // v1.4.0 T4.7 (HL-R9-01 / BR-78): braces / brackets nest one level deeper than
+    // the call, so their separators must not advance the parameter counter.
+    {
+        const std::string text = "foo({1, 2}, ";
+        const SignatureScan scan = ScanSignatureContext(text, text.size());
+        REQUIRE(scan.found);
+        CHECK(CalleeOf(scan, text) == "foo");
+        CHECK(scan.activeParameter == 1);
+    }
+    {
+        const std::string text = "foo(a[0, 1], b";
+        const SignatureScan scan = ScanSignatureContext(text, text.size());
+        REQUIRE(scan.found);
+        CHECK(scan.activeParameter == 1);
+    }
+    {
+        const std::string text = "g(f({1, 2}), ";
+        const SignatureScan scan = ScanSignatureContext(text, text.size());
+        REQUIRE(scan.found);
+        CHECK(CalleeOf(scan, text) == "g");
+        CHECK(scan.activeParameter == 1);
+    }
+    {
+        // A call inside an enclosing brace block still counts its own commas.
+        const std::string text = "if (x) { foo(a, ";
+        const SignatureScan scan = ScanSignatureContext(text, text.size());
+        REQUIRE(scan.found);
+        CHECK(CalleeOf(scan, text) == "foo");
         CHECK(scan.activeParameter == 1);
     }
 }
@@ -220,4 +277,72 @@ TEST_CASE("Navigation history caps its size and keeps the newest entries",
     CHECK(history.size() == 100);
     CHECK(index == 99);
     CHECK(history.back().first == "f119.cpp");
+}
+
+// ---------------------------------------------------------------------------
+// v1.4.0 T4.7 (HL-R9-01 / BR-78 / RAC-69): the two viewport-side fixes that are
+// testable head-less — skipping an auto-closed ')' must close the signature card,
+// and the same-symbol reference scan must ignore comments / string literals.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Typing over an auto-closed ')' dismisses the signature card",
+          "[ui][xref][signature][v140]") {
+    const std::filesystem::path file = MakeFixture("npide-xref-signature-skip.cpp", "foo()\n");
+    auto document = LoadDocument(file);
+    REQUIRE(document->buffer().text().rfind("foo()", 0) == 0);
+    AutoFixEngine autoFix;
+    EditorViewportContext context;
+    context.autoFix = &autoFix;
+    EditorViewport viewport;
+    viewport.initialize(context);
+    viewport.setDocument(document, nullptr);
+    // Caret between '(' and ')' — typing ')' is the auto-close skip path.
+    viewport.setCaretOffset(4, false);
+
+    SignatureCard signature;
+    signature.visible = true;
+    signature.header = "void foo()";
+    signature.parameters = {};
+    viewport.showSignatureCard(signature);
+    REQUIRE(viewport.signatureCardVisible());
+
+    CHECK(viewport.handleChar(L')'));
+    CHECK(viewport.caretOffset() == 5);  // skipped over the existing ')'
+    CHECK(viewport.document()->buffer().text().rfind("foo()", 0) == 0);  // text untouched
+    CHECK_FALSE(viewport.signatureCardVisible());
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+TEST_CASE("Symbol highlights never pick up comment or string look-alikes",
+          "[ui][xref][highlight][mask][v140]") {
+    const std::filesystem::path file = MakeFixture(
+        "npide-xref-mask.cpp",
+        "int count = 0;\n"
+        "// count only inside a comment\n"
+        "const char* label = \"count\";\n"
+        "count++;\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+
+    // Caret on the declaration `count` (line 0, column 4).
+    viewport.setCaretOffset(4, false);
+    REQUIRE(viewport.wordAtCaret() == "count");
+    viewport.refreshSymbolHighlights();
+    CHECK(viewport.symbolHighlightWord() == "count");
+    // Only the declarator (line 0) and `count++` (line 3) are real references; the
+    // comment on line 1 and the "count" literal on line 2 are blanked out first.
+    REQUIRE(viewport.symbolHighlightCount() == 2);
+    std::size_t writes = 0;
+    for (Size i = 0; i < viewport.symbolHighlightCount(); ++i) {
+        CHECK(viewport.symbolHighlightIsWrite(i));
+        ++writes;
+    }
+    CHECK(writes == 2);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
 }

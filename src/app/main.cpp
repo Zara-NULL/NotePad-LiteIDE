@@ -12,6 +12,7 @@
 #include "core/Encoding.hpp"
 
 #include <cstring>
+#include <cwchar>
 
 #include "app/App.hpp"
 #include "app/CommandLine.hpp"
@@ -36,6 +37,29 @@ void PrintToStdout(const std::string& utf8Text) {
     ::WriteFile(output, &newline, 1, &written, nullptr);
 }
 
+// v1.4.0 (SR-22): the ACP server mode is a headless child process. A parse
+// error must never open a MessageBoxW (no desktop may exist); write it to
+// stderr and exit with the documented error code instead.
+void PrintErrorToStderr(const std::string& utf8Text) {
+    HANDLE error = ::GetStdHandle(STD_ERROR_HANDLE);
+    if (error == nullptr || error == INVALID_HANDLE_VALUE) {
+        if (!::AttachConsole(ATTACH_PARENT_PROCESS)) return;
+        error = ::GetStdHandle(STD_ERROR_HANDLE);
+    }
+    if (error == nullptr || error == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    ::WriteFile(error, utf8Text.data(), static_cast<DWORD>(utf8Text.size()), &written, nullptr);
+    const char newline = 10;
+    ::WriteFile(error, &newline, 1, &written, nullptr);
+}
+
+bool HasArgument(int argc, const wchar_t* const* argv, const wchar_t* wanted) {
+    for (int index = 1; index < argc; ++index) {
+        if (argv[index] != nullptr && std::wcscmp(argv[index], wanted) == 0) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
@@ -43,10 +67,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
     if (argv == nullptr) return 1;
     std::vector<const wchar_t*> arguments(argv, argv + argc);
+    // Must be read before LocalFree(): `arguments` holds raw argv pointers.
+    const bool acpServerRequested = HasArgument(argc, arguments.data(), L"--acp-server");
     const npide::app::CommandLineOptions options =
         npide::app::CommandLine::parse(argc, arguments.data());
     ::LocalFree(argv);
     if (!options.error.empty()) {
+        if (acpServerRequested || options.acpServer) {
+            // Headless ACP mode: no GUI dialog is ever allowed.
+            PrintErrorToStderr(options.error);
+            return 2;
+        }
         const std::wstring message = npide::Utf8ToWide(options.error);
         ::MessageBoxW(nullptr, message.c_str(), L"NotePad-LiteIDE", MB_ICONERROR);
         return 2;

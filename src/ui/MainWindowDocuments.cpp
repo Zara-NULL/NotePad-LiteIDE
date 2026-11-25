@@ -64,6 +64,17 @@ bool IsLargeDocument(const TextDocument& document) {
            document.lineCount() > limits::kLargeFileLines;
 }
 
+// T2.3 / BR-73: Windows file paths are case-insensitive and the language mode
+// can change at runtime, so the "didOpen already sent" bookkeeping is keyed by
+// the lower-cased normal path plus the current language.
+std::string LspPathKey(const std::string& file) {
+    return npide::str::ToLowerAscii(npide::path::Normalize(file));
+}
+
+std::string LspOpenedKey(const std::string& file, LanguageId language) {
+    return LspPathKey(file) + "|" + std::to_string(static_cast<int>(language));
+}
+
 // FUNC-R4-01: GUI callers must receive actionable Win32 advice, never the CLI
 // "quote the path" hint. The CLI hint is only allowed for a command-line target
 // that looks like it was split on spaces.
@@ -219,11 +230,18 @@ void MainWindow::openFile(const std::filesystem::path& path,
     SyncAnalyzerLanguage(document, *tab.analyzer);
     tabs_.push_back(std::move(tab));
     activeTab_ = static_cast<int>(tabs_.size()) - 1;
+    // T2.1 / SR-20: resolve the project root BEFORE the editor/tab activation
+    // starts the language server. The v1.3.0 order ran updateEditorForActiveTab()
+    // first, so the first didOpen/initialize was sent with an empty workspace
+    // root (the illegal "file:///") and the client stayed pinned to it for the
+    // whole session even after the project was scanned.
+    if (workspaceRoot_.empty()) {
+        scanProjectForFile(absolute);
+    }
     updateEditorForActiveTab();
     updateTabStrip();
     updateWindowTitle();
     updateRecentFiles(absolute);
-    if (workspaceRoot_.empty()) scanProjectForFile(absolute);
     if (services_->fileWatcher != nullptr) {
         services_->fileWatcher->watchFile(absolute, [this](const FileWatcher::Event&) {
             queueUiTask([this]() { pollExternalChanges(); });
@@ -404,7 +422,15 @@ void MainWindow::notifyLspDocumentOpen(TabState& tab) {
     if (!tab.document || tab.document->isUntitled()) return;
     if (!workspaceTrusted()) return;
     const std::string file = npide::path::PathToUtf8(tab.document->path());
-    if (file.empty() || lspOpenedFiles_.count(file) != 0) return;
+    if (file.empty()) return;
+    const std::string openedKey = LspOpenedKey(file, tab.document->language());
+    // T2.3 / BR-73: skip the expensive dependency-context rebuild only while the
+    // server for this language is actually Ready; after a crash (Failed) or a
+    // language switch the didOpen must be replayed/redone.
+    if (lspOpenedFiles_.count(openedKey) != 0 &&
+        services_->lsp->state(tab.document->language()) == LspServerState::Ready) {
+        return;
+    }
     // v1.2.0 T0.3 (4): the dependency resolver now builds the real project
     // context (#include / import / require include dirs + virtual compile DB).
     DependencyContext context;
@@ -443,6 +469,8 @@ void MainWindow::notifyLspDocumentOpen(TabState& tab) {
     // actually ready. During cold start the LSP manager silently drops the
     // request, so an early insert permanently poisoned the didOpen replay.
     if (services_->lsp->state(tab.document->language()) == LspServerState::Ready) {
+        lspOpenedFiles_.insert(openedKey);
+        // Legacy raw-path key: MainWindowCommands.cpp gates LSP completion on it.
         lspOpenedFiles_.insert(file);
     }
 }
@@ -484,6 +512,14 @@ bool MainWindow::saveTab(int index) {
     tab.document->markClean();
     tab.externalChange = false;
     tab.externalDeleted = false;
+    // T2.3 / BR-73: tell the language server the buffer was saved so it can
+    // re-publish diagnostics (Ctrl+S used to be invisible to the server). The
+    // first save of an untitled document also registers the new uri.
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp &&
+        workspaceTrusted()) {
+        notifyLspDocumentOpen(tab);
+        if (!tab.document->isUntitled()) services_->lsp->saveDocument(tab.document->path());
+    }
     if (services_->session != nullptr) services_->session->removeDraft(tab.document->draftId());
     updateTabStrip();
     updateWindowTitle();
@@ -516,6 +552,7 @@ void MainWindow::saveActiveAs() {
     if (activeTab_ < 0) return;
     TabState& tab = tabs_[static_cast<std::size_t>(activeTab_)];
     if (!tab.document) return;
+    const std::filesystem::path previousPath = tab.document->path();
     std::filesystem::path target = tab.document->path();
     if (!ShowSaveFileDialog(hwnd_, target, &target)) return;
     std::string error;
@@ -525,6 +562,21 @@ void MainWindow::saveActiveAs() {
         return;
     }
     tab.document->markClean();
+    // T2.3 / BR-73: Save As changes the document uri. Close the old server
+    // document, register the new path and send textDocument/didSave.
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp &&
+        workspaceTrusted()) {
+        if (!previousPath.empty() &&
+            !npide::path::EqualI(npide::path::PathToUtf8(previousPath),
+                                 npide::path::PathToUtf8(tab.document->path()))) {
+            services_->lsp->closeDocument(previousPath);
+            lspOpenedFiles_.erase(
+                LspOpenedKey(npide::path::PathToUtf8(previousPath), tab.document->language()));
+            lspOpenedFiles_.erase(npide::path::PathToUtf8(previousPath));
+        }
+        notifyLspDocumentOpen(tab);
+        services_->lsp->saveDocument(tab.document->path());
+    }
     if (services_->session != nullptr) services_->session->removeDraft(tab.document->draftId());
     updateRecentFiles(target);
     updateTabStrip();
@@ -571,6 +623,8 @@ bool MainWindow::closeTab(int index, bool force) {
         if (services_->session != nullptr) services_->session->removeDraft(tab.document->draftId());
         if (services_->lsp != nullptr && !tab.document->isUntitled()) {
             services_->lsp->closeDocument(tab.document->path());
+            lspOpenedFiles_.erase(LspOpenedKey(npide::path::PathToUtf8(tab.document->path()),
+                                               tab.document->language()));
             lspOpenedFiles_.erase(npide::path::PathToUtf8(tab.document->path()));
         }
     }
@@ -828,7 +882,15 @@ void MainWindow::pollExternalChanges() {
             if (replayed >= 4) break;
             if (!tab.document || tab.document->isUntitled()) continue;
             const std::string path = npide::path::PathToUtf8(tab.document->path());
-            if (path.empty() || lspOpenedFiles_.count(path) != 0) continue;
+            if (path.empty()) continue;
+            const LanguageId language = tab.document->language();
+            if (lspOpenedFiles_.count(LspOpenedKey(path, language)) != 0 &&
+                services_->lsp->state(language) == LspServerState::Ready) {
+                continue;
+            }
+            // T2.3: a Failed/CircuitOpen/Stopped server is relaunched here (the
+            // LSP manager throttles launch attempts), which is the crash-recovery
+            // path that used to be dead because openDocuments was never cleared.
             notifyLspDocumentOpen(tab);
             ++replayed;
         }
@@ -938,7 +1000,14 @@ void MainWindow::trustWorkspace() {
     services_->trust->save(&error);
     updateTrustBanner();
     ensureWorkspaceIndexStarted();
-    if (TabState* tab = activeTab()) notifyLspDocumentOpen(*tab);
+    // T2.3 / BR-73: trusting the workspace unlocks the L2 servers for EVERY
+    // open tab, not just the active one (the v1.3.0 code notified only
+    // activeTab()). Clearing the opened marks forces a full didOpen replay.
+    if (services_->lsp != nullptr && !options_.safeMode && services_->settings.enableLsp) {
+        services_->lsp->setEnabled(true);
+        lspOpenedFiles_.clear();
+        reopenLspDocuments();
+    }
     setTransientMessage("已信任该工作区，完整 IDE 能力已启用");
     relayoutAndPaint();
 }

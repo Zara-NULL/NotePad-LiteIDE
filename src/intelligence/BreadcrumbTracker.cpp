@@ -941,7 +941,232 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
         return line.substr(start, cursor - start);
     };
 
-    if (language == LanguageId::Yaml || language == LanguageId::Toml) {
+    if (language == LanguageId::Toml) {
+        // TOML 1.0 table structure (TOML-R9-02 / BR-72 / RAC-63).
+        //
+        // `[table]` / `[[array]]` headers must be pushed onto a real scope stack
+        // and stay open until the next sibling/top-level header, so the gutter
+        // gets clickable folds instead of the old fake scalar folds. Multi-line
+        // strings and array/inline-table brackets are masked so a `[` / `=`
+        // inside a value is never mistaken for a header or assignment.
+        struct TableFrame {
+            std::vector<std::string> path;
+            std::int32_t scope = -1;
+            std::uint32_t lastContentRow = 0;
+        };
+        std::vector<TableFrame> tables;
+        std::int32_t currentTable = -1;
+
+        const auto closeTable = [&](const TableFrame& frame, std::uint32_t endRow) {
+            Scope& scope = impl_->scopes[static_cast<std::size_t>(frame.scope)];
+            setSpan(scope, scope.startRow, std::max<std::uint32_t>(scope.startRow, endRow));
+        };
+        const auto isStrictPrefix = [](const std::vector<std::string>& prefix,
+                                       const std::vector<std::string>& full) {
+            if (prefix.size() >= full.size()) return false;
+            for (std::size_t i = 0; i < prefix.size(); ++i) {
+                if (prefix[i] != full[i]) return false;
+            }
+            return true;
+        };
+        const auto parseHeader = [](std::string_view body) -> std::vector<std::string> {
+            std::vector<std::string> segments;
+            if (body.size() < 3 || body.front() != '[') return segments;
+            const bool arrayTable = body.size() >= 2 && body[1] == '[';
+            const std::size_t open = arrayTable ? 2 : 1;
+            const std::size_t close = body.size() - (arrayTable ? 2 : 1);
+            if (close <= open || close > body.size()) return segments;
+            const std::string_view inner = body.substr(open, close - open);
+            std::size_t cursor = 0;
+            while (cursor <= inner.size()) {
+                while (cursor < inner.size() && (inner[cursor] == ' ' || inner[cursor] == '\t')) {
+                    ++cursor;
+                }
+                if (cursor >= inner.size()) break;
+                std::string segment;
+                if (inner[cursor] == '"' || inner[cursor] == '\'') {
+                    const char quote = inner[cursor++];
+                    bool closed = false;
+                    while (cursor < inner.size()) {
+                        if (quote == '"' && inner[cursor] == '\\' && cursor + 1 < inner.size()) {
+                            segment.push_back(inner[cursor + 1]);
+                            cursor += 2;
+                            continue;
+                        }
+                        if (inner[cursor] == quote) {
+                            closed = true;
+                            ++cursor;
+                            break;
+                        }
+                        segment.push_back(inner[cursor++]);
+                    }
+                    if (!closed) return {};
+                } else {
+                    const std::size_t start = cursor;
+                    while (cursor < inner.size() && inner[cursor] != '.' && inner[cursor] != ' ' &&
+                           inner[cursor] != '\t') {
+                        ++cursor;
+                    }
+                    segment.assign(inner.substr(start, cursor - start));
+                }
+                if (segment.empty()) return {};
+                segments.push_back(std::move(segment));
+                while (cursor < inner.size() && (inner[cursor] == ' ' || inner[cursor] == '\t')) {
+                    ++cursor;
+                }
+                if (cursor < inner.size() && inner[cursor] == '.') {
+                    ++cursor;
+                    continue;
+                }
+                break;
+            }
+            return segments;
+        };
+
+        // Lexical state carried across lines: an open multi-line string, or the
+        // bracket depth of an array / inline-table value.
+        char multilineQuote = '\0';  // 0, '"' (basic), '\'' (literal)
+        int bracketDepth = 0;
+        const auto scanLineState = [&](std::string_view line) {
+            std::size_t p = 0;
+            while (p < line.size()) {
+                const char c = line[p];
+                if (multilineQuote != '\0') {
+                    const char quote = multilineQuote;
+                    if (quote == '"' && c == '\\' && p + 1 < line.size()) {
+                        p += 2;
+                        continue;
+                    }
+                    if (c == quote) {
+                        std::size_t run = 0;
+                        while (p + run < line.size() && line[p + run] == quote) ++run;
+                        if (run >= 3) {
+                            multilineQuote = '\0';
+                            p += run;
+                            continue;
+                        }
+                        p += run;
+                        continue;
+                    }
+                    ++p;
+                    continue;
+                }
+                if (c == '#') return;
+                if (c == '"' || c == '\'') {
+                    const bool triple = p + 2 < line.size() && line[p + 1] == c && line[p + 2] == c;
+                    std::size_t j = p + (triple ? 3 : 1);
+                    bool closed = false;
+                    while (j < line.size()) {
+                        if (!triple && j < line.size() && c == '"' && line[j] == '\\' &&
+                            j + 1 < line.size()) {
+                            j += 2;
+                            continue;
+                        }
+                        if (triple && c == '"' && line[j] == '\\' && j + 1 < line.size()) {
+                            j += 2;
+                            continue;
+                        }
+                        if (line[j] == c) {
+                            std::size_t run = 1;
+                            while (j + run < line.size() && line[j + run] == c) ++run;
+                            if (triple) {
+                                if (run >= 3) {
+                                    j += run;
+                                    closed = true;
+                                    break;
+                                }
+                                j += run;
+                                continue;
+                            }
+                            j += 1;
+                            closed = true;
+                            break;
+                        }
+                        ++j;
+                    }
+                    if (triple && !closed) {
+                        multilineQuote = c;
+                        return;
+                    }
+                    p = j;
+                    continue;
+                }
+                if (c == '[' || c == '{') {
+                    ++bracketDepth;
+                } else if ((c == ']' || c == '}') && bracketDepth > 0) {
+                    --bracketDepth;
+                }
+                ++p;
+            }
+        };
+
+        for (std::uint32_t row = 0; row <= lastRow; ++row) {
+            const std::string_view raw = lineAt(row);
+            const bool structural = multilineQuote == '\0' && bracketDepth == 0;
+            if (structural) {
+                const std::string_view body = trimView(raw);
+                if (body.empty() || body.front() == '#') {
+                    scanLineState(raw);
+                    continue;
+                }
+                if (body.front() == '[') {
+                    const std::vector<std::string> path = parseHeader(body);
+                    if (!path.empty()) {
+                        // A header closes every open table that is not one of
+                        // its ancestors (`[a.b]` keeps `[a]` open; `[[a]]`
+                        // starts a new sibling element even for the same path).
+                        while (!tables.empty()) {
+                            if (isStrictPrefix(tables.back().path, path)) break;
+                            closeTable(tables.back(), tables.back().lastContentRow);
+                            tables.pop_back();
+                        }
+                        const std::int32_t parent = tables.empty() ? -1 : tables.back().scope;
+                        const std::int32_t index = pushScope("module", path.back(), row, parent);
+                        TableFrame frame;
+                        frame.path = path;
+                        frame.scope = index;
+                        frame.lastContentRow = row;
+                        tables.push_back(std::move(frame));
+                        currentTable = index;
+                        scanLineState(raw);
+                        continue;
+                    }
+                }
+                if (currentTable >= 0) {
+                    const std::size_t equals = body.find('=');
+                    if (equals != std::string_view::npos && equals > 0) {
+                        std::string label = trimmedCopy(body.substr(0, equals));
+                        std::string_view keyLabel = label;
+                        if (!label.empty() && (label.front() == '"' || label.front() == '\'')) {
+                            const std::size_t closeQuote = label.find(label.front(), 1);
+                            if (closeQuote != std::string::npos) {
+                                keyLabel = std::string_view(label).substr(1, closeQuote - 1);
+                            }
+                        }
+                        if (!keyLabel.empty() && keyLabel.size() <= 200) {
+                            // Keys are single-line crumbs: never folded.
+                            const std::int32_t keyIndex =
+                                pushScope("key", std::string(keyLabel), row, currentTable);
+                            Scope& keyScope = impl_->scopes[static_cast<std::size_t>(keyIndex)];
+                            setSpan(keyScope, row, row);
+                        }
+                    }
+                }
+            }
+            if (!tables.empty()) {
+                tables.back().lastContentRow = row;
+            }
+            scanLineState(raw);
+        }
+        while (!tables.empty()) {
+            closeTable(tables.back(), tables.back().lastContentRow);
+            tables.pop_back();
+        }
+        finishFolds();
+        return;
+    }
+
+    if (language == LanguageId::Yaml) {
         // Indentation hierarchy: nested YAML keys keep their level, so the
         // breadcrumb path is `server.tls.cert` instead of three flat siblings
         // (HL-R7-04 / BR-47).
@@ -1093,6 +1318,89 @@ void BreadcrumbTracker::buildLexical(std::string_view text, LanguageId language,
             Scope& scope = impl_->scopes[static_cast<std::size_t>(stack.back().scope)];
             setSpan(scope, scope.startRow, lastRow);
             stack.pop_back();
+        }
+        finishFolds();
+        return;
+    }
+
+    if (language == LanguageId::Shell) {
+        // Shell control blocks are foldable even without a tree-sitter folds
+        // query: `if/fi`, `for|while|until|select/done`, `case/esac`, function
+        // bodies `name() { ... }` (BR-78 / RAC-69).
+        struct ShellFrame {
+            std::string closer;
+            std::int32_t scope = -1;
+        };
+        std::vector<ShellFrame> frames;
+        const auto closerWord = [](std::string_view word) -> const char* {
+            if (word == "if") return "fi";
+            if (word == "for" || word == "while" || word == "until" || word == "select") return "done";
+            if (word == "case") return "esac";
+            return nullptr;
+        };
+        const auto popFrame = [&](std::uint32_t endRow) {
+            if (frames.empty()) return;
+            Scope& scope = impl_->scopes[static_cast<std::size_t>(frames.back().scope)];
+            setSpan(scope, scope.startRow, endRow);
+            frames.pop_back();
+        };
+        for (std::uint32_t row = 0; row <= lastRow; ++row) {
+            const std::string_view line = lineAt(row);
+            std::size_t indent = 0;
+            while (indent < line.size() && (line[indent] == ' ' || line[indent] == '\t')) ++indent;
+            const std::string_view body = trimView(line.substr(indent));
+            if (body.empty() || body.front() == '#') continue;
+            std::size_t cursor = 0;
+            const std::string_view first = nextWord(body, cursor);
+            // Closing keyword: `fi`, `done`, `esac`, `}`.
+            if (!first.empty() && !frames.empty() && frames.back().closer == first) {
+                popFrame(row);
+                continue;
+            }
+            if (!frames.empty() && frames.back().closer == "}" && body.front() == '}') {
+                popFrame(row);
+                continue;
+            }
+            const char* closer = first.empty() ? nullptr : closerWord(first);
+            bool sameLineCloser = false;
+            if (closer != nullptr) {
+                // `if [ x ]; then echo; fi` / `for x in y; do echo; done`:
+                // do not leave a frame open until EOF.
+                std::size_t scan = cursor;
+                while (scan < body.size()) {
+                    const std::string_view word = nextWord(body, scan);
+                    if (word.empty()) break;
+                    if (word == closer) {
+                        sameLineCloser = true;
+                        break;
+                    }
+                }
+            }
+            const bool functionBody =
+                closer == nullptr && body.find('{') != std::string_view::npos &&
+                (first == "function" || body.find("()") != std::string_view::npos);
+            if (closer != nullptr || functionBody) {
+                const char* actualCloser = functionBody ? "}" : closer;
+                const std::int32_t index = pushScope(functionBody ? "function" : "module",
+                                                     std::string(first.empty() ? "block" : first),
+                                                     row, -1);
+                Scope& scope = impl_->scopes[static_cast<std::size_t>(index)];
+                setSpan(scope, row, row);
+                bool closesSameLine = sameLineCloser;
+                if (functionBody) {
+                    const std::size_t openBrace = body.find('{');
+                    closesSameLine = openBrace != std::string_view::npos &&
+                                     body.find('}', openBrace + 1) != std::string_view::npos;
+                }
+                if (closesSameLine) {
+                    // Single-line block: keep the crumb but no fold.
+                    continue;
+                }
+                frames.push_back(ShellFrame{std::string(actualCloser), index});
+            }
+        }
+        while (!frames.empty()) {
+            popFrame(lastRow);
         }
         finishFolds();
         return;

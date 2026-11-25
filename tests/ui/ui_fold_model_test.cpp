@@ -16,6 +16,7 @@
 //   * caret re-anchoring when it ends up inside a hidden body.
 #include <windows.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -41,6 +42,7 @@ using npide::ui::RectF;
 
 constexpr WPARAM kVkUp = 0x26;
 constexpr WPARAM kVkDown = 0x28;
+constexpr WPARAM kVkRight = 0x27;
 constexpr WPARAM kVkNext = 0x22;
 
 std::filesystem::path MakeFixture(const std::string& name, const std::string& text) {
@@ -257,4 +259,210 @@ TEST_CASE("Caret inside a hidden body is re-anchored to the fold header",
 
     std::error_code ec;
     std::filesystem::remove(file, ec);
+}
+
+// ---------------------------------------------------------------------------
+// v1.4.0 T0.1 (CORE-R9-01 / BR-70 / RAC-61): the v1.3.0 render/layout loops
+// started from visibleFirstLine(), which already returned a *document* line, and
+// then fed `first + i` back into logicalLineForVisual() as a *visual* row. With a
+// collapsed block that double mapping clamps every row onto the last display row
+// (or trips `top > bounds_.bottom`), so the viewport paints a single line — the
+// reported white screen. paint() itself needs a Direct2D target, so these cases
+// drive the exact mapping contract every paint loop now uses:
+// `visual = visibleFirstVisualLine() + i; doc = docLineForDisplayLine(visual)`.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::shared_ptr<TextDocument> MakeNumberedDocument(const std::string& name, Size lines) {
+    // No trailing EOL: the document then has exactly `lines` lines (a trailing
+    // newline would add an empty 241st line and break the fold arithmetic below).
+    std::string text;
+    text.reserve(lines * 6);
+    for (Size i = 0; i < lines; ++i) {
+        if (i != 0) text += '\n';
+        text += "L" + std::to_string(i);
+    }
+    return MakeDocument(name, text);
+}
+
+}  // namespace
+
+TEST_CASE("Scrolled viewport maps visual rows to document lines exactly once",
+          "[ui][fold][scroll][v140]") {
+    auto document = MakeNumberedDocument("npide-fold-scroll.cpp", 240);
+    REQUIRE(document->lineCount() == 240);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setBounds(RectF::FromXYWH(0.0f, 0.0f, 800.0f, 400.0f));
+
+    viewport.setFoldRegions(std::vector<FoldRegion>{{10, 40}, {60, 90}, {120, 150}, {180, 210}});
+    REQUIRE(viewport.toggleFold(10));
+    REQUIRE(viewport.toggleFold(60));
+    REQUIRE(viewport.toggleFold(120));
+    REQUIRE(viewport.toggleFold(180));
+    CHECK(viewport.foldedHiddenLineCount() == 120);
+    CHECK(viewport.totalDisplayLineCount() == 120);  // 240 - 4 * 30 hidden
+
+    // Scroll to the very bottom: the row space is now half the document size, so a
+    // double-mapped "first + i" row index lands far inside the collapsed layout.
+    viewport.setScrollY(1.0e6f);
+    const Size totalDisplay = viewport.totalDisplayLineCount();
+    REQUIRE(viewport.visibleFirstVisualLine() == 100);
+    CHECK(viewport.visibleFirstDocLine() == 220);
+    CHECK(viewport.visibleFirstLine() == viewport.visibleFirstDocLine());  // compat alias
+
+    // Walk the viewport rows exactly like paint()/drawGutter()/... do now.
+    std::vector<Size> rows;
+    for (Size i = 0; i < static_cast<Size>(viewport.visibleLineCount()) + 2; ++i) {
+        const Size visual = static_cast<Size>(viewport.visibleFirstVisualLine()) + i;
+        if (visual >= totalDisplay) break;
+        const Size doc = viewport.docLineForDisplayLine(visual);
+        REQUIRE(doc < document->lineCount());
+        CHECK_FALSE(viewport.lineHiddenByFold(doc));
+        if (!rows.empty()) CHECK(doc > rows.back());
+        rows.push_back(doc);
+    }
+    REQUIRE(rows.size() == 20);  // display rows 100..119
+    CHECK(rows.front() == 220);
+    CHECK(rows.back() == 239);
+
+    // The v1.3.0 double mapping (`docLineForDisplayLine(visibleFirstDocLine() + i)`)
+    // collapses every visible row onto the last display line: one line painted,
+    // the rest of the viewport blank.
+    std::vector<Size> legacyRows;
+    for (Size i = 0; i < rows.size(); ++i) {
+        legacyRows.push_back(viewport.docLineForDisplayLine(
+            static_cast<Size>(viewport.visibleFirstDocLine()) + i));
+    }
+    const Size legacyUnique =
+        static_cast<Size>(std::unique(legacyRows.begin(), legacyRows.end()) - legacyRows.begin());
+    CHECK(legacyUnique == 1);
+    CHECK(legacyUnique < rows.size());
+
+    // Every scroll position keeps the two queries consistent and in range.
+    for (float y = 0.0f; y <= 2100.0f; y += 140.0f) {
+        viewport.setScrollY(y);
+        const int visual = viewport.visibleFirstVisualLine();
+        CHECK(visual >= 0);
+        CHECK(static_cast<Size>(visual) < totalDisplay);
+        CHECK(viewport.visibleFirstDocLine() ==
+              static_cast<int>(viewport.docLineForDisplayLine(static_cast<Size>(visual))));
+        CHECK_FALSE(viewport.lineHiddenByFold(
+            static_cast<Size>(viewport.visibleFirstDocLine())));
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
+}
+
+TEST_CASE("Right arrow crosses every folded body instead of dead-locking",
+          "[ui][fold][caret][right][v140]") {
+    auto document = MakeNumberedDocument("npide-fold-right.cpp", 10);
+    REQUIRE(document->lineCount() == 10);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setBounds(RectF::FromXYWH(0.0f, 0.0f, 800.0f, 400.0f));
+    viewport.setFoldRegions(std::vector<FoldRegion>{{1, 3}, {5, 7}});
+    REQUIRE(viewport.toggleFold(1));
+    REQUIRE(viewport.toggleFold(5));
+
+    // Caret at the end of fold header line 1: right must land on line 4 col 0
+    // (lines 2/3 are hidden) instead of being snapped back by sanitizeCaret...
+    viewport.setCaretOffset(OffsetOfLine(*document, 1) + 2, false);
+    REQUIRE(viewport.caret().position.line == 1);
+    CHECK(viewport.handleKeyDown(kVkRight, 0));
+    CHECK(viewport.caret().position.line == 4);
+    CHECK(viewport.caret().position.column == 0);
+    // Keep going right within the visible line, then cross the second fold.
+    CHECK(viewport.handleKeyDown(kVkRight, 0));
+    CHECK(viewport.caret().position.line == 4);
+    CHECK(viewport.caret().position.column == 1);
+    CHECK(viewport.handleKeyDown(kVkRight, 0));
+    CHECK(viewport.caret().position.column == 2);
+    CHECK(viewport.handleKeyDown(kVkRight, 0));
+    CHECK(viewport.caret().position.line == 5);  // fold header stays visible
+    CHECK(viewport.caret().position.column == 0);
+    viewport.setCaretOffset(OffsetOfLine(*document, 5) + 2, false);
+    CHECK(viewport.handleKeyDown(kVkRight, 0));
+    CHECK(viewport.caret().position.line == 8);
+    CHECK(viewport.caret().position.column == 0);
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
+}
+
+TEST_CASE("Right arrow at a fold that reaches the last line does not move",
+          "[ui][fold][caret][right][v140]") {
+    auto document = MakeNumberedDocument("npide-fold-right-end.cpp", 6);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setBounds(RectF::FromXYWH(0.0f, 0.0f, 800.0f, 400.0f));
+    viewport.setFoldRegions(std::vector<FoldRegion>{{3, 5}});
+    REQUIRE(viewport.toggleFold(3));
+
+    viewport.setCaretOffset(OffsetOfLine(*document, 3) + 2, false);
+    CHECK(viewport.handleKeyDown(kVkRight, 0));
+    CHECK(viewport.caret().position.line == 3);
+    CHECK(viewport.caret().position.column == 2);
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
+}
+
+TEST_CASE("Replacing one line with three keeps downstream folds aligned",
+          "[ui][fold][drift][replace][v140]") {
+    auto document = MakeNumberedDocument("npide-fold-replace.cpp", 12);
+    REQUIRE(document->lineCount() == 12);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setFoldRegions(std::vector<FoldRegion>{{6, 9}});
+    REQUIRE(viewport.toggleFold(6));
+    REQUIRE(viewport.foldHiddenLineCount(6) == 3);
+
+    // Replace line 1 (one line + its EOL) with three lines: +2 net lines.
+    const Size start = document->buffer().lineStart(1);
+    const Size rawEnd = document->buffer().lineRawEnd(1);
+    document->replaceRange(start, rawEnd - start + 1, "A\nB\nC\n");
+    REQUIRE(document->lineCount() == 14);
+
+    // v1.3.0 branched on `removedLines > 0` first and forgot +insertedLines, so
+    // this fold used to drift up to [5, 8]; the net delta moves it to [8, 11].
+    CHECK_FALSE(viewport.isFoldStartFolded(5));
+    CHECK(viewport.isFoldStartFolded(8));
+    CHECK(viewport.foldHiddenLineCount(8) == 3);
+    CHECK(viewport.foldedHiddenLineCount() == 3);
+    CHECK(viewport.totalDisplayLineCount() == 11);  // 14 - 3 hidden
+    CHECK(viewport.displayLineForDocLine(8) == 8);  // header row is still visible
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
+}
+
+TEST_CASE("Fresh analysis without foldable regions drops stale collapsed folds",
+          "[ui][fold][analysis][v140]") {
+    auto document = MakeNumberedDocument("npide-fold-stale.cpp", 6);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setFoldRegions(std::vector<FoldRegion>{{1, 3}});
+    REQUIRE(viewport.toggleFold(1));
+    REQUIRE(viewport.foldedHiddenLineCount() == 2);
+    REQUIRE(viewport.totalDisplayLineCount() == 4);
+
+    // syncFoldRegionsFromAnalysis() forwards the new (empty) analysis through
+    // setFoldRegions(); the v1.3.0 early return here kept the stale body hidden.
+    viewport.setFoldRegions({});
+    CHECK(viewport.foldRegions().empty());
+    CHECK_FALSE(viewport.isFoldStartFolded(1));
+    CHECK(viewport.foldedHiddenLineCount() == 0);
+    CHECK(viewport.totalDisplayLineCount() == 6);
+    CHECK(viewport.docLineForDisplayLine(1) == 1);
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
 }

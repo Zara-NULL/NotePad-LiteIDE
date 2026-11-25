@@ -70,6 +70,15 @@ npide_test_exe(npide_test_intel
 npide_test_exe(npide_test_tables
     PATTERNS "${NPIDE_TEST_DIR}/tables/*.cpp"
     LIBS npide_core npide_security npide_platform npide_editor npide_intel)
+# v1.4.0 (SR-19 / RAC-61): dedicated binary so the first table load for a grammar
+# really races across threads (the other binary already loaded every grammar).
+npide_test_exe(npide_test_tables_concurrency
+    PATTERNS "${NPIDE_TEST_DIR}/tables_concurrency/*.cpp"
+    LIBS npide_core npide_security npide_platform npide_editor npide_intel)
+if(TARGET npide_test_tables_concurrency AND NPIDE_GRAMMAR_COMPRESS)
+    target_compile_definitions(npide_test_tables_concurrency PRIVATE NPIDE_GRAMMAR_TABLES_COMPRESSED=1)
+endif()
+
 if(TARGET npide_test_tables AND NPIDE_GRAMMAR_COMPRESS)
     # The lazy-inflate assertions only hold for the compressed pipeline; a
     # -DNPIDE_GRAMMAR_COMPRESS=OFF build embeds the tables directly.
@@ -97,6 +106,13 @@ npide_test_exe(npide_bench
     PATTERNS "${NPIDE_TEST_DIR}/bench/*.cpp"
     LIBS npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain)
 
+# v1.4.0 (SR-22 / ACP-R9-01): Agent Client Protocol tests (NDJSON stdio, zero
+# network). Links the new non-UI npide_acp module plus the toolchain services the
+# server mode exposes.
+npide_test_exe(npide_test_acp
+    PATTERNS "${NPIDE_TEST_DIR}/unit/acp_*.cpp"
+    LIBS npide_core npide_security npide_platform npide_editor npide_intel npide_toolchain npide_acp)
+
 # Minimal scripted LSP server used to validate the JSON-RPC client end-to-end
 # without requiring clangd/lua-language-server to be installed on the host.
 if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_lsp_server.cpp")
@@ -106,4 +122,16 @@ if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_lsp_server.cpp")
     target_include_directories(npide_mock_lsp_server PRIVATE "${NPIDE_SRC}")
     npide_copy_asan_runtime(npide_mock_lsp_server)
     add_test(NAME npide_mock_lsp_server COMMAND npide_mock_lsp_server --self-test)
+endif()
+
+# v1.4.0 (SR-22): scripted ACP agent used to validate the client/server end-to-end
+# without installing a real coding agent.
+if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_acp_agent.cpp")
+    add_executable(npide_mock_acp_agent "${NPIDE_TEST_DIR}/mock/mock_acp_agent.cpp")
+    npide_apply_defaults(npide_mock_acp_agent)
+    npide_apply_security_flags(npide_mock_acp_agent)
+    target_include_directories(npide_mock_acp_agent PRIVATE "${NPIDE_SRC}")
+    target_link_libraries(npide_mock_acp_agent PRIVATE npide_acp npide_core npide_security npide_platform)
+    npide_copy_asan_runtime(npide_mock_acp_agent)
+    add_test(NAME npide_mock_acp_agent COMMAND npide_mock_acp_agent --self-test)
 endif()

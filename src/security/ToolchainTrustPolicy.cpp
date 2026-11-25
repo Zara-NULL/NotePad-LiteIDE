@@ -150,6 +150,27 @@ private:
     std::unordered_set<std::string> keys_;
 };
 
+// T2.2 / SR-21 (LSP-R9-02): several per-user package managers version their
+// install directories (`%LOCALAPPDATA%\Programs\Python\Python312\Scripts`,
+// `%APPDATA%\Python\Python312\Scripts`, `%USERPROFILE%\.rustup\toolchains\<t>\bin`).
+// Enumerates the immediate child directories of `parent` and registers each one
+// joined with `suffix` so those servers classify as L2 instead of L3.
+void AddEnumeratedChildRoots(RootAccumulator& accumulator, std::string_view parent,
+                             std::string_view suffix) {
+    if (parent.empty()) return;
+    std::error_code error;
+    const std::filesystem::path root(Utf8ToWide(std::string(parent)));
+    if (!std::filesystem::is_directory(root, error) || error) return;
+    for (std::filesystem::directory_iterator it(
+             root, std::filesystem::directory_options::skip_permission_denied, error),
+         end;
+         it != end && !error; it.increment(error)) {
+        std::error_code childError;
+        if (!it->is_directory(childError) || childError) continue;
+        accumulator.add(PathToUtf8(it->path()) + std::string(suffix));
+    }
+}
+
 bool UnderAnyRoot(const std::string& absoluteUtf8,
                   const std::vector<std::filesystem::path>& roots) {
     for (const std::filesystem::path& root : roots) {
@@ -232,34 +253,55 @@ bool ValidateSidWithinAce(const std::uint8_t* aceBase, std::size_t aceSize,
     return true;
 }
 
-bool AclGrantsGlobalWrite(PACL dacl, PSID everyone, PSID users, PSID authenticatedUsers) {
-    if (dacl == nullptr) return true;  // null DACL: everyone has full control
+// T2.2 / SR-21 (LSP-R9-02): precise write-scope classification of one DACL.
+//   World                 - Everyone or BUILTIN\Users may write => 真世界可写,
+//                           always disqualifies an L2/L1 trust root.
+//   AuthenticatedUsersOnly - only "NT AUTHORITY\Authenticated Users" may write.
+//                           This is the DEFAULT inherited ACE on every
+//                           non-system drive root (D:\ E:\ ...) and on many
+//                           per-user package-manager installs, i.e. a normal
+//                           logged-in-user permission, not a world-writable
+//                           directory. It must not blanket-reject L2 tool roots.
+//   Safe                  - neither.
+enum class AclWriteScopeInternal : std::uint8_t { Safe = 0, AuthenticatedUsersOnly = 1, World = 2 };
+
+// Defined below (after the scope helpers): junction-resolved absolute UTF-8 path.
+std::string CanonicalPathUtf8(std::string_view utf8Path);
+
+AclWriteScopeInternal AclScopeOfDacl(PACL dacl, PSID everyone, PSID users,
+                                     PSID authenticatedUsers) {
+    if (dacl == nullptr) return AclWriteScopeInternal::World;  // null DACL: full control
     ACL_SIZE_INFORMATION info{};
     if (::GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation) == 0) {
-        return true;  // fail closed
+        return AclWriteScopeInternal::World;  // fail closed
     }
     const auto* aclBase = reinterpret_cast<const std::uint8_t*>(dacl);
     const std::size_t aclBytes = info.AclBytesInUse;
-    if (aclBytes < sizeof(ACL)) return true;
+    if (aclBytes < sizeof(ACL)) return AclWriteScopeInternal::World;
+    bool authenticatedUsersWrite = false;
     std::size_t offset = sizeof(ACL);
     for (DWORD index = 0; index < info.AceCount; ++index) {
-        if (offset > aclBytes || aclBytes - offset < sizeof(ACE_HEADER)) return true;
+        if (offset > aclBytes || aclBytes - offset < sizeof(ACE_HEADER)) {
+            return AclWriteScopeInternal::World;
+        }
         const auto* header = reinterpret_cast<const ACE_HEADER*>(aclBase + offset);
         const std::size_t aceSize = header->AceSize;
-        if (aceSize < sizeof(ACE_HEADER) || aceSize > aclBytes - offset) return true;
+        if (aceSize < sizeof(ACE_HEADER) || aceSize > aclBytes - offset) {
+            return AclWriteScopeInternal::World;
+        }
         const auto* aceBase = aclBase + offset;
 
         DWORD mask = 0;
         std::size_t sidOffset = 0;
         bool accessAllowedAce = true;
         if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
-            if (aceSize < offsetof(ACCESS_ALLOWED_ACE, SidStart)) return true;
+            if (aceSize < offsetof(ACCESS_ALLOWED_ACE, SidStart)) return AclWriteScopeInternal::World;
             const auto* ace = reinterpret_cast<const ACCESS_ALLOWED_ACE*>(aceBase);
             mask = ace->Mask;
             sidOffset = offsetof(ACCESS_ALLOWED_ACE, SidStart);
         } else if (header->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE) {
             if (aceSize < offsetof(ACCESS_ALLOWED_OBJECT_ACE, Flags) + sizeof(DWORD)) {
-                return true;
+                return AclWriteScopeInternal::World;
             }
             const auto* ace = reinterpret_cast<const ACCESS_ALLOWED_OBJECT_ACE*>(aceBase);
             mask = ace->Mask;
@@ -280,17 +322,57 @@ bool AclGrantsGlobalWrite(PACL dacl, PSID everyone, PSID users, PSID authenticat
         if (accessAllowedAce && (mask & kWriteAccessMask) != 0) {
             PSID sid = nullptr;
             if (!ValidateSidWithinAce(aceBase, aceSize, sidOffset, &sid)) {
-                return true;  // malformed ACE: fail closed
+                return AclWriteScopeInternal::World;  // malformed ACE: fail closed
             }
             if ((everyone != nullptr && ::EqualSid(sid, everyone) != 0) ||
-                (users != nullptr && ::EqualSid(sid, users) != 0) ||
-                (authenticatedUsers != nullptr && ::EqualSid(sid, authenticatedUsers) != 0)) {
-                return true;
+                (users != nullptr && ::EqualSid(sid, users) != 0)) {
+                return AclWriteScopeInternal::World;
+            }
+            if (authenticatedUsers != nullptr && ::EqualSid(sid, authenticatedUsers) != 0) {
+                authenticatedUsersWrite = true;
             }
         }
         offset += aceSize;
     }
-    return false;
+    return authenticatedUsersWrite ? AclWriteScopeInternal::AuthenticatedUsersOnly
+                                   : AclWriteScopeInternal::Safe;
+}
+
+// Resolves the directory's own DACL write scope. Failures are "World" (fail
+// closed) except the explicit not-found case, which the callers report.
+AclWriteScopeInternal QueryAclWriteScope(const std::filesystem::path& directory, DWORD* errorOut) {
+    if (errorOut != nullptr) *errorOut = ERROR_SUCCESS;
+    if (directory.empty()) {
+        if (errorOut != nullptr) *errorOut = ERROR_INVALID_PARAMETER;
+        return AclWriteScopeInternal::World;
+    }
+    const std::string canonicalUtf8 = CanonicalPathUtf8(PathToUtf8(directory));
+    if (canonicalUtf8.empty()) {
+        if (errorOut != nullptr) *errorOut = ERROR_INVALID_NAME;
+        return AclWriteScopeInternal::World;
+    }
+    const std::filesystem::path resolvedDirectory(Utf8ToWide(canonicalUtf8));
+    const std::wstring widest = resolvedDirectory.native();
+    PACL dacl = nullptr;
+    SecurityDescriptorHandle descriptor;
+    const DWORD result = ::GetNamedSecurityInfoW(
+        widest.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+        descriptor.address());
+    if (errorOut != nullptr) *errorOut = result;
+    if (result != ERROR_SUCCESS) return AclWriteScopeInternal::World;
+
+    SidHandle everyone;
+    SidHandle users;
+    SidHandle authenticatedUsers;
+    SID_IDENTIFIER_AUTHORITY worldAuthority = SECURITY_WORLD_SID_AUTHORITY;
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    ::AllocateAndInitializeSid(&worldAuthority, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0,
+                               everyone.address());
+    ::AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                               DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, users.address());
+    ::AllocateAndInitializeSid(&ntAuthority, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0,
+                               0, 0, authenticatedUsers.address());
+    return AclScopeOfDacl(dacl, everyone.get(), users.get(), authenticatedUsers.get());
 }
 
 // Canonical UTF-8 form of a path (junctions / symlinks resolved); falls back
@@ -302,11 +384,12 @@ std::string CanonicalPathUtf8(std::string_view utf8Path) {
 }
 
 // ---- ACL heuristic core -------------------------------------------------
-// Shared implementation used by the public L2 heuristic (Everyone + Users +
-// Authenticated Users) and by the official-root check (Everyone + Users only):
-// an official VS/BuildTools root on a secondary drive typically grants
-// Authenticated Users modify rights through the drive's inherited DACL, which
-// must not disqualify it, while Everyone/Users write access always does.
+// Shared implementation used by the public L2 heuristic and by the official-root
+// check. `includeAuthenticatedUsers=false` (official roots + L2 user tool roots):
+// only Everyone/Users write access disqualifies, so Windows' default inherited
+// "Authenticated Users: Modify" on non-system drives does not block every tool
+// installed on D:\ / E:\. `true` keeps the stricter "any authenticated local
+// user can write => unsafe" rule for callers that need it (aclLooksSafe).
 bool AclLooksSafeImpl(const std::filesystem::path& directory, bool includeAuthenticatedUsers,
                       std::string* reason) {
     if (reason != nullptr) reason->clear();
@@ -314,53 +397,24 @@ bool AclLooksSafeImpl(const std::filesystem::path& directory, bool includeAuthen
         if (reason != nullptr) *reason = "empty directory";
         return false;
     }
-    // VULN-02 / SR-02: always inspect the resolved physical directory, never a
-    // caller-provided lexical path (a junction could point at a writable
-    // location while the lexical parent looks protected).
-    const std::string canonicalUtf8 = CanonicalPathUtf8(PathToUtf8(directory));
-    if (canonicalUtf8.empty()) {
-        if (reason != nullptr) *reason = "cannot canonicalize directory";
-        return false;
-    }
-    const std::filesystem::path resolvedDirectory(Utf8ToWide(canonicalUtf8));
-
-    const std::wstring widest = resolvedDirectory.native();
-    PACL dacl = nullptr;
-    SecurityDescriptorHandle descriptor;
-    const DWORD result = ::GetNamedSecurityInfoW(
-        widest.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
-        descriptor.address());
-    if (result != ERROR_SUCCESS) {
+    DWORD aclError = ERROR_SUCCESS;
+    const AclWriteScopeInternal scope = QueryAclWriteScope(directory, &aclError);
+    if (aclError != ERROR_SUCCESS) {
         std::error_code ec;
-        if (!std::filesystem::is_directory(resolvedDirectory, ec) || ec) {
+        if (!std::filesystem::is_directory(directory, ec) || ec) {
             if (reason != nullptr) *reason = "directory does not exist";
         } else if (reason != nullptr) {
-            *reason = "cannot read directory ACL (win32 error " + std::to_string(result) + ")";
+            *reason = "cannot read directory ACL (win32 error " + std::to_string(aclError) + ")";
         }
         return false;
     }
-
-    SidHandle everyone;
-    SidHandle users;
-    SidHandle authenticatedUsers;
-    SID_IDENTIFIER_AUTHORITY worldAuthority = SECURITY_WORLD_SID_AUTHORITY;
-    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
-    ::AllocateAndInitializeSid(&worldAuthority, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0,
-                               everyone.address());
-    ::AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID,
-                               DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, users.address());
-    if (includeAuthenticatedUsers) {
-        ::AllocateAndInitializeSid(&ntAuthority, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0,
-                                   0, 0, authenticatedUsers.address());
+    if (scope == AclWriteScopeInternal::World) {
+        if (reason != nullptr) *reason = "DACL grants write access to Everyone/Users";
+        return false;
     }
-
-    const bool globalWrite =
-        AclGrantsGlobalWrite(dacl, everyone.get(), users.get(), authenticatedUsers.get());
-    if (globalWrite) {
+    if (includeAuthenticatedUsers && scope == AclWriteScopeInternal::AuthenticatedUsersOnly) {
         if (reason != nullptr) {
-            *reason = includeAuthenticatedUsers
-                          ? "DACL grants write access to Everyone/Users/Authenticated Users"
-                          : "DACL grants write access to Everyone/Users";
+            *reason = "DACL grants write access to Authenticated Users (strict mode)";
         }
         return false;
     }
@@ -407,9 +461,17 @@ bool AclSafeChainToRoot(const std::string& canonicalUtf8, const std::string& roo
     return false;
 }
 
+// T2.2 / SR-21 (LSP-R9-02): chain ACL check down to a matched trust root.
+// `rejectAuthenticatedUsersWrite=false` (the L2 user-tool-root default) only
+// rejects levels writable by Everyone / BUILTIN\Users. Windows grants
+// "Authenticated Users: Modify" by default on non-system drive roots and in
+// per-user package manager installs, so treating that as world-writable
+// rejected every LSP server installed on D:\ / E:\ / %APPDATA%\npm etc.
+// `true` keeps the stricter official-root behaviour (also rejects AU write).
 bool AclSafeUpToRoot(const std::string& canonicalUtf8,
                      const std::vector<std::filesystem::path>& rootsA,
-                     const std::vector<std::filesystem::path>& rootsB, std::string* reason) {
+                     const std::vector<std::filesystem::path>& rootsB, bool rejectAuthenticatedUsersWrite,
+                     std::string* reason) {
     std::string matchedUtf8;
     const auto matchRoot = [&canonicalUtf8, &matchedUtf8](
                                const std::vector<std::filesystem::path>& roots) -> bool {
@@ -427,8 +489,7 @@ bool AclSafeUpToRoot(const std::string& canonicalUtf8,
         if (reason != nullptr) *reason = "no matching trust root";
         return false;
     }
-    return AclSafeChainToRoot(canonicalUtf8, matchedUtf8, /*includeAuthenticatedUsers=*/true,
-                              reason);
+    return AclSafeChainToRoot(canonicalUtf8, matchedUtf8, rejectAuthenticatedUsersWrite, reason);
 }
 
 // ---- L1 Authenticode verification (VULN-02 / SR-02) -------------------
@@ -684,6 +745,10 @@ ToolchainTrustContext ToolchainTrustPolicy::buildContext(
     }
 
     // ---- L2: curated user toolchain roots -------------------------------
+    // T2.2 / SR-21 (LSP-R9-02): LspManager probes these per-user package
+    // manager locations, but the trust policy did not list them, so every
+    // server installed by npm / pip / dotnet tool / nvm / MinGW / LLVM / Go was
+    // discovered and then silently rejected as L3.
     {
         RootAccumulator accumulator;
         if (!userProfile.empty()) {
@@ -696,17 +761,59 @@ ToolchainTrustContext ToolchainTrustPolicy::buildContext(
             accumulator.add(JoinUtf8(userProfile, "\\msys64\\mingw64\\bin"));
             accumulator.add(JoinUtf8(userProfile, "\\msys64\\usr\\bin"));
             accumulator.add(JoinUtf8(userProfile, "\\scoop\\apps\\msys2\\current\\mingw64\\bin"));
+            // .NET global tools (dotnet tool install -g csharp-ls).
+            accumulator.add(JoinUtf8(userProfile, "\\.dotnet\\tools"));
+            // pip --user / pipx entry points.
+            accumulator.add(JoinUtf8(userProfile, "\\.local\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\.pyenv\\pyenv-win\\shims"));
+            // User-level LLVM / MinGW bundles (scoop, winget portable, choco).
+            accumulator.add(JoinUtf8(userProfile, "\\LLVM\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\mingw64\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\MinGW\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\scoop\\apps\\llvm\\current\\bin"));
+            accumulator.add(JoinUtf8(userProfile, "\\scoop\\apps\\mingw\\current\\bin"));
+            AddEnumeratedChildRoots(accumulator, JoinUtf8(userProfile, "\\.rustup\\toolchains"),
+                                    "\\bin");
         }
         accumulator.add(JoinUtf8(EnvironmentVariable(L"CARGO_HOME"), "\\bin"));
         accumulator.add(JoinUtf8(EnvironmentVariable(L"GOROOT"), "\\bin"));
         accumulator.add(JoinUtf8(EnvironmentVariable(L"GOPATH"), "\\bin"));
+        accumulator.add(EnvironmentVariable(L"NVM_HOME"));
+        accumulator.add(EnvironmentVariable(L"NVM_SYMLINK"));
         accumulator.add("C:\\Go\\bin");
         accumulator.add("C:\\msys64\\mingw64\\bin");
         accumulator.add("C:\\msys64\\usr\\bin");
+        accumulator.add("C:\\LLVM\\bin");
+        accumulator.add("C:\\mingw64\\bin");
+        accumulator.add("C:\\MinGW\\bin");
         accumulator.add(JoinUtf8(EnvironmentVariable(L"MSYS2_ROOT"), "\\mingw64\\bin"));
         accumulator.add(JoinUtf8(roamingAppData, "\\luarocks\\bin"));
         accumulator.add(JoinUtf8(localAppData, "\\luarocks\\bin"));
         accumulator.add(JoinUtf8(programFiles, "\\LLVM"));
+        // npm global prefix (`npm i -g pyright`) and nvm-windows roots.
+        accumulator.add(JoinUtf8(roamingAppData, "\\npm"));
+        accumulator.add(JoinUtf8(roamingAppData, "\\nvm"));
+        // pip --user / Python.org per-user installs.
+        AddEnumeratedChildRoots(accumulator, JoinUtf8(roamingAppData, "\\Python"), "\\Scripts");
+        accumulator.add(JoinUtf8(roamingAppData, "\\Python"));
+        accumulator.add(JoinUtf8(localAppData, "\\Programs\\Python"));
+        AddEnumeratedChildRoots(accumulator, JoinUtf8(localAppData, "\\Programs\\Python"),
+                                "\\Scripts");
+        // Microsoft Store app execution aliases (winget / store Python & Go).
+        accumulator.add(JoinUtf8(localAppData, "\\Microsoft\\WindowsApps"));
+        // The alias reparse points resolve to the protected package store, so the
+        // resolved physical path must also be an L2 root (ACL stays safe).
+        accumulator.add(JoinUtf8(programFiles, "\\WindowsApps"));
+        accumulator.add(JoinUtf8(localAppData, "\\Microsoft\\dotnet"));
+        accumulator.add(JoinUtf8(localAppData, "\\LLVM\\bin"));
+        // Go / MinGW installed by the official MSI (Program Files).
+        accumulator.add(JoinUtf8(programFiles, "\\Go\\bin"));
+        accumulator.add(JoinUtf8(programFiles, "\\mingw64\\bin"));
+        accumulator.add(JoinUtf8(programFiles, "\\mingw32\\bin"));
+        accumulator.add(JoinUtf8(programFilesX86, "\\mingw64\\bin"));
+        // Shared VS Installer / vswhere root (already L1 via programFilesRoots;
+        // listed here too so a per-user copy under the same layout stays L2).
+        accumulator.add(JoinUtf8(programFilesX86, "\\Microsoft Visual Studio\\Installer"));
         context.userToolRoots = accumulator.take();
     }
 
@@ -872,7 +979,7 @@ TrustVerdict ToolchainTrustPolicy::classify(const std::filesystem::path& candida
         // behind a protected-looking candidate path (VULN-02 / SR-02).
         std::string aclReason;
         if (AclSafeUpToRoot(canonical, context_.userToolRoots, context_.userPathRoots,
-                            &aclReason)) {
+                            /*rejectAuthenticatedUsersWrite=*/false, &aclReason)) {
             TrustVerdict verdict;
             verdict.level = TrustLevel::L2User;
             verdict.autoProbeAllowed = true;
@@ -889,6 +996,33 @@ TrustVerdict ToolchainTrustPolicy::classify(const std::filesystem::path& candida
 bool ToolchainTrustPolicy::aclLooksSafe(const std::filesystem::path& directory,
                                         std::string* reason) {
     return AclLooksSafeImpl(directory, /*includeAuthenticatedUsers=*/true, reason);
+}
+
+ToolchainTrustPolicy::AclWriteScope ToolchainTrustPolicy::aclWriteScope(
+    const std::filesystem::path& directory) {
+    const AclWriteScopeInternal scope = QueryAclWriteScope(directory, nullptr);
+    switch (scope) {
+        case AclWriteScopeInternal::World:
+            return AclWriteScope::World;
+        case AclWriteScopeInternal::AuthenticatedUsersOnly:
+            return AclWriteScope::AuthenticatedUsers;
+        default:
+            return AclWriteScope::Safe;
+    }
+}
+
+bool ToolchainTrustPolicy::aclSafeUpToRoot(const std::filesystem::path& candidate,
+                                           const std::vector<std::filesystem::path>& rootsA,
+                                           const std::vector<std::filesystem::path>& rootsB,
+                                           std::string* reason,
+                                           bool rejectAuthenticatedUsersWrite) {
+    if (reason != nullptr) reason->clear();
+    const std::string canonical = CanonicalPathUtf8(PathToUtf8(candidate));
+    if (canonical.empty()) {
+        if (reason != nullptr) *reason = "cannot canonicalize candidate";
+        return false;
+    }
+    return AclSafeUpToRoot(canonical, rootsA, rootsB, rejectAuthenticatedUsersWrite, reason);
 }
 
 TrustVerdict ToolchainTrustPolicy::classifyManuallyApproved(

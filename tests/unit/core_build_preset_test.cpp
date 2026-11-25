@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: MIT
+// v1.4.0 (BUILD-R9-01 / BR-74 / RAC-67): structured multi compile-preset model.
+//
+// Covers the core half of T3.1/T3.2:
+//   * built-in Debug/Release presets materialise on a cold/old config.json and
+//     the legacy flat keys (build.debugPreset / build.customFlags) migrate into
+//     the structured preset without losing or reordering flags;
+//   * config.json round trip of every BuildPreset field ("build.presets" +
+//     "build.activePresetId");
+//   * malformed JSON types / entries never throw and fall back to safe defaults;
+//   * clone / rename / delete / switch semantics: switching changes ONLY
+//     activePresetId and never overwrites another preset's stored details;
+//   * the quote-aware flag tokenizer shared with CompilerFlagPolicy::splitFlags.
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "catch_amalgamated.hpp"
+#include "core/ConfigStore.hpp"
+#include "core/Settings.hpp"
+
+namespace {
+
+namespace fs = std::filesystem;
+
+using npide::AppSettings;
+using npide::AppPaths;
+using npide::BuildPreset;
+using npide::ConfigStore;
+
+fs::path MakeTempDirectory(const std::string& name) {
+    std::error_code error;
+    const fs::path base = fs::current_path() / ("npide-core-preset-" + name);
+    fs::remove_all(base, error);
+    fs::create_directories(base, error);
+    return base;
+}
+
+AppPaths PathsFor(const fs::path& directory) {
+    AppPaths paths;
+    paths.exeDir = directory;
+    paths.baseDir = directory;
+    paths.localDir = directory;
+    paths.configFile = directory / "config.json";
+    paths.trustFile = directory / "trust.json";
+    paths.sessionDir = directory / "session";
+    paths.draftDir = directory / "drafts";
+    paths.cacheDir = directory / "cache";
+    paths.buildCacheDir = directory / "build-cache";
+    paths.emptySandboxDir = directory / "sandbox";
+    paths.toolchainCacheFile = directory / "toolchain-cache.json";
+    paths.themesDir = directory / "themes";
+    return paths;
+}
+
+void WriteRawConfig(const AppPaths& paths, const std::string& json) {
+    std::error_code error;
+    fs::create_directories(paths.configFile.parent_path(), error);
+    FILE* file = nullptr;
+    REQUIRE(_wfopen_s(&file, paths.configFile.c_str(), L"wb") == 0);
+    REQUIRE(file != nullptr);
+    REQUIRE(std::fwrite(json.data(), 1, json.size(), file) == json.size());
+    std::fclose(file);
+}
+
+bool Contains(const std::vector<std::string>& list, const std::string& value) {
+    return std::find(list.begin(), list.end(), value) != list.end();
+}
+
+}  // namespace
+
+TEST_CASE("Cold config materialises cloneable Debug/Release presets",
+          "[core][settings][preset][v140]") {
+    const fs::path directory = MakeTempDirectory("defaults");
+    const AppPaths paths = PathsFor(directory);
+    ConfigStore config(paths);
+
+    const AppSettings settings = AppSettings::FromConfig(config);
+    REQUIRE(settings.presets.size() == 2);
+    CHECK(settings.presets[0].id == "debug");
+    CHECK(settings.presets[0].name == "Debug");
+    CHECK(settings.presets[0].debugSymbols);
+    CHECK(settings.presets[1].id == "release");
+    CHECK_FALSE(settings.presets[1].debugSymbols);
+    CHECK(settings.effectiveActivePresetId() == "debug");
+    REQUIRE(settings.activePreset() != nullptr);
+    CHECK(settings.activePreset()->id == "debug");
+    CHECK(settings.findPreset("release") != nullptr);
+    CHECK(settings.findPreset("missing") == nullptr);
+    for (const BuildPreset& preset : settings.presets) {
+        CHECK(preset.cStandard == "c17");
+        CHECK(preset.cppStandard == "c++20");
+        CHECK(preset.subsystem == "Console");
+    }
+}
+
+TEST_CASE("Legacy flat build keys migrate into the structured preset",
+          "[core][settings][preset][migration][v140]") {
+    const fs::path directory = MakeTempDirectory("migration");
+    const AppPaths paths = PathsFor(directory);
+    WriteRawConfig(paths, R"({
+  "toolchain": { "activeId": "msvc-test" },
+  "build": {
+    "debugPreset": false,
+    "customFlags": "-O2 -DNDEBUG -lwinmm -I\"C:\\Program Files\\SDK\" foo.lib -DFOO=1"
+  }
+})");
+    ConfigStore config(paths);
+    std::string error;
+    REQUIRE(config.load(&error));
+    INFO("load error: " << error);
+
+    const AppSettings settings = AppSettings::FromConfig(config);
+    REQUIRE(settings.presets.size() == 2);
+    // The v1.3.0 Release selection becomes the active structured preset.
+    CHECK(settings.effectiveActivePresetId() == "release");
+    const BuildPreset* active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK_FALSE(active->debugSymbols);
+    // The old flags are folded into the matching structured fields (and the
+    // quote-wrapped include path is preserved as ONE token).
+    CHECK(Contains(active->defines, "NDEBUG"));
+    CHECK(Contains(active->defines, "FOO=1"));
+    CHECK(Contains(active->libraries, "winmm"));
+    CHECK(Contains(active->libraries, "foo.lib"));
+    CHECK(Contains(active->includeDirs, "C:\\Program Files\\SDK"));
+    CHECK(Contains(active->extraCompileFlags, "-O2"));
+    // The active preset picked up the persisted toolchain selection.
+    CHECK(active->toolchainId == "msvc-test");
+    // The untouched Debug preset keeps its defaults (migration is targeted).
+    CHECK(settings.presets[0].debugSymbols);
+    CHECK(settings.presets[0].includeDirs.empty());
+}
+
+TEST_CASE("Every BuildPreset field survives a config.json round trip",
+          "[core][settings][preset][roundtrip][v140]") {
+    const fs::path directory = MakeTempDirectory("roundtrip");
+    const AppPaths paths = PathsFor(directory);
+
+    BuildPreset custom;
+    custom.id = "avx2-winmm";
+    custom.name = "AVX2-WinMM";
+    custom.toolchainId = "mingw-13.2";
+    custom.cStandard = "c11";
+    custom.cppStandard = "c++23";
+    custom.optimization = "O3";
+    custom.warningLevel = "Wextra";
+    custom.debugSymbols = true;
+    custom.defines = {"TEST=1", "_CRT_SECURE_NO_WARNINGS"};
+    custom.includeDirs = {"C:\\Program Files\\SDK\\include", "include/local"};
+    custom.libraryDirs = {"C:\\Program Files\\SDK\\lib"};
+    custom.libraries = {"winmm", "C:\\libs\\timer.lib"};
+    custom.extraCompileFlags = {"-mavx2", "-DEXTRA=2"};
+    custom.extraLinkFlags = {"-Wl,--as-needed", "/DEBUG:FULL"};
+    custom.outputDirectory = "out/avx2";
+    custom.outputName = "avx2-run.exe";
+    custom.runArguments = {"--arg", "two words"};
+    custom.runEnvVars = {"NPIDE_TEST=1", "PATH=C:\\extra"};
+    custom.runWorkingDir = "work";
+    custom.subsystem = "Windows";
+
+    {
+        ConfigStore config(paths);
+        AppSettings settings;
+        settings.presets = {BuildPreset::MakeDefaultDebug(), BuildPreset::MakeDefaultRelease(),
+                            custom};
+        settings.activePresetId = custom.id;
+        settings.SaveTo(config);
+        std::string error;
+        REQUIRE(config.save(&error));
+        INFO("save error: " << error);
+        CHECK(config.root()["build"]["activePresetId"] == "avx2-winmm");
+        CHECK(config.root()["build"]["presets"].is_array());
+        CHECK(config.root()["build"]["presets"].size() == 3);
+    }
+
+    ConfigStore reloaded(paths);
+    std::string error;
+    REQUIRE(reloaded.load(&error));
+    const AppSettings restored = AppSettings::FromConfig(reloaded);
+    REQUIRE(restored.presets.size() == 3);
+    CHECK(restored.effectiveActivePresetId() == "avx2-winmm");
+    const BuildPreset* active = restored.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK(active->toolchainId == "mingw-13.2");
+    CHECK(active->cStandard == "c11");
+    CHECK(active->cppStandard == "c++23");
+    CHECK(active->optimization == "O3");
+    CHECK(active->warningLevel == "Wextra");
+    CHECK(active->debugSymbols);
+    CHECK(active->defines == custom.defines);
+    CHECK(active->includeDirs == custom.includeDirs);
+    CHECK(active->libraryDirs == custom.libraryDirs);
+    CHECK(active->libraries == custom.libraries);
+    CHECK(active->extraCompileFlags == custom.extraCompileFlags);
+    CHECK(active->extraLinkFlags == custom.extraLinkFlags);
+    CHECK(active->outputDirectory == custom.outputDirectory);
+    CHECK(active->outputName == custom.outputName);
+    CHECK(active->runArguments == custom.runArguments);
+    CHECK(active->runEnvVars == custom.runEnvVars);
+    CHECK(active->runWorkingDir == custom.runWorkingDir);
+    CHECK(active->subsystem == "Windows");
+    CHECK(active->SpecificationText() == custom.SpecificationText());
+}
+
+TEST_CASE("Malformed preset JSON never throws and is normalised",
+          "[core][settings][preset][malformed][v140]") {
+    const fs::path directory = MakeTempDirectory("malformed");
+    const AppPaths paths = PathsFor(directory);
+    WriteRawConfig(paths, R"({
+  "build": {
+    "activePresetId": 12345,
+    "presets": [
+      { "id": "broken", "name": 5, "cStandard": 42, "cppStandard": null,
+        "optimization": "hyper", "warningLevel": { "x": 1 },
+        "debugSymbols": "yes", "defines": ["-DFOO", 7, "", "-D"],
+        "includeDirs": "not-an-array", "libraryDirs": [3, "lib"],
+        "libraries": [null, "winmm"],
+        "extraCompileFlags": ["-O9"], "extraLinkFlags": 8,
+        "outputDirectory": 42, "outputName": null,
+        "runArguments": ["ok"], "runEnvVars": [false],
+        "runWorkingDir": 7, "subsystem": "Robot" },
+      "junk-entry",
+      42,
+      { "id": "broken" }
+    ]
+  }
+})");
+    ConfigStore config(paths);
+    std::string error;
+    REQUIRE(config.load(&error));
+    // Malformed container entries are skipped, duplicate ids are re-keyed, and
+    // every enum/list field is normalised to a usable value.
+    AppSettings settings;
+    REQUIRE_NOTHROW(settings = AppSettings::FromConfig(config));
+    REQUIRE(settings.presets.size() >= 2);
+    for (const BuildPreset& preset : settings.presets) {
+        CHECK_FALSE(preset.id.empty());
+        CHECK_FALSE(preset.name.empty());
+        CHECK((preset.cStandard == "c11" || preset.cStandard == "c17" ||
+               preset.cStandard == "c23"));
+        CHECK((preset.optimization == "O0" || preset.optimization == "Od" ||
+               preset.optimization == "O1" || preset.optimization == "O2" ||
+               preset.optimization == "O3" || preset.optimization == "Os" ||
+               preset.optimization == "Oz"));
+        CHECK((preset.warningLevel == "W0" || preset.warningLevel == "W3" ||
+               preset.warningLevel == "W4" || preset.warningLevel == "Wall" ||
+               preset.warningLevel == "Wextra"));
+        CHECK((preset.subsystem == "Console" || preset.subsystem == "Windows"));
+        CHECK(preset.cStandard == "c17");       // "42" fell back
+        CHECK(preset.cppStandard == "c++20");   // null fell back
+        CHECK(preset.optimization == "O2");     // "hyper" fell back
+        CHECK(preset.warningLevel == "W4");     // object fell back
+        CHECK_FALSE(preset.debugSymbols);       // "yes" is not a bool
+        CHECK(preset.subsystem == "Console");   // "Robot" fell back
+    }
+    // The first (fully specified, though malformed) entry keeps its valid bits:
+    // a non-array includeDirs is dropped, [3, "lib"] keeps only the string.
+    CHECK(settings.presets[0].includeDirs.empty());
+    CHECK_FALSE(settings.presets[0].libraryDirs.empty());
+    CHECK(settings.presets[0].libraryDirs[0] == "lib");
+    // "-DFOO" was stripped to FOO, the empty/"-D" entries dropped, numbers skipped.
+    bool sawFoo = false;
+    for (const BuildPreset& preset : settings.presets) {
+        for (const std::string& define : preset.defines) {
+            if (define == "FOO") sawFoo = true;
+            CHECK_FALSE(define.empty());
+        }
+    }
+    CHECK(sawFoo);
+}
+
+TEST_CASE("Preset switching never overwrites stored details; clone/rename/delete work",
+          "[core][settings][preset][management][v140]") {
+    const fs::path directory = MakeTempDirectory("management");
+    const AppPaths paths = PathsFor(directory);
+    ConfigStore config(paths);
+    AppSettings settings = AppSettings::FromConfig(config);
+    REQUIRE(settings.presets.size() == 2);
+
+    // Give Debug a distinctive detail set, then switch to Release and back.
+    BuildPreset* debug = settings.findPreset("debug");
+    REQUIRE(debug != nullptr);
+    debug->optimization = "O0";
+    debug->libraries = {"winmm"};
+    debug->runArguments = {"--debug"};
+    const BuildPreset debugBefore = *debug;
+
+    REQUIRE(settings.setActivePreset("release"));
+    CHECK(settings.effectiveActivePresetId() == "release");
+    REQUIRE(settings.setActivePreset("debug"));
+    CHECK(settings.effectiveActivePresetId() == "debug");
+    REQUIRE(settings.findPreset("debug") != nullptr);
+    CHECK(settings.findPreset("debug")->optimization == "O0");
+    CHECK(settings.findPreset("debug")->libraries == debugBefore.libraries);
+    CHECK(settings.findPreset("debug")->runArguments == debugBefore.runArguments);
+    CHECK_FALSE(settings.setActivePreset("does-not-exist"));
+    CHECK(settings.effectiveActivePresetId() == "debug");
+
+    // Clone: deep copy under a fresh id, automatically active.
+    const std::string cloneId = settings.cloneActivePreset("AVX2-WinMM");
+    REQUIRE_FALSE(cloneId.empty());
+    CHECK(cloneId != "debug");
+    REQUIRE(settings.presets.size() == 3);
+    CHECK(settings.effectiveActivePresetId() == cloneId);
+    const BuildPreset* clone = settings.findPreset(cloneId);
+    REQUIRE(clone != nullptr);
+    CHECK(clone->name == "AVX2-WinMM");
+    CHECK(clone->libraries == debugBefore.libraries);
+    // Mutating the clone must not touch the source preset.
+    BuildPreset* mutableClone = settings.findPreset(cloneId);
+    mutableClone->libraries.push_back("timer");
+    CHECK(settings.findPreset("debug")->libraries == debugBefore.libraries);
+
+    // Rename.
+    CHECK(settings.renamePreset(cloneId, "AVX2-WinMM-2"));
+    CHECK(settings.findPreset(cloneId)->name == "AVX2-WinMM-2");
+    CHECK_FALSE(settings.renamePreset(cloneId, "   "));  // empty name rejected
+
+    // Delete the active clone -> first remaining preset becomes active.
+    CHECK(settings.removePreset(cloneId));
+    CHECK(settings.presets.size() == 2);
+    CHECK_FALSE(settings.findPreset(cloneId) != nullptr);
+    CHECK(settings.findPreset(settings.effectiveActivePresetId()) != nullptr);
+    // The last remaining preset can never be deleted.
+    REQUIRE(settings.removePreset(settings.presets.front().id));
+    CHECK(settings.presets.size() == 1);
+    CHECK_FALSE(settings.removePreset(settings.presets.front().id));
+}
+
+TEST_CASE("Legacy customFlags round-trip into and out of the active preset",
+          "[core][settings][preset][legacy][v140]") {
+    const fs::path directory = MakeTempDirectory("legacyflags");
+    const AppPaths paths = PathsFor(directory);
+    ConfigStore config(paths);
+    AppSettings settings = AppSettings::FromConfig(config);
+
+    const std::string legacy =
+        "/GL -I\"C:\\Program Files\\SDK\" -lwinmm -DFOO=1 /link /DEBUG";
+    settings.applyLegacyCustomFlags(legacy);
+    const BuildPreset* active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK(Contains(active->includeDirs, "C:\\Program Files\\SDK"));
+    CHECK(Contains(active->libraries, "winmm"));
+    CHECK(Contains(active->defines, "FOO=1"));
+    CHECK(Contains(active->extraCompileFlags, "/GL"));
+    // "/link" and "/DEBUG" are link switches: they must not become macros.
+    CHECK_FALSE(Contains(active->defines, "EBUG"));
+    // Link switches are link-only: they must not pollute the compile flags.
+    CHECK(Contains(active->extraLinkFlags, "/link"));
+    CHECK(Contains(active->extraLinkFlags, "/DEBUG"));
+    // The v1.3.0 flat view mirrors only the raw extra compile flags.
+    CHECK(settings.activePresetFlagsText() == "/GL");
+}
+
+TEST_CASE("Quote-aware flag tokenizer keeps quoted paths intact",
+          "[core][settings][preset][splitflags][v140]") {
+    const std::vector<std::string> tokens =
+        npide::SplitFlagText("-I\"C:\\Program Files\\SDK\" -DA=1 -I'C:\\a b' -o \"x y z.exe\"");
+    REQUIRE(tokens.size() == 5);
+    CHECK(tokens[0] == "-IC:\\Program Files\\SDK");
+    CHECK(tokens[1] == "-DA=1");
+    CHECK(tokens[2] == "-IC:\\a b");
+    CHECK(tokens[3] == "-o");
+    CHECK(tokens[4] == "x y z.exe");
+
+    // Serializer re-quotes tokens containing spaces; the round trip is lossless.
+    const std::string joined = npide::JoinFlagText(tokens);
+    CHECK(npide::SplitFlagText(joined) == tokens);
+    // The whole token is quoted ("-IC:\Program Files\SDK"), which Windows
+    // CommandLineToArgvW yields as a single argument.
+    CHECK(joined.find("\"-IC:\\Program Files\\SDK\"") != std::string::npos);
+
+    // Empty input -> no tokens; extra whitespace is ignored.
+    CHECK(npide::SplitFlagText("").empty());
+    CHECK(npide::SplitFlagText("   \t \r\n ").empty());
+    CHECK(npide::SplitFlagText("a  b").size() == 2);
+}

@@ -30,6 +30,11 @@ extern "C" {
 #define NPIDE_TABLES_READY 2L
 #define NPIDE_TABLES_FAILED (-1L)
 
+// v1.4.0 (SR-19): the grammar's TSLanguage patch runs inside the loader's
+// single-owner critical section, before the READY state is published. `block`
+// points at the inflated payload; `context` is the caller-supplied pointer.
+typedef void (*NpidePrepareLanguageFn)(void *block, void *context);
+
 typedef struct NpideTableLoadStats {
     unsigned long long attempts;
     unsigned long long failures;
@@ -43,10 +48,17 @@ typedef struct NpideTableLoadStats {
 // owned by this runtime (never freed; the grammar keeps using it for the process
 // lifetime). `blockSlot` caches the block, `state` must be a zero-initialised long
 // unique to the grammar. Thread-safe and idempotent: concurrent callers wait for
-// the first inflate instead of racing it. Returns NULL on failure.
+// the first inflate instead of racing it. `prepare` (optional) runs inside the
+// single-owner critical section before READY is published, so every waiter sees a
+// fully patched language. Returns NULL on failure (fail-closed).
 void *npide_grammar_load_tables(const unsigned char *blob, size_t blobSize,
                                 size_t payloadBytes, void **blockSlot,
-                                volatile long *state);
+                                volatile long *state, NpidePrepareLanguageFn prepare,
+                                void *context);
+
+// Test/diagnostic: returns the most recently inflated block (or NULL) so tests can
+// assert 16-byte table alignment.
+void *npide_grammar_tables_last_block(void);
 
 // Diagnostics for tests / first-use latency reporting.
 void npide_grammar_tables_stats(NpideTableLoadStats *out);

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -44,7 +46,13 @@
 #include "intelligence/LspClient.hpp"
 #include "intelligence/LspTypes.hpp"
 #include "security/Limits.hpp"
+#include "security/SanitizedLogger.hpp"
 #include "security/ToolchainTrustPolicy.hpp"
+
+// T2.2 / SR-21: resources/lsp/servers.json is embedded by
+// cmake/GenerateLspManifest.cmake so the strict single-exe (standalone) product
+// still discovers the manifest when no external resources/ directory exists.
+#include "npide_generated_lsp_manifest.hpp"
 
 #pragma warning(push)
 #pragma warning(disable : 4244 4267 4456 4458 4459 4611 4820)
@@ -56,6 +64,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
 
 // _wdupenv_s keeps the /W4 /sdl build warning free (no C4996 getenv); the
 // value is converted to UTF-8 immediately so non-ASCII PATH survives (SR-07).
@@ -91,6 +100,12 @@ bool isServerLanguage(LanguageId language) {
             return false;
     }
 }
+
+// T2.3 / BR-73: stable panel order for the LSP diagnostics card.
+constexpr LanguageId kLspPanelLanguages[] = {
+    LanguageId::C,        LanguageId::Cpp,        LanguageId::Lua,    LanguageId::Rust,
+    LanguageId::Python,   LanguageId::Go,         LanguageId::CSharp, LanguageId::JavaScript,
+    LanguageId::TypeScript, LanguageId::Shell};
 
 // The LSP `languageId` sent in textDocument/didOpen (not always the internal
 // token: bash-language-server expects "shellscript").
@@ -330,10 +345,17 @@ std::vector<fs::path> parseShimEntryCandidates(std::string_view text, const fs::
         if (!isNodeEntryExtension(std::string_view(loweredQuoted).substr(dot))) continue;
 
         std::string_view expression = quoted;
+        // Known "directory of the running script" batch variables only:
+        // npm cmd shims use %dp0% / %~dp0, pip/Poetry/cargo launchers commonly
+        // use %basedir%. Any other variable (%_prog%, %~nx0%, ...) is not
+        // statically resolvable and fails closed.
         const bool dp0Relative = loweredQuoted.rfind("%dp0%", 0) == 0 ||
                                  loweredQuoted.rfind("%~dp0", 0) == 0;
+        const bool baseDirRelative = loweredQuoted.rfind("%basedir%", 0) == 0;
         if (dp0Relative) {
             expression.remove_prefix(5);
+        } else if (baseDirRelative) {
+            expression.remove_prefix(9);  // "%basedir%"
         } else if (!expression.empty() && (expression.front() == '%' || expression.front() == '!')) {
             continue;  // another unresolved batch variable: not statically resolvable
         }
@@ -343,8 +365,9 @@ std::vector<fs::path> parseShimEntryCandidates(std::string_view text, const fs::
         if (expression.empty()) continue;
 
         fs::path resolved;
-        if (dp0Relative || !path::IsAbsolute(quoted)) {
-            if (!dp0Relative && expression.find_first_of("\\/") == std::string_view::npos) {
+        if (dp0Relative || baseDirRelative || !path::IsAbsolute(quoted)) {
+            if (!dp0Relative && !baseDirRelative &&
+                expression.find_first_of("\\/") == std::string_view::npos) {
                 continue;  // a bare file name cannot be resolved safely
             }
             resolved = shimDirectory / path::PathFromUtf8(expression);
@@ -473,7 +496,8 @@ CompletionKind completionKindFromName(std::string_view name) {
 void addServerIfTrusted(std::vector<DiscoveredLspServer>& servers, LanguageId language,
                         const fs::path& executable, const std::string& source,
                         const ToolchainTrustPolicy& policy,
-                        std::vector<std::string> arguments = {}, bool hasExplicitArgs = false) {
+                        std::vector<std::string> arguments = {}, bool hasExplicitArgs = false,
+                        int priority = 0) {
     std::error_code error;
     if (!fs::is_regular_file(executable, error)) return;
     const TrustVerdict verdict = policy.classify(executable);
@@ -483,12 +507,6 @@ void addServerIfTrusted(std::vector<DiscoveredLspServer>& servers, LanguageId la
     // the UI can show its trust domain.
     if (!verdict.autoProbeAllowed) return;
     if (verdict.level != TrustLevel::L1System && verdict.level != TrustLevel::L2User) return;
-    for (const DiscoveredLspServer& existing : servers) {
-        if (existing.language == language && path::EqualI(path::PathToUtf8(existing.executable),
-                                                          path::PathToUtf8(executable))) {
-            return;
-        }
-    }
     DiscoveredLspServer server;
     server.language = language;
     server.languageToken = languageTokenFor(language);
@@ -501,12 +519,91 @@ void addServerIfTrusted(std::vector<DiscoveredLspServer>& servers, LanguageId la
     server.available = true;
     server.source = source;
     server.source += verdict.level == TrustLevel::L2User ? " [L2]" : " [L1]";
+    server.priority = priority;
+    // T2.2 / SR-21: a higher-priority entry (servers.json) replaces an automatic
+    // entry for the exact same executable so its custom args are not dropped.
+    // The replaced entry keeps the automatic probe source in its label so the
+    // diagnostics panel still shows "installed on PATH [L2]".
+    for (DiscoveredLspServer& existing : servers) {
+        if (existing.language != language ||
+            !path::EqualI(path::PathToUtf8(existing.executable), path::PathToUtf8(executable))) {
+            continue;
+        }
+        if (existing.priority > priority) return;
+        if (existing.priority < priority && !existing.source.empty()) {
+            server.source = existing.source + " · " + server.source;
+        }
+        existing = std::move(server);
+        return;
+    }
     servers.push_back(std::move(server));
 }
 
 std::vector<fs::path> pathDirectories();
 
-// Probes `resources/lsp/servers.json` (user-extensible manifest, never required).
+// Adds the entries of one servers.json payload. `origin` is appended to every
+// entry's source for the UI ("manifest" / "embedded-manifest").
+void addManifestEntries(std::vector<DiscoveredLspServer>& servers, const ToolchainTrustPolicy& policy,
+                        const std::string& content, const fs::path& manifestDir,
+                        std::string_view origin) {
+    if (content.empty() || content.size() > 512 * 1024) return;
+    const json manifest = json::parse(content, nullptr, false);
+    if (manifest.is_discarded() || !manifest.is_object()) return;
+    const auto serversIt = manifest.find("servers");
+    if (serversIt == manifest.end() || !serversIt->is_array()) return;
+    const std::vector<fs::path> pathDirs = pathDirectories();
+    for (const json& entry : *serversIt) {
+        if (!entry.is_object()) continue;
+        const std::string languageToken = entry.value("language", std::string());
+        const LanguageId language = languageFromToken(languageToken);
+        if (language == LanguageId::PlainText) continue;
+        std::string command = entry.value("command", std::string());
+        if (command.empty()) command = entry.value("executable", std::string());
+        if (command.empty()) continue;
+        std::vector<std::string> arguments;
+        bool hasExplicitArgs = false;
+        const auto argumentsIt = entry.find("args");
+        if (argumentsIt != entry.end() && argumentsIt->is_array()) {
+            hasExplicitArgs = true;  // T2.6 / SR-18: explicit "args": [] is preserved
+            for (const json& argument : *argumentsIt) {
+                if (argument.is_string()) arguments.push_back(argument.get<std::string>());
+            }
+        }
+        // The packaged servers.json sets "source": "manifest" on every entry;
+        // keep the embedded-fallback origin visible for the diagnostics panel.
+        std::string source = entry.value("source", std::string(origin));
+        if (source != origin) source = std::string(origin) + " (" + source + ")";
+        fs::path executable(command);
+        if (executable.is_relative() && command.find('/') == std::string::npos &&
+            command.find('\\') == std::string::npos) {
+            // Bare name: PATH first, then the manifest directory; the Windows
+            // suffixes are always probed in name -> .exe -> .cmd order.
+            std::error_code error;
+            fs::path resolved;
+            for (const fs::path& directory : pathDirs) {
+                resolved = LspManager::probeExecutableIn(directory, command);
+                if (!resolved.empty()) break;
+            }
+            if (resolved.empty() && !manifestDir.empty()) {
+                resolved = LspManager::probeExecutableIn(manifestDir, command);
+            }
+            if (resolved.empty()) {
+                resolved = manifestDir / executable;
+            }
+            executable = resolved;
+        } else if (executable.is_relative()) {
+            executable = manifestDir / executable;
+        }
+        // T2.2 / SR-21 priority: servers.json (1) outranks automatic probing (0)
+        // and never widens the L1/L2 execution rule (still trust-classified).
+        addServerIfTrusted(servers, language, executable, source, policy, std::move(arguments),
+                           hasExplicitArgs, /*priority=*/1);
+    }
+}
+
+// Probes `resources/lsp/servers.json` (user-extensible manifest, never required)
+// and falls back to the manifest embedded into the binary by CMake when the
+// standalone package has no external resources/ directory (T2.2 / SR-21).
 //
 //   {
 //     "servers": [
@@ -531,8 +628,12 @@ void addManifestServers(std::vector<DiscoveredLspServer>& servers, const AppPath
     };
     addCandidate(paths.exeDir / "lsp");
     addCandidate(paths.exeDir / "resources" / "lsp");
-    addCandidate(paths.exeDir / ".." / "resources" / "lsp");
     addCandidate(paths.baseDir / "lsp");
+    // v1.4.0 (LSP-R9-02): the former `exeDir/../resources/lsp` candidate is gone.
+    // For a single-exe drop inside the repository root it resolved to the repo's
+    // resources folder and silently shadowed the embedded manifest, making
+    // discovery depend on the process working directory (both products carry the
+    // resources inside the package directory, so exeDir/resources is correct).
     std::string content;
     fs::path manifestPath;
     for (const fs::path& candidate : candidates) {
@@ -546,53 +647,21 @@ void addManifestServers(std::vector<DiscoveredLspServer>& servers, const AppPath
             break;
         }
     }
-    if (content.empty() || content.size() > 512 * 1024) return;
-    const json manifest = json::parse(content, nullptr, false);
-    if (manifest.is_discarded() || !manifest.is_object()) return;
-    const auto serversIt = manifest.find("servers");
-    if (serversIt == manifest.end() || !serversIt->is_array()) return;
-    const fs::path manifestDir = manifestPath.parent_path();
-    const std::vector<fs::path> pathDirs = pathDirectories();
-    for (const json& entry : *serversIt) {
-        if (!entry.is_object()) continue;
-        const std::string languageToken = entry.value("language", std::string());
-        const LanguageId language = languageFromToken(languageToken);
-        if (language == LanguageId::PlainText) continue;
-        std::string command = entry.value("command", std::string());
-        if (command.empty()) command = entry.value("executable", std::string());
-        if (command.empty()) continue;
-        std::vector<std::string> arguments;
-        bool hasExplicitArgs = false;
-        const auto argumentsIt = entry.find("args");
-        if (argumentsIt != entry.end() && argumentsIt->is_array()) {
-            hasExplicitArgs = true;  // T2.6 / SR-18: explicit "args": [] is preserved
-            for (const json& argument : *argumentsIt) {
-                if (argument.is_string()) arguments.push_back(argument.get<std::string>());
-            }
-        }
-        const std::string source = entry.value("source", std::string("manifest"));
-        fs::path executable(command);
-        if (executable.is_relative() && command.find('/') == std::string::npos &&
-            command.find('\\') == std::string::npos) {
-            // Bare name: PATH first, then the manifest directory; the Windows
-            // suffixes are always probed in name -> .exe -> .cmd order.
-            std::error_code error;
-            fs::path resolved;
-            for (const fs::path& directory : pathDirs) {
-                resolved = LspManager::probeExecutableIn(directory, command);
-                if (!resolved.empty()) break;
-            }
-            if (resolved.empty()) resolved = LspManager::probeExecutableIn(manifestDir, command);
-            if (resolved.empty()) {
-                resolved = manifestDir / executable;
-            }
-            executable = resolved;
-        } else if (executable.is_relative()) {
-            executable = manifestDir / executable;
-        }
-        addServerIfTrusted(servers, language, executable, source, policy, std::move(arguments),
-                           hasExplicitArgs);
+    if (!content.empty() && content.size() <= 512 * 1024) {
+        addManifestEntries(servers, policy, content, manifestPath.parent_path(), "manifest");
+        return;
     }
+    // No external file (standalone / portable single-exe layout): use the
+    // manifest embedded at build time. Relative commands resolve against the
+    // packaged resources directory when it exists, otherwise PATH only.
+    const std::string_view embedded = lsp_manifest::serversJson();
+    if (embedded.empty()) return;
+    fs::path embeddedDir = paths.exeDir / "resources" / "lsp";
+    std::error_code dirError;
+    if (!fs::is_directory(embeddedDir, dirError) || dirError) {
+        embeddedDir = paths.exeDir;
+    }
+    addManifestEntries(servers, policy, std::string(embedded), embeddedDir, "embedded-manifest");
 }
 
 std::vector<fs::path> pathDirectories() {
@@ -612,11 +681,19 @@ std::vector<fs::path> pathDirectories() {
 
 }  // namespace
 
-struct LspManager::Impl {
+// T2.3 / BR-73: Windows paths are case-insensitive; path::Normalize only fixes
+// separators, so document maps are keyed by a lower-cased normal form.
+std::string normalizedDocumentKey(std::string_view file) {
+    return str::ToLowerAscii(path::Normalize(file));
+}
+
+struct LspManager::Impl : public std::enable_shared_from_this<LspManager::Impl> {
     struct OpenDocument {
         std::weak_ptr<TextDocument> document;
         LanguageId language = LanguageId::PlainText;
         std::string uri;
+        DependencyContext context;
+        bool workspaceTrusted = false;
     };
 
     Impl(ThreadPool& threadPool, const AppPaths& paths, std::shared_ptr<DiagnosticBus> bus)
@@ -628,25 +705,108 @@ struct LspManager::Impl {
     std::shared_ptr<DiagnosticBus> diagnosticsBus;
     ToolchainTrustPolicy policy;
 
-    mutable std::mutex mutex;
+    // T2.3: recursive because ensureClient()/restart() hold the manager lock and
+    // LspClient::start()/stop() invokes the state callback synchronously on the
+    // calling thread (Starting/Stopped transitions).
+    mutable std::recursive_mutex mutex;
     bool enabledValue = true;
     // T2.6 follow-up / RAC-58: last fail-closed launch diagnostic (sanitized),
     // surfaced through statusText() so the UI can tell the user to install a
     // native server instead of silently doing nothing.
     std::string launchError;
-    std::map<LanguageId, std::unique_ptr<LspClient>> clients;
+    std::map<LanguageId, std::string> launchErrors;  // per-language (panel)
+    // T2.3 / BR-73: shared ownership closes the raw-pointer UAF window between a
+    // client being erased and an in-flight ProcessRunner callback.
+    std::map<LanguageId, std::shared_ptr<LspClient>> clients;
     std::vector<DiscoveredLspServer> servers;
     std::map<LanguageId, DiscoveredLspServer> manualServers;
     std::map<std::string, OpenDocument> openDocuments;
+    // T2.3 / BR-73: documents of a crashed server are removed from
+    // openDocuments (so the next open request can relaunch the server) but kept
+    // here as weak references so restart() can replay them automatically.
+    std::vector<OpenDocument> suspendedDocuments;
+    std::map<LanguageId, DependencyContext> launchContexts;     // for restart()
+    std::map<LanguageId, Clock::time_point> lastLaunchAttempt;  // retry throttle
+    std::function<void()> statusChanged;
 
-    LspClient* clientFor(LanguageId language) const {
+    std::shared_ptr<LspClient> clientFor(LanguageId language) const {
         const auto found = clients.find(language);
         if (found == clients.end()) return nullptr;
-        return found->second.get();
+        return found->second;
+    }
+
+    const DiscoveredLspServer* bestServerFor(LanguageId language) const {
+        const std::size_t index = LspManager::selectPreferredServerIndex(servers, language);
+        return index >= servers.size() ? nullptr : &servers[index];
+    }
+
+    std::string sanitize(std::string_view text) const { return SanitizedLogger::sanitize(text); }
+
+    // Requires `mutex` to be held (short critical section only).
+    void setLaunchErrorLocked(LanguageId language, std::string message) {
+        const std::string safe = sanitize(message);
+        launchErrors[language] = safe;
+        launchError = safe;
+        Log::warn("lsp", "LSP unavailable: " + safe);
+    }
+
+    void setLaunchError(LanguageId language, std::string message) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        setLaunchErrorLocked(language, std::move(message));
+    }
+
+    void clearLaunchError(LanguageId language) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        launchErrors.erase(language);
+        if (clients.empty()) launchError.clear();
+    }
+
+    // Copies the callback under the lock and invokes it outside of any manager
+    // lock the caller may still hold (recursive lock also tolerates re-entry).
+    void notifyStatusChanged() {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            callback = statusChanged;
+        }
+        if (callback) callback();
+    }
+
+    // Runs on any worker thread (LspClient state callback).
+    void onClientStateChanged(LanguageId language, LspServerState state, const std::string& message) {
+        bool changed = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            if (state == LspServerState::Failed || state == LspServerState::CircuitOpen) {
+                // T2.3: a dead server owns no documents any more. Clearing them
+                // here is what lets the next openDocument / 400 ms warm-up poll
+                // relaunch the server and replay didOpen (crash recovery).
+                for (auto it = openDocuments.begin(); it != openDocuments.end();) {
+                    if (it->second.language == language) {
+                        suspendedDocuments.push_back(it->second);
+                        it = openDocuments.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                const std::string safeMessage =
+                    sanitize(message.empty() ? std::string("LSP 进程异常退出") : message);
+                launchErrors[language] = safeMessage;
+                launchError = safeMessage;
+                changed = true;
+            } else if (state == LspServerState::Ready) {
+                launchErrors.erase(language);
+                launchError.clear();
+                changed = true;
+            } else if (state == LspServerState::Stopped) {
+                changed = true;
+            }
+        }
+        if (changed) notifyStatusChanged();
     }
 
     std::shared_ptr<TextDocument> documentForPath(const std::string& file) const {
-        const auto found = openDocuments.find(path::Normalize(file));
+        const auto found = openDocuments.find(normalizedDocumentKey(file));
         if (found == openDocuments.end()) return nullptr;
         return found->second.document.lock();
     }
@@ -662,7 +822,14 @@ struct LspManager::Impl {
     void handleDiagnostics(LanguageId language, const std::string& uri,
                            std::vector<LspDiagnostic> serverDiagnostics) {
         if (!diagnosticsBus) return;
-        const std::shared_ptr<TextDocument> document = documentForUri(uri);
+        std::shared_ptr<TextDocument> document;
+        {
+            // T2.3 / BR-73: handleDiagnostics used to iterate openDocuments from
+            // a server worker thread without holding the manager lock (data race
+            // against openDocument/closeDocument on the UI thread).
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            document = documentForUri(uri);
+        }
         if (!document) return;
         const std::string file = document->displayPath();
         const std::string serverName = serverNameFor(language);
@@ -676,38 +843,73 @@ struct LspManager::Impl {
     }
 
     bool ensureClient(LanguageId language, const DependencyContext& context, bool workspaceTrusted) {
-        const auto existing = clients.find(language);
-        if (existing != clients.end()) {
-            if (existing->second->circuitOpen()) return false;
-            if (existing->second->ready() || existing->second->state() == LspServerState::Starting) return true;
-            existing->second->stop();
-            clients.erase(existing);
-        }
-        DiscoveredLspServer server;
-        bool found = false;
-        const auto manual = manualServers.find(language);
-        if (manual != manualServers.end() && manual->second.available) {
-            server = manual->second;
-            found = true;
-        } else {
-            for (const DiscoveredLspServer& candidate : servers) {
-                if (candidate.language == language && candidate.available) {
-                    server = candidate;
-                    found = true;
-                    break;
+        std::shared_ptr<LspClient> stale;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            const auto existing = clients.find(language);
+            if (existing != clients.end()) {
+                if (existing->second->circuitOpen()) {
+                    launchErrors[language] = existing->second->statusText();
+                    return false;
                 }
+                if (existing->second->ready() ||
+                    existing->second->state() == LspServerState::Starting) {
+                    return true;
+                }
+                stale = existing->second;
+                clients.erase(existing);
             }
         }
-        if (!found) return false;
-        TrustVerdict verdict = policy.classify(server.executable);
-        if (manual != manualServers.end()) {
-            verdict = policy.classifyManuallyApproved(server.executable);
-        } else if (verdict.level == TrustLevel::L2User) {
-            if (!workspaceTrusted) return false;
+        // T2.3 deadlock fix: stop the old client OUTSIDE the manager lock. The
+        // delivery thread may be inside a client callback that needs this mutex,
+        // and stop() joins that thread.
+        if (stale) {
+            stale->stop();
+            stale.reset();
+        }
+
+        DiscoveredLspServer server;
+        bool manualPick = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            // T2.3: crash-restart throttle - at most one launch attempt per 2 s so
+            // a server that dies instantly cannot spin the 400 ms poll into a loop.
+            const auto now = Clock::now();
+            const auto lastAttempt = lastLaunchAttempt.find(language);
+            const auto lastError = launchErrors.find(language);
+            if (lastAttempt != lastLaunchAttempt.end() && lastError != launchErrors.end() &&
+                now - lastAttempt->second < std::chrono::seconds(2)) {
+                return false;
+            }
+            lastLaunchAttempt[language] = now;
+            const DiscoveredLspServer* selected = nullptr;
+            const auto manual = manualServers.find(language);
+            if (manual != manualServers.end() && manual->second.available) {
+                selected = &manual->second;
+                manualPick = true;
+            } else {
+                selected = bestServerFor(language);
+            }
+            if (selected == nullptr) {
+                setLaunchErrorLocked(language,
+                                     "未发现可用的 LSP 服务器（" + installHintFor(language) +
+                                         "）；可在此手动选择服务器路径");
+                return false;
+            }
+            server = *selected;
+        }
+        TrustVerdict verdict = manualPick ? policy.classifyManuallyApproved(server.executable)
+                                          : policy.classify(server.executable);
+        if (!manualPick && verdict.level == TrustLevel::L2User) {
+            if (!workspaceTrusted) {
+                setLaunchError(language,
+                               "L2 用户级 LSP 服务器需要先信任当前工作区后才能启动：" + verdict.reason);
+                return false;
+            }
             verdict.executionAllowed = true;
         }
         if (!verdict.executionAllowed) {
-            launchError = "LSP 服务器未获执行信任，已跳过自动启动";
+            setLaunchError(language, "LSP 服务器未获执行信任，已跳过自动启动：" + verdict.reason);
             return false;
         }
 
@@ -722,19 +924,17 @@ struct LspManager::Impl {
         if (!server.hasExplicitArgs) launchArguments = defaultArgumentsFor(language, server.executable);
         const std::optional<LaunchSpec> launch = PlanLaunch(server.executable, launchArguments);
         if (!launch.has_value()) {
-            launchError = "检测到 npm shim 但无法安全启动，请安装原生 exe 版本";
-            Log::warn("lsp", "LSP startup rejected (fail-closed): batch shim could not be resolved "
-                             "to a native node.exe launch");
+            setLaunchError(language, "检测到 .cmd/.bat shim 但无法解析为非 Node 原生启动，"
+                                     "已拒绝执行（请安装原生 exe 版本）");
             return false;
         }
         // The resolved program (node.exe for a shim) is a second executable and
         // needs its own trust verdict; the shim's verdict does not cover it.
         const TrustVerdict programVerdict =
-            (manual != manualServers.end()) ? policy.classifyManuallyApproved(launch->program)
-                                            : policy.classify(launch->program);
+            manualPick ? policy.classifyManuallyApproved(launch->program)
+                       : policy.classify(launch->program);
         if (!programVerdict.executionAllowed) {
-            launchError = "npm shim 解析到的 node.exe 未获执行信任，已拒绝启动";
-            Log::warn("lsp", "LSP startup rejected: resolved node program is not a trusted executable");
+            setLaunchError(language, "npm shim 解析到的 node.exe 未获执行信任，已拒绝启动");
             return false;
         }
 
@@ -743,39 +943,61 @@ struct LspManager::Impl {
         config.executable = launch->program;
         config.arguments = launch->arguments;
         config.workingDirectory = launch->workingDirectory;
-        config.rootUri = path::PathToUri(context.projectRoot.empty() ? fs::path() : context.projectRoot);
+        // T2.1 / SR-20: never build "file:///" from an empty root. An empty
+        // rootUri means "no workspace": LspClient then sends a legal
+        // `rootUri: null` + `workspaceFolders: null`.
+        config.rootUri =
+            context.projectRoot.empty() ? std::string() : path::PathToUri(context.projectRoot);
         config.initializationOptionsJson = LspManager::initializationOptionsJsonFor(context, language);
-        config.workspaceConfigurationJson = workspaceConfigurationFor(context, language, workspaceTrusted);
+        config.workspaceConfigurationJson =
+            workspaceConfigurationFor(context, language, workspaceTrusted);
+        // T2.2 / SR-21: Roslyn/V8 servers need more than the old 1536 MB commit
+        // cap; limits::kLspMemorySoftLimitMb is now 4096 MB (still bounded).
         config.memoryLimitMb = limits::kLspMemorySoftLimitMb;
         config.trustedWorkspace = workspaceTrusted;
-        auto client = std::make_unique<LspClient>(pool);
-        LspClient* rawClient = client.get();
-        const LanguageId clientLanguage = language;
+        auto client = std::make_shared<LspClient>(pool);
+        std::weak_ptr<Impl> weakSelf = weak_from_this();
         client->setDiagnosticsCallback(
-            [this, rawClient, clientLanguage](const std::string& uri, std::vector<LspDiagnostic> serverDiagnostics) {
-                (void)rawClient;
-                handleDiagnostics(clientLanguage, uri, std::move(serverDiagnostics));
+            [weakSelf, language](const std::string& uri,
+                                 std::vector<LspDiagnostic> serverDiagnostics) {
+                if (const std::shared_ptr<Impl> self = weakSelf.lock()) {
+                    self->handleDiagnostics(language, uri, std::move(serverDiagnostics));
+                }
             });
-        client->setStateCallback([this, clientLanguage](LspServerState, const std::string&) {
-            (void)this;
-            (void)clientLanguage;
+        client->setStateCallback([weakSelf, language](LspServerState state,
+                                                      const std::string& message) {
+            if (const std::shared_ptr<Impl> self = weakSelf.lock()) {
+                self->onClientStateChanged(language, state, message);
+            }
         });
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            launchContexts[language] = context;
+        }
         std::string error;
         if (!client->start(config, &error)) {
-            (void)error;  // may contain a filesystem path: keep the UI message sanitized
-            launchError = "LSP 进程启动失败，请检查服务器安装";
-            Log::warn("lsp", "LSP process failed to start");
+            setLaunchError(language,
+                           "LSP 进程启动失败：" +
+                               (error.empty() ? std::string("请检查服务器安装") : sanitize(error)));
             return false;
         }
-        launchError.clear();
-        clients[language] = std::move(client);
+        clearLaunchError(language);
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            clients[language] = std::move(client);
+        }
         return true;
     }
 
     void openInServer(LanguageId language, const std::shared_ptr<TextDocument>& document,
-                      const DependencyContext& context) {
-        LspClient* client = clientFor(language);
-        if (client == nullptr || document->path().empty()) return;
+                      const DependencyContext& context, bool workspaceTrusted) {
+        if (!document || document->path().empty()) return;
+        std::shared_ptr<LspClient> client;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            client = clientFor(language);
+        }
+        if (client == nullptr) return;
         const std::string uri = path::PathToUri(document->path());
         const auto snapshot = document->snapshot();
         if (!snapshot) return;
@@ -783,13 +1005,78 @@ struct LspManager::Impl {
         entry.document = document;
         entry.language = language;
         entry.uri = uri;
-        openDocuments[path::Normalize(path::PathToUtf8(document->path()))] = entry;
-        client->didOpen(uri, languageTokenFor(language), *snapshot, static_cast<int>(document->revision()));
-        (void)context;
+        entry.context = context;
+        entry.workspaceTrusted = workspaceTrusted;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            openDocuments[normalizedDocumentKey(path::PathToUtf8(document->path()))] = entry;
+        }
+        client->didOpen(uri, languageTokenFor(language), *snapshot,
+                        static_cast<int>(document->revision()));
+    }
+
+    bool restartLanguage(LanguageId language, bool resetBreaker) {
+        std::vector<OpenDocument> documents;
+        std::shared_ptr<LspClient> stale;
+        DependencyContext context;
+        bool trusted = true;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            for (auto it = suspendedDocuments.begin(); it != suspendedDocuments.end();) {
+                if (it->language == language) {
+                    documents.push_back(*it);
+                    it = suspendedDocuments.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = openDocuments.begin(); it != openDocuments.end();) {
+                if (it->second.language == language) {
+                    bool duplicate = false;
+                    for (const OpenDocument& existing : documents) {
+                        if (path::EqualI(existing.uri, it->second.uri)) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) documents.push_back(it->second);
+                    it = openDocuments.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            const auto existing = clients.find(language);
+            if (existing != clients.end()) {
+                stale = existing->second;
+                clients.erase(existing);
+            }
+            lastLaunchAttempt.erase(language);
+            launchErrors.erase(language);
+            const auto contextIt = launchContexts.find(language);
+            if (contextIt != launchContexts.end()) context = contextIt->second;
+            trusted = documents.empty() ? true : documents.front().workspaceTrusted;
+        }
+        // T2.3 deadlock fix: stop outside the manager lock (see ensureClient).
+        if (stale) {
+            if (resetBreaker && stale->circuitOpen()) stale->resetCircuit();
+            stale->stop();
+            stale.reset();
+        }
+        if (!ensureClient(language, context, trusted)) {
+            notifyStatusChanged();
+            return false;
+        }
+        for (OpenDocument& entry : documents) {
+            const std::shared_ptr<TextDocument> document = entry.document.lock();
+            if (!document) continue;
+            openInServer(language, document, entry.context, entry.workspaceTrusted);
+        }
+        notifyStatusChanged();
+        return true;
     }
 
     std::string statusText() const {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<std::recursive_mutex> lock(mutex);
         if (clients.empty()) return launchError.empty() ? "LSP 未连接" : launchError;
         std::string status;
         for (const auto& entry : clients) {
@@ -804,12 +1091,12 @@ struct LspManager::Impl {
 };
 
 LspManager::LspManager(ThreadPool& pool, const AppPaths& paths, std::shared_ptr<DiagnosticBus> bus)
-    : impl_(std::make_unique<Impl>(pool, paths, std::move(bus))) {}
+    : impl_(std::make_shared<Impl>(pool, paths, std::move(bus))) {}
 
 LspManager::~LspManager() { shutdown(); }
 
 void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServer>)> callback) {
-    auto* impl = impl_.get();
+    std::shared_ptr<Impl> impl = impl_;
     impl->pool.post([impl, callback = std::move(callback)]() {
         std::vector<DiscoveredLspServer> found;
         const std::vector<fs::path> pathDirs = pathDirectories();
@@ -925,7 +1212,7 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
         // User-extensible manifest (resources/lsp/servers.json).
         addManifestServers(found, impl->appPaths, impl->policy);
         {
-            std::lock_guard<std::mutex> lock(impl->mutex);
+            std::lock_guard<std::recursive_mutex> lock(impl->mutex);
             impl->servers = found;
         }
         if (callback) callback(std::move(found));
@@ -933,12 +1220,12 @@ void LspManager::discoverAsync(std::function<void(std::vector<DiscoveredLspServe
 }
 
 std::vector<DiscoveredLspServer> LspManager::discovered() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     return impl_->servers;
 }
 
 std::vector<DiscoveredLspServer> LspManager::discoveredFor(LanguageId language) const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     std::vector<DiscoveredLspServer> result;
     for (const DiscoveredLspServer& server : impl_->servers) {
         if (server.language == language) result.push_back(server);
@@ -974,6 +1261,11 @@ std::string LspManager::installHintFor(LanguageId language) {
 }
 
 void LspManager::addManualServer(LanguageId language, const std::filesystem::path& executable) {
+    addManualServer(language, executable, {});
+}
+
+void LspManager::addManualServer(LanguageId language, const std::filesystem::path& executable,
+                                 std::vector<std::string> arguments) {
     DiscoveredLspServer server;
     server.language = language;
     server.languageToken = languageTokenFor(language);
@@ -981,8 +1273,14 @@ void LspManager::addManualServer(LanguageId language, const std::filesystem::pat
     std::error_code error;
     server.available = fs::is_regular_file(executable, error);
     server.source = "manual";
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!arguments.empty()) {
+        server.hasExplicitArgs = true;
+        server.arguments = std::move(arguments);
+    }
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     impl_->manualServers[language] = std::move(server);
+    impl_->launchErrors.erase(language);
+    impl_->lastLaunchAttempt.erase(language);
 }
 
 std::string LspManager::luaWorkspaceConfigurationFor(const DependencyContext& context,
@@ -991,67 +1289,104 @@ std::string LspManager::luaWorkspaceConfigurationFor(const DependencyContext& co
 }
 
 bool LspManager::enabled() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     return impl_->enabledValue;
 }
 
 void LspManager::setEnabled(bool enabled) {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     impl_->enabledValue = enabled;
 }
 
 void LspManager::openDocument(std::shared_ptr<TextDocument> document, LanguageId language,
                               const DependencyContext& context, bool workspaceTrusted) {
     if (!document || !isServerLanguage(language)) return;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (!impl_->enabledValue) return;
-    }
-    const std::string file = document->path().empty() ? std::string()
-                                                      : path::Normalize(path::PathToUtf8(document->path()));
+    if (document->path().empty()) return;
+    const std::string file = normalizedDocumentKey(path::PathToUtf8(document->path()));
     if (file.empty()) return;
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    const auto existing = impl_->openDocuments.find(file);
-    if (existing != impl_->openDocuments.end() && existing->second.language == language) {
-        impl_->openInServer(language, document, context);
-        return;
+    std::shared_ptr<LspClient> oldClient;
+    std::string oldUri;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        if (!impl_->enabledValue) return;
+        const auto existing = impl_->openDocuments.find(file);
+        if (existing != impl_->openDocuments.end() && existing->second.language != language) {
+            // T2.3 / BR-73: the language mode changed (status-bar switch). Close
+            // the document on the old server, then reopen on the new language.
+            oldClient = impl_->clientFor(existing->second.language);
+            oldUri = existing->second.uri;
+            impl_->openDocuments.erase(existing);
+        }
     }
+    if (oldClient) oldClient->didClose(oldUri);
+    // T2.3 / BR-73: ensureClient is deliberately called on every open request.
+    // It is a cheap no-op for Ready/Starting clients, recreates a Failed client
+    // (crash recovery) and is throttled so a missing server cannot spin.
     if (!impl_->ensureClient(language, context, workspaceTrusted)) return;
-    impl_->openInServer(language, document, context);
+    impl_->openInServer(language, document, context, workspaceTrusted);
 }
 
 void LspManager::closeDocument(const std::filesystem::path& file) {
-    const std::string key = path::Normalize(path::PathToUtf8(file));
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    const auto found = impl_->openDocuments.find(key);
-    if (found == impl_->openDocuments.end()) return;
-    if (LspClient* client = impl_->clientFor(found->second.language)) client->didClose(found->second.uri);
-    impl_->openDocuments.erase(found);
+    const std::string key = normalizedDocumentKey(path::PathToUtf8(file));
+    std::shared_ptr<LspClient> client;
+    std::string uri;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        const auto found = impl_->openDocuments.find(key);
+        if (found == impl_->openDocuments.end()) return;
+        client = impl_->clientFor(found->second.language);
+        uri = found->second.uri;
+        impl_->openDocuments.erase(found);
+    }
+    if (client) client->didClose(uri);
 }
 
 void LspManager::notifyDocumentChanged(const std::filesystem::path& file) {
-    const std::string key = path::Normalize(path::PathToUtf8(file));
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    const auto found = impl_->openDocuments.find(key);
-    if (found == impl_->openDocuments.end()) return;
-    const std::shared_ptr<TextDocument> document = found->second.document.lock();
-    if (!document) return;
-    LspClient* client = impl_->clientFor(found->second.language);
-    if (client == nullptr || !client->ready()) return;
+    const std::string key = normalizedDocumentKey(path::PathToUtf8(file));
+    std::shared_ptr<TextDocument> document;
+    std::shared_ptr<LspClient> client;
+    std::string uri;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        const auto found = impl_->openDocuments.find(key);
+        if (found == impl_->openDocuments.end()) return;
+        document = found->second.document.lock();
+        client = impl_->clientFor(found->second.language);
+        uri = found->second.uri;
+    }
+    if (!document || client == nullptr) return;
     const auto snapshot = document->snapshot();
     if (!snapshot) return;
-    client->didChange(found->second.uri, *snapshot, static_cast<int>(document->revision()));
+    // T2.3 / BR-73: forward while Starting too - LspClient coalesces the full
+    // text into the queued didOpen, so no edit is lost during warm-up.
+    client->didChange(uri, *snapshot, static_cast<int>(document->revision()));
+}
+
+void LspManager::saveDocument(const std::filesystem::path& file) {
+    // T2.3 / BR-73: Ctrl+S / Save As -> textDocument/didSave so the server
+    // re-validates the saved buffer instead of waiting for the next edit.
+    const std::string key = normalizedDocumentKey(path::PathToUtf8(file));
+    std::shared_ptr<LspClient> client;
+    std::string uri;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        const auto found = impl_->openDocuments.find(key);
+        if (found == impl_->openDocuments.end()) return;
+        client = impl_->clientFor(found->second.language);
+        uri = found->second.uri;
+    }
+    if (client) client->didSave(uri);
 }
 
 void LspManager::requestCompletion(const std::filesystem::path& file, Size byteOffset,
                                    std::function<void(std::vector<CompletionItem>)> callback) {
     std::shared_ptr<TextDocument> document;
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
         document = impl_->documentForPath(path::PathToUtf8(file));
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1090,12 +1425,12 @@ void LspManager::requestCompletion(const std::filesystem::path& file, Size byteO
 void LspManager::requestDefinition(const std::filesystem::path& file, Size byteOffset,
                                    std::function<void(std::vector<LspLocation>)> callback) {
     std::shared_ptr<TextDocument> document;
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
         document = impl_->documentForPath(path::PathToUtf8(file));
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1118,12 +1453,12 @@ void LspManager::requestReferences(const std::filesystem::path& file, Size byteO
                                    bool includeDeclaration,
                                    std::function<void(std::vector<LspLocation>)> callback) {
     std::shared_ptr<TextDocument> document;
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
         document = impl_->documentForPath(path::PathToUtf8(file));
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1146,12 +1481,12 @@ void LspManager::requestReferences(const std::filesystem::path& file, Size byteO
 void LspManager::requestHover(const std::filesystem::path& file, Size byteOffset,
                               std::function<void(LspHover)> callback) {
     std::shared_ptr<TextDocument> document;
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
         document = impl_->documentForPath(path::PathToUtf8(file));
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1173,12 +1508,12 @@ void LspManager::requestHover(const std::filesystem::path& file, Size byteOffset
 void LspManager::requestSignatureHelp(const std::filesystem::path& file, Size byteOffset,
                                       std::function<void(SignatureHelp)> callback) {
     std::shared_ptr<TextDocument> document;
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
         document = impl_->documentForPath(path::PathToUtf8(file));
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1200,12 +1535,12 @@ void LspManager::requestSignatureHelp(const std::filesystem::path& file, Size by
 void LspManager::requestCodeActions(const std::filesystem::path& file, Range range,
                                     std::function<void(std::vector<LspCodeAction>)> callback) {
     std::shared_ptr<TextDocument> document;
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
         document = impl_->documentForPath(path::PathToUtf8(file));
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1233,11 +1568,11 @@ void LspManager::requestCodeActions(const std::filesystem::path& file, Range ran
 
 void LspManager::requestSemanticTokens(const std::filesystem::path& file,
                                        std::function<void(std::vector<LspSemanticToken>)> callback) {
-    LspClient* client = nullptr;
+    std::shared_ptr<LspClient> client;
     std::string uri;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        const auto found = impl_->openDocuments.find(path::Normalize(path::PathToUtf8(file)));
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        const auto found = impl_->openDocuments.find(normalizedDocumentKey(path::PathToUtf8(file)));
         if (found != impl_->openDocuments.end()) {
             client = impl_->clientFor(found->second.language);
             uri = found->second.uri;
@@ -1253,8 +1588,8 @@ void LspManager::requestSemanticTokens(const std::filesystem::path& file,
 }
 
 LspServerState LspManager::state(LanguageId language) const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    LspClient* client = impl_->clientFor(language);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::shared_ptr<LspClient> client = impl_->clientFor(language);
     return client == nullptr ? LspServerState::Stopped : client->state();
 }
 
@@ -1268,8 +1603,10 @@ std::filesystem::path LspManager::probeExecutableIn(const std::filesystem::path&
     //    extension-less `sh` shim (which sits next to the `.cmd`) is skipped.
     const fs::path bare = directory / fs::path(std::string(name));
     if (fs::is_regular_file(bare, error) && !error && looksLikePeImage(bare)) return bare;
-    // 2) name.exe, 3) name.cmd (batch shim; recorded for the trusted runner).
-    for (const char* suffix : {".exe", ".cmd"}) {
+    // 2) name.exe, 3) name.cmd, 4) name.bat (batch shim; recorded for the trusted
+    //    runner, which statically resolves Node shims and fails closed on any
+    //    non-Node batch file - never cmd.exe, RED-05).
+    for (const char* suffix : {".exe", ".cmd", ".bat"}) {
         const fs::path candidate = directory / (std::string(name) + suffix);
         error.clear();
         if (fs::is_regular_file(candidate, error) && !error) return candidate;
@@ -1371,11 +1708,99 @@ std::optional<LaunchSpec> LspManager::PlanLaunch(const std::filesystem::path& ex
     return spec;
 }
 
+std::string_view LspManager::embeddedServersJson() { return lsp_manifest::serversJson(); }
+
+std::size_t LspManager::selectPreferredServerIndex(const std::vector<DiscoveredLspServer>& servers,
+                                                   LanguageId language) {
+    std::size_t bestIndex = servers.size();
+    int bestPriority = -1;
+    for (std::size_t index = 0; index < servers.size(); ++index) {
+        const DiscoveredLspServer& candidate = servers[index];
+        if (candidate.language != language || !candidate.available) continue;
+        if (candidate.priority > bestPriority) {
+            bestPriority = candidate.priority;
+            bestIndex = index;
+        }
+    }
+    return bestIndex;
+}
+
+std::vector<LspServerStatus> LspManager::statusSnapshot() const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::vector<LspServerStatus> rows;
+    for (const LanguageId language : kLspPanelLanguages) {
+        LspServerStatus row;
+        row.language = language;
+        row.languageToken = languageTokenFor(language);
+        row.installHint = installHintFor(language);
+        const auto manual = impl_->manualServers.find(language);
+        if (manual != impl_->manualServers.end() && manual->second.available) {
+            row.manual = true;
+            row.discovered = true;
+            row.executable = path::PathToUtf8(manual->second.executable);
+            row.source = "manual";
+        } else if (const DiscoveredLspServer* best = impl_->bestServerFor(language)) {
+            row.discovered = true;
+            row.executable = path::PathToUtf8(best->executable);
+            row.source = best->source;
+        }
+        if (const std::shared_ptr<LspClient> client = impl_->clientFor(language)) {
+            row.state = client->state();
+            row.statusText = client->statusText();
+            row.circuitOpen = client->circuitOpen();
+            row.stderrSummary = client->recentStderr();
+        }
+        const auto launchErrorIt = impl_->launchErrors.find(language);
+        if (launchErrorIt != impl_->launchErrors.end()) row.launchError = launchErrorIt->second;
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+std::string LspManager::launchError() const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    return impl_->launchError;
+}
+
+void LspManager::setStatusChangedCallback(std::function<void()> callback) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    impl_->statusChanged = std::move(callback);
+}
+
+bool LspManager::restart(LanguageId language) {
+    return impl_->restartLanguage(language, /*resetBreaker=*/true);
+}
+
+void LspManager::resetCircuit(LanguageId language) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    if (std::shared_ptr<LspClient> client = impl_->clientFor(language)) {
+        client->resetCircuit();
+    }
+    impl_->launchErrors.erase(language);
+    impl_->lastLaunchAttempt.erase(language);
+    if (impl_->clients.empty()) impl_->launchError.clear();
+    impl_->notifyStatusChanged();
+}
+
 void LspManager::shutdown() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    for (auto& entry : impl_->clients) entry.second->stop();
-    impl_->clients.clear();
-    impl_->openDocuments.clear();
+    std::vector<std::shared_ptr<LspClient>> clients;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        for (auto& entry : impl_->clients) clients.push_back(entry.second);
+        impl_->clients.clear();
+        impl_->openDocuments.clear();
+        impl_->suspendedDocuments.clear();
+        impl_->launchContexts.clear();
+        impl_->lastLaunchAttempt.clear();
+        impl_->launchErrors.clear();
+        impl_->launchError.clear();
+        impl_->statusChanged = nullptr;
+    }
+    // T2.3 deadlock fix: join each client's delivery thread without holding the
+    // manager lock (callback -> manager lock would deadlock otherwise).
+    for (const std::shared_ptr<LspClient>& client : clients) {
+        if (client) client->stop();
+    }
 }
 
 }  // namespace npide

@@ -264,3 +264,58 @@ ASan 全量回归曾报 `container-overflow`（`LspProtocol.cpp:191 jsonBody.ass
 
 - 真实 pyright/gopls/csharp-ls 长会话仍未验证（本机未安装）；shim 解析是启发式实现，npm 若改变 shim
   格式将 fail-closed 而非不安全回退；`node` 版本/安装布局多样性未覆盖。
+
+## 11 v1.4.0 九次审查 LSP 复核（`LSP-R9-01`–`03` / `RAC-64`–`66`）
+
+v1.3.0 的 LSP 在真实场景中“完全不可用”，九次审查定位到三类根因，v1.4.0 全部修复并补充回归：
+
+### 11.1 分帧乱序（`ProcessRunner`）
+
+`ProcessRunner` 原先每次 `ReadFile` 得到 16 KB 块后立即投递给线程池，多个块并发回调导致
+`Content-Length` 帧顺序错乱——**所有大于 16 KB 的 LSP 响应都会解析失败**（大文件补全/诊断/悬停全部超时）。
+v1.4.0 改为每管道 FIFO `SerializedChunkQueue`：读线程只入队，单一消费者线程按读取顺序回调；
+stdout 有界背压保证不丢字节，stderr 有界丢弃，进程退出事件晚于全部 chunk，并新增 `abort()` 防止
+`join` 死锁。回归：`platform_lsp_pump_test` 用 1 MB 编号流 + 8 线程池断言严格保序；
+`intel_lsp_transport` 用自建 mock LSP 子进程跑通 220 KB 帧、乱序反证与崩溃重启。
+
+### 11.2 协议兼容与时序
+
+- `LspProtocol` 用显式 `hasId` 判定请求：`"id": 0` 与字符串 id 都是合法请求（此前 `id==0` 被当成通知，
+  服务端的 `workspace/workspaceFolders` 等请求永远得不到回应）；回包保留原 id 的 JSON 类型。
+- `MainWindowDocuments::openFile` 先 `scanProjectForFile` 再启动 LSP；无工程根时发送 `rootUri:null` /
+  `workspaceFolders:null`（不再生成 `"file:///"`），并动态响应 `workspace/workspaceFolders`。
+- 状态机：`Failed` 清空 `openDocuments` 允许重启、400 ms 轮询 didOpen 幂等、`Starting` 编辑合并进排队
+  didOpen、补 `didSave`、切语言先 `didClose` 旧 client 再重开、`trustWorkspace` 全标签重开、路径大小写
+  归一、`shared_ptr<LspClient>` + `weak_ptr` 回调消除 UAF、`handleDiagnostics` 加锁；同时修复了
+  “manager 持锁 `client->stop()` 与投递线程回调争锁”的**真实死锁**（所有 stop 移到锁外）。
+- stderr 不再被丢弃：脱敏后保留 4 KB 尾巴入日志，`launchError` 上报，`setStatusChangedCallback` 驱动
+  状态栏与诊断面板即时刷新（`MainWindow` 在 shutdown 前清回调，避免悬空 this）。
+
+### 11.3 Windows 准入与清单
+
+- `ToolchainTrustPolicy` 增补用户工具根：`.dotnet\tools`、`%APPDATA%\npm`、Python `Scripts`（版本枚举）、
+  `WindowsApps`（及解析后的 `%ProgramFiles%\WindowsApps`）、Go/LLVM/MinGW/nvm/rustup/vswhere。
+- ACL 判定新增 `AclWriteScope`/`aclSafeUpToRoot(..., rejectAuthenticatedUsersWrite=false)`：L2 只拒绝
+  Everyone/Users 的**世界可写**，Windows 非系统盘默认继承的 `Authenticated Users:Modify` 放行（L1/严格
+  模式保留拒绝）。回归 `intel_lsp_windows` 用真实 DACL 三态 + AU-only/World 合成路径断言。
+- `LspClient` 仅透传白名单环境变量（`PATHEXT/COMSPEC/HOME/CARGO_HOME/RUSTUP_HOME/GOPATH/GOROOT/
+  DOTNET_ROOT/VIRTUAL_ENV/CONDA_PREFIX/PYTHONPATH/NODE_PATH/NVM_HOME` 等 15+ 项）；
+  LSP Job 提交内存上限 1536 MB → **4096 MB**；`probeExecutableIn` 补 `.bat`；shim 补 `%basedir%` 且非 Node
+  fail-closed（绝不回退 `cmd.exe`）。
+- `resources/lsp/servers.json` 由 CMake 生成 `npide::lsp_manifest::serversJson()` 嵌入二进制，standalone
+  单 EXE 也能发现服务器；优先级 **用户手动 > 清单(priority 1) > 自动探测(0)**。并修复“外部清单候选
+  `exeDir/../resources` 在仓库根误命中导致发现结果依赖进程工作目录”的问题（回归用例在任意 CWD 通过）。
+
+### 11.4 诊断面板（`LspPanel`）
+
+状态栏 `RegionLsp` 点击打开自绘面板：逐语言显示探测状态/可执行路径/source/优先级（手动/清单/PATH）、
+拦截原因、`launchError`、最近 stderr 摘要；按钮：手动选择 server 路径（`IFileOpenDialog` → 持久化到
+`manualServers` → 重启）、重启、重置熔断、刷新；支持滚轮/PageUp/PageDown 滚动与 400 ms 自刷新。
+纯模型 `LspPanelModel` 由 `ui_lsp_panel_test`（3 用例/77 断言）覆盖。
+
+### 11.5 未覆盖项（如实）
+
+- 本机仍未安装 clangd / pyright / gopls / csharp-ls / tsserver / bash-language-server / lua-language-server，
+  因此**没有声称**真实多语言长会话验证；协议、时序、ACL、shim、清单与状态机由 mock 与单元测试覆盖。
+- `LspPanel` 的真实鼠标点击/滚轮交互未做 GUI 自动化（仅模型级 + 编译级 + 状态栏入口接线）。
+- standalone 实物的 LSP 清单回退仅在单测中验证（内嵌 `serversJson()`），未在无 VS 环境的干净机器上复验。

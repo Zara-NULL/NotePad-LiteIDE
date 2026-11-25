@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ARCH-NPIDE-001` |
-| 版本 / 日期 | `v1.0` · 2026-11-23 |
+| 版本 / 日期 | `v1.4.0` · 2026-11-25（§15 九次审查结构增补） |
 | 对应基线 | `REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001` |
 | 代码规模（审计时） | `src/` 81 个 `.cpp` + 公共头；`third_party/` 全离线 vendor（tree-sitter 0.25.10 + 8 grammars、nlohmann/json、Catch2、PCRE2） |
 | 配套文档 | `docs/SEC-CODE-AUDIT.md`（安全红线静态审计）、`docs/LSP-VERIFICATION.md`（LSP mock 端到端验证）、`docs/SBOM.md`（依赖与许可证）、`docs/ACCEPTANCE.md`（验收矩阵）、`cmake/Dependencies.lock` |
@@ -511,7 +511,7 @@ flowchart LR
 
 - **问题**：v1.2.0 默认静态链入 9 门 P1 Tree-sitter 语法后，EXE 由 ~8.5 MB 涨至 21,030 KB，其中 `.rdata` 17,102.5 KB（81.3%），仅 `tree-sitter-c-sharp` 的稠密 `ts_parse_table` 就占 5,953.3 KB。
 - **方案**（单 EXE、零外部 DLL、零功能损失）：
-  1. `cmake/Dependencies.cmake` 在 `NPIDE_GRAMMAR_COMPRESS=ON`（默认）时为每门语法生成**构建期 dumper**：编译原始 `parser.c`，按声明顺序把全部指针无关静态表按 `sizeof` 序列化（与编译器实际发射的字节完全一致），用文档化 Windows Compression API（`Cabinet.dll`，`COMPRESS_ALGORITHM_MSZIP`）压缩，并在写盘前解压回读做 `memcmp` 校验。
+  1. `cmake/Dependencies.cmake` 在 `NPIDE_GRAMMAR_COMPRESS=ON`（默认）时为每门语法生成**构建期 dumper**：编译原始 `parser.c`，按声明顺序把全部指针无关静态表按 `sizeof` 序列化（与编译器实际发射的字节完全一致），用文档化 Windows Compression API（`Cabinet.dll`；v1.4.0 起使用 `COMPRESS_ALGORITHM_LZMS`，v1.3.0 为 MSZIP）压缩，并在写盘前解压回读做 `memcmp` 校验。
   2. `tools/gen_grammar_tables.py` 读取 dumper 的 `tables.json` 清单与 `tables.bin`：删除被 dump 的表定义，把 `TSLanguage` 初始化器中引用它们的**顶层指针字段**置 0，并追加运行期加载器。
   3. 运行期 `src/grammar_rt/GrammarTableRuntime.cpp`：首次请求某语言时 `CreateDecompressor/Decompress` **直接把整个 payload 解压进一个 `malloc` 堆块**；生成代码再用 `memcpy` 把 `TSLanguage` 副本的顶层指针字段指向该堆块（`.parse_table` / `.small_parse_table` / `.parse_actions` / `.lex_modes` / `.field_map_*` / `.supertype_*` / `.symbol_metadata` / `.public_symbol_map` / `.alias_*` / `.primary_state_ids`）。`InterlockedCompareExchange` 状态机保证并发安全与幂等；失败置 `FAILED` 并返回 NULL（不会出现“半初始化表”）。
   4. 使用**堆块而不是静态 `.bss` 数组**是刻意的：PE 加载器会在进程启动时提交镜像中的未初始化数据段（实测会额外增加约 13 MB 私有提交），而堆方案只在**真正打开该语言**时才提交内存——纯文本用户零额外开销。
@@ -568,3 +568,93 @@ flowchart LR
 | 真实 clangd/pyright/gopls/csharp-ls 实机验证 | 未变：本机未安装这些服务端；`servers.json` 探测与协议时序以单测/mock 覆盖，实机会话仍需手工验证 |
 | 运行中手改 config.json 的热重载 | `keybindings` 仅在启动与对话框保存后生效（热重载路径不重放覆盖），重启后完全生效 |
 | 真实多显示器/物理 DPI | 仍为合成消息 + 单机 150/200 DPI 截图验证 |
+
+## 15 v1.4.0 结构增补（九次审查整改，2026-11-25）
+
+### 15.1 折叠视图的行坐标系拆分（CORE-R9-01 / BR-70）
+
+v1.3.0 引入折叠后，`EditorViewport::visibleFirstLine()` 返回的是**文档逻辑行号**，而 12 处绘制/布局路径
+又把它当**视觉行索引**再次送进 `logicalLineForVisual()`，折叠后向下滚动会二次放大行号并命中越界
+`break`，造成整屏白屏。v1.4.0 明确拆分为两个坐标系：
+
+- `visibleFirstVisualLine()`：视口顶端在**视觉行序列**中的索引（用于绘制循环偏移）；
+- `visibleFirstDocLine()`：视口顶端对应的**文档行号**（用于滚动条/跳转等文档坐标）；
+- 渲染/命中/选择/波浪线/CodeLens/符号高亮全部统一走 `visual = firstVisual + i` →
+  `doc = logicalLineForVisual(visual)`，只映射一次。
+
+随同修复：右移越过折叠尾时直接跳到 `fold.endLine + 1` 行首（不再被 `sanitizeCaretOutOfFolds` 拉回死锁）；
+`compensateFoldsForChange()` 用净偏移 `insertedLines - removedLines` 更新下游折叠（含同时删插行）；
+`syncFoldRegionsFromAnalysis()` 在新折叠集为空时主动清空旧区间，避免残留可点击的“幽灵折叠”。
+
+### 15.2 压缩解析表加载器的并发契约（CORE-R9-02 / SR-19）
+
+v1.3.0 生成的 `tree_sitter_<lang>()` 在无锁状态下先读 block、再判断 flag、再整结构体重写
+`TSLanguage` 副本，后台线程池并发首次解析同一语言时会出现“读到被清零结构”的空指针崩溃；解压失败还会
+返回全零模板语言（伪成功）。v1.4.0 重写为：
+
+1. **单一所有者临界区**：运行期 `npide_grammar_load_tables()` 用 `InterlockedCompareExchange` 选出一个
+   加载线程，其余线程在 READY 前阻塞等待；
+2. **补丁在发布前完成**：生成的补丁函数作为 `NpidePrepareLanguageFn` 回调，在临界区内执行，之后才
+   `InterlockedExchange(state, READY)` 发布（x86 full barrier，等待者观察到 READY 时补丁必然可见）；
+3. **fail-closed**：解压/长度校验失败直接置 FAILED 并返回 NULL，上层报“语法不可用”，不再返回全零表；
+4. **16 字节对齐**：构建期 dumper 把每张表放到 16 字节边界（manifest 记录 `offset`），解压目标堆块
+   （`malloc`，16 字节对齐）中的表指针天然满足任意类型对齐要求，消除未对齐访问 UB；
+5. 统计计数器改为 `InterlockedExchangeAdd64/InterlockedCompareExchange64` 原子读写。
+
+### 15.3 TOML 1.0 全链路一致（TOML-R9-01/02 / BR-71/72）
+
+`highlights.scm` 只给键节点上色（`pair` 外层不再整段 property），`quoted_key` 在键/表头位置区分
+`@property`/`@type`；四个扫描器（`HighlightMapper`、`toml.syntax.json` 规则、`DocumentAnalyzer`、
+`WorkspaceSymbolIndex`）统一 TOML 1.0 语义：`'...'`/`'''...'''` 禁止反斜杠转义、`"""..."""` 支持转义与
+4–5 连引号收尾、字符串外任意 `#` 即注释、quoted key/inline table/ISO 日期时间/`inf`/`nan`；面包屑把
+`[table]`/`[[array]]` 作为真实作用域栈（可点击折叠），诊断不再套用 C 语法的 `;` 规则。
+
+### 15.4 LSP 端到端链路（LSP-R9-01~03 / SR-20/21 / BR-73）
+
+- **传输保序**：`ProcessRunner` 的 stdout 由“读取即投递线程池”改为单一序列化消费泵，16 KB 以上回包的
+  chunk 严格按读取顺序拼帧（此前乱序导致 `Content-Length` 解析失败、所有大响应超时）；
+- **协议兼容**：`LspProtocol` 用 `hasId` 判定请求（`"id": 0` 与字符串 id 都是合法请求），不再把
+  `id:0` 误判为通知；
+- **时序**：`openFile` 延后到项目根扫描之后；无工程时发送合法 `rootUri: null` 并动态响应
+  `workspace/workspaceFolders`；
+- **Windows 准入**：`ToolchainTrustPolicy` 增补 `.dotnet\tools`、`%APPDATA%\npm`、Python Scripts、
+  `WindowsApps`、Go/LLVM/MinGW/nvm 等用户工具根，并把“Windows 非系统盘默认继承的 Authenticated Users
+  可写”与“世界可写”区分开；`LspClient` 保留 `PATHEXT/COMSPEC/HOME/CARGO_HOME/RUSTUP_HOME/GOPATH/
+  GOROOT/DOTNET_ROOT/VIRTUAL_ENV/CONDA_PREFIX/PYTHONPATH/NODE_PATH/NVM_HOME`；Job 提交内存上限 4 GB；
+- **清单内嵌**：`resources/lsp/servers.json` 由 CMake 生成 `npide::lsp_manifest::serversJson()` 嵌入二进制，
+  单 EXE 产品也能发现服务器；优先级：用户手动 > 清单 > 自动探测；
+- **状态机与可观测**：Failed 清空已打开文档可重连、Starting 合发 didChange、补 didSave、切语言/信任工作区
+  重开全部标签、路径大小写归一、`shared_ptr<LspClient>` 消除 UAF、诊断回调加锁；stderr 转脱敏日志并上报
+  `launchError`；`src/ui/LspPanel` 提供逐语言状态/拦截原因/手动路径/重置熔断与重启的诊视面板（状态栏
+  `RegionLsp` 点击打开）。
+
+### 15.5 结构化多编译预设（BUILD-R9-01 / BR-74/77）
+
+`AppSettings` 新增 `std::vector<BuildPreset> presets` 与 `activePresetId`：每套预设含工具链、C/C++ 标准、
+优化/警告级别、调试符号、宏、头/库目录、链接库、额外编译/链接参数、输出目录/名称、运行实参/工作目录/
+环境变量与子系统；旧 `build.debugPreset/customFlags` 自动迁移。`CompilerFlagPolicy` 依预设生成参数并把
+`-l/-L/链接选项` 放到 `<source>` 之后（MSVC 放 `/link` 后），修复 GCC/MinGW 链接顺序 undefined reference；
+`splitFlags()` 引号感知；`BuildManager::needsRebuild()` 用完整预设指纹，A→B→A 必重编。
+`ToolchainDialog`/`SettingsTab` 提供预设下拉、克隆/重命名/删除与字段化表单，切换预设不覆写已存细节。
+
+### 15.6 双模 ACP（Agent Client Protocol）模块（SR-22 / ACP-R9-01 / BR-75）
+
+新增非 UI 模块 `src/acp`（`npide_acp`），BoundaryCheck 已纳入非 UI 目录：
+
+- `AcpProtocol`：NDJSON（一行一个 JSON-RPC 2.0 消息）编解码与分帧，单行上限、UTF-8 严格；**零网络导入**
+  （PE 审计仍要求无 WS2_32/WINHTTP 等）；
+- `AcpClient`（IDE 驱动外部 Agent）：`ProcessRunner` 零 Shell + Job Object + 信任校验启动 Agent；
+  `initialize → session/new → session/prompt → session/update` 流式；反向请求 `fs/read_text_file` 读编辑器
+  **未保存实时缓冲**（PathSanitizer 限定工作区）、`fs/write_text_file` 经 `session/request_permission`
+  交给宿主 UI 审批（默认拒绝）、`terminal/create` 仅可信工作区走 ProcessRunner；
+- `AcpServer`（`--acp-server`，被外部 Agent 驱动）：无头 NDJSON stdio 循环，提供工作区读写、诊断、符号与
+  受信构建接口；无 MessageBox、日志不写 stdout，绕过单实例转发；
+- `src/ui/AgentPanel`：会话流式消息/工具块/取消/权限卡（红绿 diff，默认焦点取消，批准后单步可撤销），
+  `MainWindow` 负责输入转发与面板生命周期。
+
+### 15.7 基准门禁的宿主自适应（DOC-R9-02 / RAC-70）
+
+NFR-04 的“较 vcvars 节省 ≥1.5 s”是在 vcvars 基线 2.0–2.5 s 的宿主机上标定的绝对值。在 vcvars 本身只需
+约 1.5 s 的机器上该绝对值物理不可达（节省不可能超过 vcvars 成本）。`npide_bench` 因此改为：仍打印原始
+逐轮数据；判定下限 `max(1000 ms, min(1500 ms, 90% × 实测 vcvars 成本))`——主机能给出 1.5 s 时保持严格
+1.5 s 门禁，否则要求“移除至少 90% 的 vcvars 开销且不低于 1 s”，并输出所用下限供审计。

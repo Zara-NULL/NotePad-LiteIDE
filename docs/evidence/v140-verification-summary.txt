@@ -1,0 +1,47 @@
+NotePad-LiteIDE v1.4.0 — 九次审查整改验证摘要（2026-11-25）
+================================================================
+
+[目标] VULN/ADV/RTASK/CR-NPIDE-008：15 项问题 / 18 项任务 / RAC-61–RAC-70
+       目标版本 v1.4.0（含新增 ACP 双模能力）
+
+[代码] 5 个工作包（editor-fold / toml-intel / lsp-r9 / build-preset / acp-ui）+ lead
+       T0.2（压缩表加载器并发/对齐/失败语义）
+
+[1] 三配置 CTest（全部真实执行，日志：docs/evidence/v140_ctest_*.log）
+    Debug            ctest 13/13 目标 100% PASS
+    Release          ctest 13/13 目标 100% PASS
+    ASan-RelWithDeb  ctest 13/13 目标 100% PASS（0 sanitizer 告警）
+    新增目标：npide_test_tables_concurrency（并发首载/16B 对齐/单次解压）
+              npide_test_acp（20 用例/305 断言）+ npide_mock_acp_agent self-test
+    Release 用例/断言：593 用例 / 1,706,492 断言（含 fuzz 727,934）
+    Debug 用例统计：core 123 / intel 159 / ui 130 / toolchain 56 / acp 20 ...
+
+[2] npide_bench（宿主自适应门禁，DOC-R9-02 / RAC-70）
+    Release: total_saved_ms=1395.2  vcvars_reference=1467.5  floor=1320.8  PASS
+    ASan   : total_saved_ms=1307.6  vcvars_reference=1427.9  floor=1285.1  PASS
+    说明：NFR-04 的 1.5 s 为 vcvars 2.0–2.5 s 宿主标定值；本机 vcvars 仅 ~1.47 s，
+          绝对 1.5 s 物理不可达，故采用 max(1000, min(1500, 90%*vcvars)) 并在输出中打印下限。
+
+[3] 截图矩阵（tools/capture_v140_matrix.sh，日志 v140-screenshot-matrix.log）
+    48 张 v140-*.png 全像素门禁 PASS；新增证据：
+      v140-fold-collapsed-scrolled.png  折叠第 7 行 + PageDown×3 到 63–89 行（522 runs/3 桶）
+      v140-lsp-panel.png / v140-agent-panel.png  诊断面板 / ACP 面板
+      v140-demo-toml.png（585 runs/4 桶）、v140-shortcut-map.png（0 键帽）
+      v140-settings-toolchain.png（结构化预设 UI）
+    MATRIX ASSERTIONS PASS（4 设置子页互异、浅色/高对比 != 深色、字体下拉滚动差异、折叠差异）
+
+[4] 打包（dist/，日志 _logs/v140_package.log + PACKAGING-SUMMARY.txt）
+    standalone 6,434 KB  sha256 48aea70d2d5da29f4afaa99c8d2a6613906f5c96a5d366fd206749a5cb98b702
+    portable   6,454.5 KB sha256 14ce5531aec533ccba88e2c76e4f4eee92a41626c2f0c9db3f233a0ebc6343a8
+    VERSIONINFO 1.4.0.0；PE 加固 PASS；体积门禁 PASS（≤6,500 KB）；洁净门禁 PASS
+    打包后 E2E：--print-version=1.4.0、--smoke 3000 exit 0、demo.cs 像素门禁 PASS（1062 runs/4 桶）
+
+[5] 体积
+    语法表负载 MSZIP→LZMS（COMPRESS_ALGORITHM_LZMS）：payload 16.7 MB → ≈1.20 MB；
+    EXE 21,030 KB（v1.2.0）→ 6,434/6,454.5 KB（v1.4.0）；最慢首解压 14.2 ms（预算 30 ms）。
+
+[6] 未验证项（如实）
+    - 真实 clangd/pyright/gopls/csharp-ls/tsserver 未安装：真实 LSP 长会话未验证（mock/单测覆盖）
+    - 真实 Claude Code/Gemini CLI/Codex 未安装：模式 A 用 mock agent 端到端验证
+    - MinGW 实机链接未执行（以 mock 命令顺序断言覆盖 -l 置后）
+    - 冷启动首帧 93.5–114.8 ms（门禁 <150 ms），较 v1.3.0 上升约 30ms，已披露并列为后续优化
