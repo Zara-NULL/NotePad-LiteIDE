@@ -463,7 +463,7 @@ MSVC 14.51、三配置 Debug / Release / ASan-RelWithDebInfo）。
 3. 真实 clangd/pyright/gopls 与真实 Claude Code/Gemini/Codex 仍未安装：LSP/ACP 以 mock 端到端覆盖。
 4. `ToolchainDialog` 字段下拉的真实鼠标点击证据由截图矩阵覆盖；键盘 Tab/Space 导航由纯模型用例覆盖。
 
-### 15.4 Track B（Rust + `gpui` v2.0.0）—— **T4.1 停闸**（详见 `NotePad-LiteIDE-rs/docs/evidence/`）
+### 15.4 Track B（Rust + `gpui` v2.0.0）—— **CANCELLED（用户裁决，全线终止）**
 
 - 已在平行目录 `D:\DSh workspace\NotePad-LiteIDE-rs` 建立独立 Git 仓库与 Cargo workspace（9 层 crate），
   Rust stable 1.100.0 工具链（crates.io 可达）成功完成 `gpui 0.2.2` + `tree-sitter` 的 Windows Release 构建；
@@ -477,4 +477,67 @@ MSVC 14.51、三配置 Debug / Release / ASan-RelWithDebInfo）。
   T4.2–T4.5 只完成最小纵向切片（core 行索引+undo、security L1/L2/L3、acp NDJSON client/server +
   `--acp-server` 真实子进程 E2E、toolchain vswhere+BuildPreset、intel tree-sitter 高亮/符号、ui gpui
   窗口/标签栏/AgentPanel 折行/deferred 下拉），自评 T4.2≈15%/T4.3≈20%/T4.4≈8%/T4.5 0%，剩余约 21d，
-  等待项目方对"裁剪 gpui 或放宽 v2.0.0 红线"裁决。原 C++ 仓库 0 字节改动（zero-touch 哈希清单）。
+  后续用户裁决 **Track B 全线 `CANCELLED`**（2026-11-26）：`NotePad-LiteIDE-rs` 只读保留、不再构建或探索；原 C++ 仓库 0 字节改动。
+
+## 16 v1.4.3 十二次审查整改（7 项问题 + `EXT-AGENT-01` 新特性 / `RAC-93`–`RAC-99`）
+
+依据：`VULN-NPIDE-011`（47 漏洞报告单）· `ADV-NPIDE-011`（48 修改意见）· `RTASK-NPIDE-011`（49 修改任务表）·
+`CR-NPIDE-011`（50 修改需求单）。唯一演进主线为 C++ 仓库；Track B 按用户裁决 **`CANCELLED`** 归档。
+宿主与验证口径同 §14/§15。
+
+### 16.1 问题闭环
+
+| 编号 | 审查项（级别） | 整改措施 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `AGENT-R12-01` / `SR-30` / `BR-103` | 选择过带 `env` 的 Profile 后改程序路径，旧 `env` 仍注入新程序（P1，安全隔离） | `AgentPanel` 所有 `programField` 改写路径（键入/粘贴/Ctrl+X/Backspace/Delete/IME 提交/浏览/下拉切本机路径）即时 `selectedProfile=-1`；`Launch()` 双因子校验（索引有效 + `path::EqualI(choices[idx].program, program)`），不匹配清零并只按 `(program, argumentsText)` 精确匹配 savedProfiles；纯函数 `ResolveLaunchEnvironment()` 可测 | `[r12]` 9 用例/115 断言：A→B 启动捕获的 `AcpClientOptions::environment` 中 A 变量数=0；精确匹配仍注入；探测刷新陈旧索引被清零 | ✅ |
+| `BUILD-R12-01` / `BR-103` | `/IMPLIB:`/`/INCREMENTAL`/`/DEFAULTLIB:`/`/DYNAMICBASE`/`/debug` 被通用 `/I`、`/D` 分支误吞（P1） | `Settings::AppendLegacyFlag()` 新增完整 MSVC 链接开关识别（含大小写与 `:FULL/:FASTLINK` 变体、`/DELAYLOAD:`/`/DEF:`/`/DLL`、GNU `-Wl,`/`-Xlinker`），统一前置于通用前 2 字符规则；`/link`/`-link` 精确忽略；`/LIBPATH:` 仍归 `libraryDirs` | `core_build_preset_test [r12]`：5 类链接参数全部落 `extraLinkFlags` 且 includeDirs/defines 为空，反向断言齐全 | ✅ |
+| `LSP-R12-01` / `BR-104` | `decoder.reset()` 无锁；`initializeId` 非原子且读写线程启动后赋值（P2 竞态） | `decoder.reset()` 入 `decoderMutex`；`Impl::initializeId` 改 `std::atomic<int>`，在 `ProcessRunner::start()` 前 `store(release)`，响应线程仅 `load(acquire)` | `intel_lsp_transport [r12]`：4 客户端×16 次真实 mock 子进程并发 start/stop/抢首响应，全部 Stopped、crashCount 0、未熔断 | ✅ |
+| `TOML-R12-01` / `BR-104` | `["a.b"]`/`[["a.b"]]` 被误拒、`["a","b"]`/`["]` 误放行（P2） | `LanguageId::LooksLikeTomlTableHeader()` 改引号感知状态机：双引号（`\"` 转义）/单引号跟踪，引号外才分段，引号外逗号立即 false，引号键段非空且无未转义内嵌引号 | `core_language_r9_test [r12]` 双向边界 11 例 | ✅ |
+| `AGENT-R12-02` / `BR-105` | `FailLaunch` 重复追加退出码/stderr（聊天区+状态栏各 2 次）；失焦长路径框首击光标偏移（P2） | `ComposeFailureDiagnosis/Status()` 检测已有 `"exit code "`/`"stderr:"` 标记去重；`onMouseDown` 先记录 `fieldWasFocused` 再置焦点，仅已聚焦时叠加 `FieldScrollOffset()` 给 `PlaceCaret` | `[r12]` 断言退出码/stderr 各 1 次、首击 scroll=0 ±1px | ✅ |
+| `UI-R12-01` / `SR-30` / `BR-105` | QuickJump 可见时 IME 起止事件仍流向编辑器、候选窗跳回正文（P2） | `QuickJumpPopup::filterCaretRect()`（DIP 光标矩形，按过滤文本实测宽度并右钳位）；`MainWindow::onImeStartComposition/onImeEndComposition` 在弹窗可见时消费事件、`ImmSetCompositionWindow(CFS_POINT)` 锚定过滤框、禁止 editor begin/end composition | `[ui-r12-01]` 10 断言（矩形在弹窗内、长查询右钳位）| ✅ |
+| `CLEAN-R12-01` / `SR-31` / `BR-106` | `dist/**/userdata` 残留、`.sh` 私人路径/硬编码版本、集成矩阵缺 `npide_acp_obj`（P2） | 删除残留并让 `verify_all.sh` 运行后主动清理；`verify_all.sh`/`integration_check.sh` 移除 `/d/VS2026` 私人路径（vswhere→标准 Program Files 候选）、版本从 CMakeLists 派生、`MODULES` 含 `npide_acp_obj`、`--parallel 4` 限流；`package.ps1` 版本单一来源 | 三配置 `ctest` 14/14；打包洁净 PASS；`grep VS2026 tools/*.sh` = 0 | ✅ |
+| `TRACKB-TERM-01` / `SR-31` | Track B 终止需在文档中正式归档（`BR-106`） | ACCEPTANCE §9/REMEDIATION §15.4/README 均标 `CANCELLED`；`NotePad-LiteIDE-rs` 只读保留，本轮 0 改动/0 构建/0 探索 | 十二审复核确认 | ✅ |
+
+### 16.2 `EXT-AGENT-01` 外部 Agent 前后台操作接口（`SR-32` / `BR-107` / `RAC-99`）
+
+**目标**：IDE 在前台/后台/最小化时，外部 Agent 可通过本机 Named Pipe（或 `--acp-attach` stdio 桥接）安全地
+读取/编辑*活体缓冲*，支持 `expectedRevision` 冲突检测与"单步 `Ctrl+Z` 撤销整轮修改"，默认关闭、零网络。
+
+- **传输与授权**（`src/acp/LiveAgentBridge.{hpp,cpp}`）：`\\.\pipe\NotePadLiteIDE-Agent-v1-<pid>`，
+  `FILE_FLAG_OVERLAPPED`，DACL `D:(A;;GA;;;OW)`（仅 OWNER RIGHTS），≤8 并发，NDJSON JSON-RPC 2.0，
+  4 MiB 帧上限（超限 `-32002` 且丢到换行）；`BCryptGenRandom` 生成 256-bit 令牌（仅系统 `bcrypt.dll`，
+  导入表网络 DLL 命中 0）；manifest 原子写（`<userdata>/run/live-agent-<pid>.json` + `live-agent.json`，
+  `D:P(A;;FA;;;OW)`）并在退出/析构删除 + 清理死 PID 文件；`initialize` 前或错令牌一律 `-32001`。
+- **协议**：`initialize`（能力）、`ide/status`（foreground/minimized/workspaceRoot/openTabs/activeTab）、
+  `editor/open`（`activateWindow` 默认 false、从不 `SetForegroundWindow`）、`editor/read`（活体缓冲优先，
+  支持行区间）、`editor/applyEdits`（`expectedRevision` 冲突 `-32010`；整批一个 `TextDocument` undo
+  事务）、`editor/save`、`editor/close`（dirty 默认拒绝）、`fs/read_text_file`/`fs/write_text_file`
+  （活体缓冲联动）；路径复用 `ResolveWorkspacePath`（`..`/`.ssh`/`.gnupg`/`.aws`/`.env`/`CON` 拒绝）。
+- **宿主**：`src/ui/LiveAgentHostWiring.hpp/.cpp` 在 UI 线程执行全部文档操作（`postTask` →
+  `queueUiTask`，后台/最小化仍可投递，30 s 超时回 `-32003`）；UTF-16 列→字节列换算；应用后
+  `notifyStateChanged`/`notifyFullReload`/重绘 + 状态栏「外部 Agent 已编辑 `<file>`（可 Ctrl+Z 单步撤销）」。
+- **接线**：设置页第 5 页「AI / ACP」开关（默认关，提示"仅本机当前用户可连接"）与「查看实时连接信息」；
+  `config.json` `acp.externalAgentApi` 持久化；启动顺序在 session/命令行 target 解析后、`openFolder()`
+  成功后、以及设置页切换时即时启停；`--acp-attach [--pid N]` 在 GUI 初始化前分流并双向泵接 stdio。
+- **实测**（`docs/evidence/v143-live-agent-e2e.log`，打包后的 standalone 二进制）：默认关闭无 manifest、
+  attach 无清单干净退出 2 不弹窗；开启后 direct / `--acp-attach` / 最小化后台（`foreground=0,minimized=1`）
+  三条链路完成 initialize→status→open→read→applyEdits(rev+1,dirty)→stale `-32010`→save→close→越界
+  `-32001`；ACL `OWNER RIGHTS:(F)`；退出清 manifest；文件 marker 落盘；打包 EXE 网络导入 0。
+
+### 16.3 发版（`T2.2`）
+
+- 版本 `v1.4.3`：CMakeLists 单一来源 → VERSIONINFO/SBOM/包名/`--print-version` 同步。
+- 三配置 `ctest` **14/14**（新增 `npide_mock_live_agent_client`）、`npide_bench` 三配置 PASS、ASan 0 告警。
+- 测试规模：**726 用例 / 1,717,296 断言**（含 fuzz 727,934）。
+- 打包：standalone **6,370.5 KB**（`d32ee1b9…`）/ portable **6,386 KB**（`c85259d6…`），PE/体积/洁净
+  PASS，VERSIONINFO **1.4.3.0**，打包后 E2E + C# 像素 1062 runs/4 桶 PASS。
+- 截图矩阵 `capture_v143_matrix.sh` 55 张像素门禁 PASS（新增「AI / ACP」设置页证据）。
+
+### 16.4 未验证项（如实）
+
+1. 冷启动最高 149.6 ms（门禁 150 ms）与体积余量 114–129.5 KB 均已擦线，下轮必须懒初始化/裁剪。
+2. 真实外部 LLM Agent（Claude Code 等）未安装：活体接口由真实 Named Pipe 客户端 + `--acp-attach` 子进程
+   覆盖，未做真实第三方 Agent 的长时间联调。
+3. `editor/open` 的 `activateWindow=true` 受策略限制未做端到端放开测试（默认 false 且从不抢焦点）。
+4. ASan 下活体接口只跑既有 ctest 全量（0 告警），未额外做 8 并发 × 长时间压力测试。
+5. IME 预编辑串不显示实时拼音预览（设计取舍）。

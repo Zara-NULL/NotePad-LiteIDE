@@ -569,3 +569,39 @@ Compression API；v1.4.0 起语法表负载使用 LZMS 算法）。安全结论�
   锁定全部依赖版本。
 - 但单 EXE 7,146 KB 超过 6,500 KB 红线，按审查要求**停闸**，未进入 T4.2–T4.5；在得到项目方对"裁剪
   gpui 或放宽 v2.0.0 体积红线"的裁决前，Track B 不产生可发布产物，也不改变 Track A 的安全基线。
+
+## 21 v1.4.3 安全复核增补（十二次审查 + `EXT-AGENT-01`）
+
+### 21.1 活体外部 Agent 接口的授权面（`EXT-AGENT-01` / `SR-32`）
+
+- **默认关闭**：`settings.acp.externalAgentApi=false` 时不创建监听管道、不写 manifest、不启用 attach 分流；
+  安全默认与"误开启成本"均为 fail-closed。
+- **本机当前用户独占**：命名管道 DACL `D:(A;;GA;;;OW)`（OWNER RIGHTS 全权），其他用户/匿名无法连接；
+  manifest 与 `run/` 目录 ACL 为 OWNER RIGHTS / Protected+OWNER。
+- **双因素发现**：客户端需同时拿到 owner-only manifest（pid/pipe/token）与 256-bit CSPRNG 令牌；
+  错令牌/未 `initialize` 一律 `-32001`，4 MiB 超长帧 `-32002` 且不污染后续请求。
+- **路径护栏**：全部方法复用 `ResolveWorkspacePath`（workspace 逃逸、junction、`.ssh`/`.gnupg`/`.aws`/`.env`/
+  `CON` 等设备名拒绝）；`fs/write_text_file` 与 `editor/applyEdits` 均走宿主信任策略与只读/大文件保护。
+- **不抢焦点**：`editor/open` 的 `activateWindow` 默认 false，bridge 与 host 都不调用 `SetForegroundWindow`；
+  状态栏仅轻提示（`setTransientMessage`），不弹模态。
+- **零网络**：传输仅本机 Named Pipe + stdio；导入表新增仅有系统 `bcrypt.dll`（CSPRNG），
+  WS2_32/WSOCK32/WININET/WINHTTP/URLMON 命中 0（打包 EXE 实测）。
+
+### 21.2 环境变量隔离（`AGENT-R12-01` / `BR-103`）
+
+`AgentPanel` 变更程序路径即清空 `selectedProfile`，`Launch()` 再做 `(program, argumentsText)` 双因子校验，
+保存档案的 `env` 只会在 program 完全一致时注入；核心变量（PATH/SystemRoot/COMSPEC/PATHEXT/OS/
+USERPROFILE 等）继续由 `SanitizeEnv` 屏蔽。回归断言：A 档案 env 变量在 B 程序中计数为 0。
+
+### 21.3 迁移与竞态（`BUILD-R12-01` / `LSP-R12-01`）
+
+- `/IMPLIB:`/`/INCREMENTAL`/`/DEFAULTLIB:`/`/DYNAMICBASE`/`/debug` 等真实链接开关不再被误解析为
+  include/define，避免把攻击者可控的路径/宏塞进编译命令行；`/LIBPATH:` 仍受 `libraryDirs` 管理。
+- `LspClient` 的 decoder 复位入 `decoderMutex`、`initializeId` 原子化并在读线程启动前写入，消除并发启停
+  的数据竞争（UB 面）。
+
+### 21.4 发行卫生（`CLEAN-R12-01` / `BR-106`）
+
+- `dist/**` 不再残留运行期 `userdata/`（含会话/日志）；`verify_all.sh` 运行后主动清理；打包前整体清空。
+- 脚本零私人路径、CMake/版本单一来源、SBOM 打包前重生成并断言版本一致；`integration_check` 增加
+  `npide_acp_obj` 并把并行度限制为 4（避免构建机过载）。

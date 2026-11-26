@@ -246,6 +246,9 @@ AcpSettings ReadAcpSettings(const ConfigStore& config) {
     if (const auto it = acp.find("maxSessionUpdates"); it != acp.end() && it->is_number_integer()) {
         settings.maxSessionUpdates = std::clamp(it->get<int>(), 0, 100000);
     }
+    if (const auto it = acp.find("externalAgentApi"); it != acp.end() && it->is_boolean()) {
+        settings.externalAgentApi = it->get<bool>();
+    }
     const auto savedIt = acp.find("savedProfiles");
     if (savedIt == acp.end() || !savedIt->is_array()) return settings;
     for (const auto& entry : *savedIt) {
@@ -299,6 +302,7 @@ void WriteAcpSettings(ConfigStore& config, const AcpSettings& settings) {
     acp["allowTerminal"] = settings.allowTerminal;
     acp["permissionMode"] = settings.permissionMode == "readOnly" ? "readOnly" : "ask";
     acp["maxSessionUpdates"] = settings.maxSessionUpdates;
+    acp["externalAgentApi"] = settings.externalAgentApi;
     nlohmann::json saved = nlohmann::json::array();
     for (const AcpProfileSettings& profile : settings.savedProfiles) {
         nlohmann::json entry = nlohmann::json::object();
@@ -428,6 +432,44 @@ bool IsKnownDebugPresetId(const std::vector<BuildPreset>& presets) {
                        [](const BuildPreset& preset) { return preset.id == "debug"; });
 }
 
+// BUILD-R12-01 / BR-103 / RAC-94: a complete MSVC linker switch must be
+// matched as a whole token (case-insensitive) BEFORE the generic two-character
+// `/I` and `/D` rules. The v1.4.2 order let `/IMPLIB:out.lib` become the include
+// directory `MPLIB:out.lib`, `/INCREMENTAL:NO` become `NCREMENTAL:NO`,
+// `/DEFAULTLIB:user32.lib`/`/DYNAMICBASE`/lowercase `/debug` become macros, so
+// the real linker rules below were dead code and Debug builds received bogus
+// `-D`/`-I` compiler arguments instead of linker options.
+bool MatchesMsvcLinkSwitch(std::string_view token) {
+    // `StartsWithI`, so `/DEBUG` also covers its `:FULL` / `:FASTLINK`
+    // variants and every casing (`/debug`, `/Debug`, ...).
+    static constexpr std::string_view kPrefixes[] = {
+        "/IMPLIB:",      "/INCREMENTAL", "/DEFAULTLIB:", "/NODEFAULTLIB:",
+        "/DYNAMICBASE",  "/NXCOMPAT",    "/DEBUG",       "/SUBSYSTEM:",
+        "/MACHINE:",     "/OUT:",        "/OPT:",        "/PDB:",
+        "/WHOLEARCHIVE", "/ENTRY:",      "/LTCG",        "/LARGEADDRESSAWARE",
+        "/MANIFEST",     "/DELAYLOAD:",  "/DEF:",        "/DLL",
+        "/INCLUDE:",     "/IGNORE:",     "/IMPORT:",     "/EXPORT:",
+        "/MERGE:",       "/STACK:",      "/ALIGN:",      "/BASE:",
+        "/HEAP:",        "/ORDER:",      "/VERSION:",    "/SAFESEH",
+        "/RELEASE",      "/FIXED",       "/FORCE",       "/VERBOSE",
+        "/TLBID:",       "/ERRORREPORT:", "/INFERASANLIBS"};
+    for (const std::string_view prefix : kPrefixes) {
+        if (str::StartsWithI(token, prefix)) return true;
+    }
+    return false;
+}
+
+// GCC/GNU link-only flags: they must reach `extraLinkFlags` (emitted after the
+// source / after /link), never the compiler side.
+bool MatchesGnuLinkFlag(std::string_view token) {
+    static constexpr std::string_view kPrefixes[] = {"-Wl,", "-Xlinker", "--out", "-static",
+                                                     "-shared"};
+    for (const std::string_view prefix : kPrefixes) {
+        if (str::StartsWithI(token, prefix)) return true;
+    }
+    return str::EqualsI(token, "-mwindows") || str::EqualsI(token, "-municode");
+}
+
 // Folds one v1.3.0 customFlags token into the structured preset. Link items
 // (-lfoo, /LIBPATH, -L, *.lib/*.a) become library/link fields so they are
 // emitted after the source (the v1.3.0 ordering bug); everything else stays a
@@ -439,6 +481,28 @@ void AppendLegacyFlag(BuildPreset* preset, const std::string& token) {
             list->push_back(value);
         }
     };
+    // `/link` is a driver separator, never a stored flag. T2.2 / BUILD-R11-01:
+    // the match is case-insensitive and strict, so `/lInK` (and `-LiNk`) are
+    // dropped as well. The v1.4.1 code only listed three literal casings and
+    // then caught every other casing through the prefix test below.
+    // BUILD-R12-01: this exact match runs BEFORE the `-l` library rule, which
+    // would otherwise swallow `-link` as the library `ink`.
+    if (str::EqualsI(token, "/link") || str::EqualsI(token, "-link")) return;
+    // T2.2 / BUILD-R11-01: `/LIBPATH:` is a library SEARCH DIRECTORY, not a raw
+    // link switch. It is resolved before any generic single-letter rule so the
+    // libraryDirs branch can never become dead code again.
+    if (str::StartsWithI(token, "/LIBPATH:")) {
+        append(&preset->libraryDirs, token.substr(9));
+        return;
+    }
+    // BUILD-R12-01: generic `/link...` noise that is not exactly `/link` and all
+    // complete MSVC/GNU linker switches stay link-only, before the generic
+    // `/I` and `/D` prefix rules can claim them.
+    if (str::StartsWithI(token, "/link") || MatchesMsvcLinkSwitch(token) ||
+        MatchesGnuLinkFlag(token)) {
+        append(&preset->extraLinkFlags, token);
+        return;
+    }
     // v1.4.1 (BR-84): lowercase -lfoo is a library, uppercase -Ldir is a search
     // directory. The v1.4.0 code merged both into `libraries`, making the
     // libraryDirs branch dead code and emitting -l<dir> for -L entries.
@@ -449,21 +513,6 @@ void AppendLegacyFlag(BuildPreset* preset, const std::string& token) {
     if (token.size() > 2 && token[0] == '-' && token[1] == 'L') {
         append(&preset->libraryDirs, token.substr(2));
         return;
-    }
-    // `/link` is a driver separator, never a stored flag. T2.2 / BUILD-R11-01:
-    // the match is case-insensitive and strict, so `/lInK` (and `-LiNk`) are
-    // dropped as well. The v1.4.1 code only listed three literal casings and
-    // then caught every other casing through the prefix test below.
-    if (str::EqualsI(token, "/link") || str::EqualsI(token, "-link")) return;
-    if (token.size() > 1 && token[0] == '/') {
-        // Genuine linker switches (`/link...` noise that is not exactly `/link`)
-        // stay link-only. T2.2 / BUILD-R11-01: `/LIBPATH:` is NOT a link switch -
-        // intercepting it here made the `libraryDirs` branch below dead code and
-        // the MSVC driver then received one raw `/LIBPATH:` argument per flag.
-        if (str::StartsWithI(token, "/link")) {
-            append(&preset->extraLinkFlags, token);
-            return;
-        }
     }
     if (token.size() > 2 && token[0] == '-' && (token[1] == 'I' || token[1] == 'i')) {
         append(&preset->includeDirs, token.substr(2));
@@ -477,35 +526,11 @@ void AppendLegacyFlag(BuildPreset* preset, const std::string& token) {
         append(&preset->includeDirs, token.substr(2));
         return;
     }
-    // MSVC /D... macro; "/DEBUG" is a linker switch, not a define.
-    if (token.size() > 2 && token[0] == '/' && token != "/DEBUG" && token != "/DEBUG:FULL" &&
-        token != "/DEBUG:FASTLINK" && (token[1] == 'D' || token[1] == 'd')) {
+    // MSVC /D... macro. Every linker switch starting with `/D` (`/DEBUG`,
+    // `/DEFAULTLIB:`, `/DELAYLOAD:`, `/DLL`, ...) was already classified above,
+    // so the remaining `/D...` token really is a define.
+    if (token.size() > 2 && token[0] == '/' && (token[1] == 'D' || token[1] == 'd')) {
         append(&preset->defines, token.substr(2));
-        return;
-    }
-    if (str::StartsWithI(token, "/LIBPATH:")) {
-        append(&preset->libraryDirs, token.substr(9));
-        return;
-    }
-    // MSVC linker switches and GCC link-only flags become extraLinkFlags so the
-    // toolchain layer emits them after /link (or after <source>), never as
-    // compiler inputs (BUILD-R9-01).
-    const bool linkSwitch =
-        str::EqualsI(token, "/link") || str::StartsWithI(token, "/SUBSYSTEM:") ||
-        str::StartsWithI(token, "/MACHINE:") || str::StartsWithI(token, "/OUT:") ||
-        str::StartsWithI(token, "/DEBUG") || str::StartsWithI(token, "/OPT:") ||
-        str::StartsWithI(token, "/PDB:") || str::StartsWithI(token, "/IMPLIB:") ||
-        str::StartsWithI(token, "/WHOLEARCHIVE") ||
-        str::StartsWithI(token, "/NODEFAULTLIB:") ||
-        str::StartsWithI(token, "/DEFAULTLIB:") || str::StartsWithI(token, "/ENTRY:") ||
-        str::StartsWithI(token, "/INCREMENTAL") || str::StartsWithI(token, "/LTCG") ||
-        str::StartsWithI(token, "/DYNAMICBASE") || str::StartsWithI(token, "/NXCOMPAT") ||
-        str::StartsWithI(token, "/LARGEADDRESSAWARE") || str::StartsWithI(token, "/MANIFEST") ||
-        str::StartsWithI(token, "-Wl,") || str::StartsWithI(token, "-Xlinker") ||
-        str::StartsWithI(token, "-static") || str::StartsWithI(token, "-shared") ||
-        str::EqualsI(token, "-mwindows") || str::EqualsI(token, "-municode");
-    if (linkSwitch) {
-        append(&preset->extraLinkFlags, token);
         return;
     }
     if (str::EndsWithI(token, ".lib") || str::EndsWithI(token, ".a") ||

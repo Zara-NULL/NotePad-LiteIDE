@@ -242,6 +242,26 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.acpServer = true;  // headless: never open a window
             continue;
         }
+        // v1.4.3 (EXT-AGENT-01 / BR-107): transparent stdio bridge to a live
+        // GUI instance. Also headless: no window, no single-instance mutex.
+        if (argument == "--acp-attach") {
+            options.acpAttach = true;
+            continue;
+        }
+        if (argument == "--pid") {
+            if (!hasNext) {
+                options.error = "参数 --pid 缺少进程号";
+                return options;
+            }
+            int pid = 0;
+            if (!ParsePositiveInt(arguments[++i], &pid) || pid <= 0 ||
+                pid > 0x7FFFFFFF) {
+                options.error = "无效的 --pid 进程号";
+                return options;
+            }
+            options.acpAttachPid = pid;
+            continue;
+        }
         // v1.4.0 screenshot aids: open a feature panel right after startup.
         if (argument == "--open-agent-panel") {
             options.openAgentPanel = true;
@@ -332,6 +352,9 @@ std::string CommandLine::usage() {
         "      --acp-server      无头 ACP 被调用模式：stdin/stdout 上提供 NDJSON 工作区能力\n"
         "      --acp-workspace <目录>  配合 --acp-server 指定受信工作区根目录\n"
         "      --acp-print-caps  --acp-server 能力清单（单行 NDJSON 输出后退出，自检用）\n"
+        "      --acp-attach      无头桥接进程：把 stdin/stdout NDJSON 双向转发到正在运行的\n"
+        "                        活体 GUI 实例（配合 --pid，缺省读取 live-agent.json）\n"
+        "      --pid <进程号>    配合 --acp-attach 指定目标 IDE 进程\n"
         "      --open-agent-panel  启动后自动打开 ACP Agent 助手面板（调试/截图）\n"
         "      --open-lsp-panel    启动后自动打开 LSP 状态诊断面板（调试/截图）\n"
         "      --open-toolchain-presets  打开工具链管理器并展开预设下拉（调试/截图）\n"

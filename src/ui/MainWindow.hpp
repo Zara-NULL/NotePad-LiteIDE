@@ -57,7 +57,16 @@ class ConfigStore;
 class ToolchainTrustPolicy;
 }  // namespace npide
 
+namespace npide::acp {
+class LiveAgentBridge;
+}  // namespace npide::acp
+
 namespace npide::ui {
+
+// v1.4.3 (EXT-AGENT-01): UI-thread host adapter for the live-agent bridge;
+// implemented in MainWindowLiveWiring.cpp and a friend of MainWindow.
+class LiveAgentHostWiring;
+
 
 class SettingsTab;
 class ShortcutMapDialog;
@@ -235,6 +244,10 @@ private:
 
     // ---- session / drafts ------------------------------------------------
     void restoreSession();
+    // v1.4.3 (EXT-AGENT-01): lifecycle of the opt-in live-agent interface.
+    void startLiveAgentBridge();
+    void stopLiveAgentBridge();
+    bool liveAgentBridgeRunning() const;
     void saveSessionState();
     void scheduleDraftSave();
     void flushDrafts();
@@ -510,6 +523,12 @@ private:
     // v1.4.1 (ACP-R10-02 / RAC-75): rebuilt from the current workspace root on
     // every ACP launch so switching folders can never reuse a stale trust policy.
     std::shared_ptr<npide::ToolchainTrustPolicy> acpTrustPolicy_;
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / RAC-99): opt-in live-agent Named Pipe bridge.
+    // Started only when settings.acp.externalAgentApi is enabled (fail-closed);
+    // the host adapter dispatches every document mutation onto the UI thread.
+    friend class LiveAgentHostWiring;
+    std::unique_ptr<LiveAgentHostWiring> liveAgentHost_;
+    std::unique_ptr<npide::acp::LiveAgentBridge> liveAgentBridge_;
     std::string projectBuildSystem_;
     bool projectScanned_ = false;
 

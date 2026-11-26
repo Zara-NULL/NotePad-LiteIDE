@@ -34,6 +34,11 @@ struct CommandLineOptions {
     // v1.4.0 (SR-22 / ACP-R9-01): print the ACP server capability manifest as one
     // NDJSON line on stdout and exit (screenshot / CI self-test aid).
     bool acpPrintCaps = false;          // --acp-print-caps
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / BR-107): transparent stdio <-> Named Pipe
+    // bridge to the *running* GUI instance (`--acp-attach [--pid N]`). Taken
+    // before SingleInstance/UI creation; never opens a window or a MessageBox.
+    bool acpAttach = false;             // --acp-attach
+    int acpAttachPid = 0;               // --pid <N> (0 -> latest live-agent.json)
     // Screenshot/debug aids (lead wires them in the MainWindow startup hook).
     bool openAgentPanel = false;        // --open-agent-panel
     bool openLspPanel = false;          // --open-lsp-panel

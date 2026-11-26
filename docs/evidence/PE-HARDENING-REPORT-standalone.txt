@@ -1,8 +1,8 @@
-﻿PE hardening audit - NotePad-LiteIDE v1.4.2 (standalone)
-generated: 2026-11-26T20:12:58.7000162+08:00
-binary: D:\DSh workspace\NotePad-LiteIDE\dist\NotePad-LiteIDE-1.4.2-standalone\NotePadLiteIDE.exe
-sha256: ecd258638f499a0ca29b41da6a2c9982ec98665039a28159a4784ff22c1221da
-file_version: 1.4.2.0 / product_version: 1.4.2.0
+﻿PE hardening audit - NotePad-LiteIDE v1.4.3 (standalone)
+generated: 2026-11-26T23:09:50.7584486+08:00
+binary: D:\DSh workspace\NotePad-LiteIDE\dist\NotePad-LiteIDE-1.4.3-standalone\NotePadLiteIDE.exe
+sha256: d32ee1b9eab684e50f186cfa79728b9e4d2bb1e01ea384c7bbfe892956950ecf
+file_version: 1.4.3.0 / product_version: 1.4.3.0
 company: NotePad-LiteIDE Open Source Project
 
 == Hardening checks ==
@@ -14,11 +14,11 @@ Security Cookie (/GS)    PASS
 CFG Guard table          PASS
 
 == Load Config evidence (dumpbin -loadconfig) ==
-  00000001405DE300 Security Cookie
-  00000001403E9958 Guard CF address of check-function pointer
-  00000001403E9968 Guard CF address of dispatch-function pointer
-  00000001403E9A98 Guard CF function table
-  693 Guard CF function count
+  00000001405F2300 Security Cookie
+  00000001403F9980 Guard CF address of check-function pointer
+  00000001403F9990 Guard CF address of dispatch-function pointer
+  00000001403F9AC0 Guard CF function table
+  6CC Guard CF function count
   10017500 Guard Flags
   0000000000000000 Guard CF address taken IAT entry table
   0 Guard CF address taken IAT entry count
@@ -28,6 +28,7 @@ CFG Guard table          PASS
 
 == Imported DLLs ==
   ADVAPI32.dll
+  bcrypt.dll
   Cabinet.dll
   COMDLG32.dll
   CRYPT32.dll

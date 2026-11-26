@@ -358,6 +358,21 @@ void QuickJumpPopup::drawFooter(D2DContext& context) {
                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
 }
 
+RectF QuickJumpPopup::filterCaretRect() const {
+    // Mirrors paint()'s filter field geometry: text starts 22 DIP inside the
+    // field (magnifier + padding), the caret x follows the measured filter text.
+    if (bounds_.empty()) return RectF{};
+    const float fieldTop = bounds_.top + modeRowHeight();
+    const float fieldLeft = bounds_.left + 8.0f;
+    const float fieldHeight = filterHeight() - 2.0f;
+    const float textLeft = fieldLeft + 22.0f;
+    const float textWidth =
+        fonts_ != nullptr && !filter_.empty() ? fonts_->measureWidth(filter_, fonts_->uiSmall()) : 0.0f;
+    const float caretX =
+        std::min(textLeft + textWidth, bounds_.right - 12.0f);
+    return RectF::FromXYWH(caretX, fieldTop + fieldHeight * 0.5f - 8.0f, 2.0f, 16.0f);
+}
+
 void QuickJumpPopup::paint(D2DContext& context) {
     if (!visible_ || bounds_.empty() || fonts_ == nullptr) return;
     const Theme& theme = theme_->theme();

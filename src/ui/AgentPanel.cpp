@@ -682,6 +682,13 @@ float AgentPanel::FieldScrollOffset(float caretX, float areaWidth) {
     return caretX > limit ? caretX - limit : 0.0f;
 }
 
+// v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): DrawField() only scrolls while the
+// field is focused, so a click that FIRST focuses an unfocused long path must be
+// mapped in the scroll=0 text run (otherwise the caret lands `scroll` DIP off).
+float AgentPanel::ClickCaretScroll(bool fieldWasFocused, float caretX, float areaWidth) {
+    return fieldWasFocused ? FieldScrollOffset(caretX, areaWidth) : 0.0f;
+}
+
 std::size_t AgentPanel::CaretIndexForRunX(
     std::wstring_view text, float runX,
     const std::function<float(std::wstring_view)>& measurePrefixWidth) {
@@ -763,6 +770,44 @@ bool AgentPanel::DeleteSavedProfile(npide::AcpSettings* settings, std::string_vi
     return false;
 }
 
+AgentLaunchEnvironment AgentPanel::ResolveLaunchEnvironment(
+    int selectedProfile, const std::vector<AgentProfileChoice>& choices,
+    const std::string& program, const std::string& argumentsText,
+    const std::vector<npide::AcpProfileSettings>& savedProfiles) {
+    AgentLaunchEnvironment resolved;
+    std::vector<std::string> profileEnv;
+    // v1.4.3 (AGENT-R12-01 / SR-30): mandatory double factor. The index must be
+    // live AND still point at the program being launched; a stale selection
+    // (path edited / dropdown switched) is dropped so profile A's env can never
+    // be injected into executable B.
+    if (selectedProfile >= 0 &&
+        static_cast<std::size_t>(selectedProfile) < choices.size() &&
+        npide::path::EqualI(choices[static_cast<std::size_t>(selectedProfile)].program,
+                            program)) {
+        resolved.matchedProfile = selectedProfile;
+        profileEnv = choices[static_cast<std::size_t>(selectedProfile)].env;
+    }
+    if (profileEnv.empty()) {
+        // Fallback: only an exact (program, argumentsText) persisted-profile match
+        // may contribute env. Matching by name/id alone is forbidden (SR-30).
+        for (const npide::AcpProfileSettings& saved : savedProfiles) {
+            if (!npide::path::EqualI(saved.program, program)) continue;
+            if (JoinArguments(saved.arguments) != argumentsText) continue;
+            profileEnv = saved.env;
+            break;
+        }
+    }
+    // `profileEnv` is already SanitizeEnv()-clean when it came from `choices`;
+    // re-applying is idempotent and covers the direct savedProfiles path too.
+    for (const std::string& entry : npide::AcpProfileSettings::SanitizeEnv(profileEnv)) {
+        const std::size_t equals = entry.find('=');
+        if (equals == std::string::npos) continue;
+        resolved.variables.emplace_back(entry.substr(0, equals),
+                                        entry.substr(equals + 1));
+    }
+    return resolved;
+}
+
 bool AgentPanel::EventEndsSession(SessionEvent event) {
     switch (event) {
         case SessionEvent::Show:
@@ -773,6 +818,65 @@ bool AgentPanel::EventEndsSession(SessionEvent event) {
             return true;
     }
     return true;
+}
+
+// v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): the de-duplicated failure text.
+namespace {
+
+// First meaningful stderr line, bounded exactly like AcpClient's own cause.
+std::string FirstMeaningfulStderrLine(std::string_view stderrTail) {
+    std::size_t begin = 0;
+    while (begin < stderrTail.size() &&
+           (stderrTail[begin] == '\r' || stderrTail[begin] == '\n' ||
+            stderrTail[begin] == ' ' || stderrTail[begin] == '\t')) {
+        ++begin;
+    }
+    std::size_t end = begin;
+    while (end < stderrTail.size() && stderrTail[end] != '\r' && stderrTail[end] != '\n') {
+        ++end;
+    }
+    constexpr std::size_t kMaxCauseBytes = 400;
+    if (end - begin > kMaxCauseBytes) end = begin + kMaxCauseBytes;
+    return std::string(stderrTail.substr(begin, end - begin));
+}
+
+}  // namespace
+
+bool AgentPanel::FailureTextHasExitCode(std::string_view text) {
+    // AcpClient writes the ASCII marker (" (exit code N)"); the panel's own
+    // suffix is Chinese ("（退出码 N）") - either one counts as "already present".
+    return text.find("exit code ") != std::string_view::npos ||
+           text.find("退出码") != std::string_view::npos;
+}
+
+bool AgentPanel::FailureTextHasStderrCause(std::string_view text) {
+    return text.find("stderr:") != std::string_view::npos ||
+           text.find("stderr 首因") != std::string_view::npos;
+}
+
+std::string AgentPanel::ComposeFailureDiagnosis(const std::string& error,
+                                                std::optional<int> exitCode,
+                                                std::string_view stderrTail) {
+    // AcpClient already appended " (exit code N); stderr: <cause>" to a pre-reply
+    // failure; never append a second copy of a marker that is already in there.
+    std::string diagnosis = error;
+    if (!FailureTextHasExitCode(diagnosis) && exitCode.has_value()) {
+        diagnosis += "（退出码 " + std::to_string(*exitCode) + "）";
+    }
+    if (!FailureTextHasStderrCause(diagnosis)) {
+        const std::string cause = FirstMeaningfulStderrLine(stderrTail);
+        if (!cause.empty()) diagnosis += "\nstderr 首因: " + cause;
+    }
+    return diagnosis;
+}
+
+std::string AgentPanel::ComposeFailureStatus(const std::string& what, const std::string& error,
+                                             std::optional<int> exitCode) {
+    std::string status = what + ": " + error;
+    if (exitCode.has_value() && !FailureTextHasExitCode(error)) {
+        status += "（退出码 " + std::to_string(*exitCode) + "）";
+    }
+    return status;
 }
 
 AgentPanelLayout AgentPanel::ComputeLayout(const RectF& bounds, bool connected,
@@ -898,6 +1002,9 @@ struct AgentPanel::Impl {
     AgentTextField argsField;
     int focusedField = 0;  // 0 prompt, 1 executable, 2 arguments
     std::wstring imeComposition;
+    // v1.4.3 (AGENT-R12-02 / RAC-96): pre-click focus state of the latest field
+    // click, captured BEFORE hasFocus/focusedField are updated.
+    bool lastCaretClickWasFocused = false;
 
     npide::AcpSettings acpSettings;
     std::vector<npide::acp::AcpAgentProfile> discovered;
@@ -978,6 +1085,29 @@ struct AgentPanel::Impl {
         } else if (owner != nullptr && owner->hwnd() != nullptr) {
             ::InvalidateRect(owner->hwnd(), nullptr, FALSE);
         }
+    }
+
+    // v1.4.3 (AGENT-R12-01 / SR-30 / RAC-93): EVERY user edit of the executable
+    // path immediately invalidates the selected profile so its per-profile env
+    // can never leak into a different program. Launch() re-validates the pair as
+    // the second factor in case a settings/discovery refresh re-selected a stale
+    // index while the field already held another path.
+    void InvalidateSelectedProfileIfProgramEdited(const AgentTextField& field) {
+        if (&field == &programField) selectedProfile = -1;
+    }
+
+    // The one Ctrl+V implementation (also driven by the RAC-93 evidence hook):
+    // paste into the focused field, then apply the program-edit invalidation.
+    bool PasteIntoFocusedField(std::wstring_view text) {
+        if (!visible || !hasFocus || permissionVisible) return false;
+        AgentTextField& field = focusedField == 1 && !Connected()
+                                    ? programField
+                                    : (focusedField == 2 && !Connected() ? argsField
+                                                                         : promptField);
+        if (!field.Paste(text)) return false;
+        InvalidateSelectedProfileIfProgramEdited(field);
+        Invalidate();
+        return true;
     }
 
     std::shared_ptr<npide::acp::AcpClient> ClientCopy() {
@@ -1313,31 +1443,10 @@ struct AgentPanel::Impl {
     // v1.4.2 (ACP-R11-01 / SR-27): one composable diagnostic line. The old code
     // overwrote the exit code set by onExit with a generic "... exited before
     // replying" and dropped the sanitized stderr (the real EPERM was invisible).
-    static std::string ExitDiagnosticSuffix(const std::shared_ptr<npide::acp::AcpClient>& failed) {
-        if (failed == nullptr) return {};
-        std::string suffix;
-        if (const std::optional<int> exitCode = failed->lastExitCode(); exitCode.has_value()) {
-            suffix = "（退出码 " + std::to_string(*exitCode) + "）";
-        }
-        std::string stderrTail = failed->recentStderr();
-        // First meaningful stderr line only; the full tail stays bounded/redacted.
-        std::size_t begin = 0;
-        while (begin < stderrTail.size() &&
-               (stderrTail[begin] == '\r' || stderrTail[begin] == '\n' ||
-                stderrTail[begin] == ' ' || stderrTail[begin] == '\t')) {
-            ++begin;
-        }
-        std::size_t end = begin;
-        while (end < stderrTail.size() && stderrTail[end] != '\r' && stderrTail[end] != '\n') {
-            ++end;
-        }
-        constexpr std::size_t kMaxCauseBytes = 400;
-        if (end - begin > kMaxCauseBytes) end = begin + kMaxCauseBytes;
-        if (end > begin) {
-            suffix += "\nstderr 首因: " + stderrTail.substr(begin, end - begin);
-        }
-        return suffix;
-    }
+    // v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): the formatting/deduplication now
+    // lives in AgentPanel::ComposeFailureDiagnosis/Status so it is unit-testable
+    // and can never append a second copy of what AcpClient already wrote into
+    // `error` (" (exit code N); stderr: ...").
 
     // Records an abnormal exit for the panel-level crash circuit (keyed by the
     // program of the launch that just failed).
@@ -1352,23 +1461,22 @@ struct AgentPanel::Impl {
 
     void FailLaunch(const std::shared_ptr<npide::acp::AcpClient>& failed, const std::string& what,
                     const std::string& error) {
-        // Keep the child's exit code + sanitized stderr cause. The chat message
-        // is the full readable diagnosis; the status strip keeps a short form.
-        std::string diagnosis = error;
-        const std::string suffix = ExitDiagnosticSuffix(failed);
-        if (!suffix.empty()) diagnosis += suffix;
-        failed->stop();
+        // Chat bubble = full readable diagnosis; status strip = short form. Both
+        // carry the exit code / stderr first cause exactly once (RAC-96): when
+        // AcpClient already embedded them in `error`, nothing is appended.
+        const std::optional<int> exitCode =
+            failed != nullptr ? failed->lastExitCode() : std::nullopt;
+        const std::string stderrTail = failed != nullptr ? failed->recentStderr() : std::string();
+        const std::string diagnosis =
+            AgentPanel::ComposeFailureDiagnosis(error, exitCode, stderrTail);
+        if (failed != nullptr) failed->stop();
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (client == failed) client.reset();  // AGENT-R10-01: allow retry
         }
         connecting.store(false);
         ready.store(false);
-        std::string shortStatus = what + ": " + error;
-        if (failed != nullptr && failed->lastExitCode().has_value()) {
-            shortStatus += "（退出码 " + std::to_string(*failed->lastExitCode()) + "）";
-        }
-        SetStatus(shortStatus);
+        SetStatus(AgentPanel::ComposeFailureStatus(what, error, exitCode));
         // Single system message in the conversation with the full diagnosis.
         AddMessage(AgentMessageRole::System, what + ": " + diagnosis);
     }
@@ -1442,29 +1550,18 @@ struct AgentPanel::Impl {
                 ? static_cast<std::size_t>(acpSettings.maxSessionUpdates)
                 : 0;
         // v1.4.2 (ACP-R11-01 / BR-94): controlled per-profile environment.
-        // Selected saved profile first, then a launch-command match; the pairs
-        // are sanitized once more by AcpClient before CreateProcessW.
+        // v1.4.3 (AGENT-R12-01 / SR-30 / RAC-93): resolved through a MANDATORY
+        // double factor - the index must be live AND its program must still equal
+        // the program being launched (path::EqualI). A stale selection is cleared
+        // here; only an exact (program, argumentsText) saved-profile match may
+        // then contribute env (matching by name/id alone is forbidden), so an old
+        // profile's env can never leak into a different executable.
         {
-            std::vector<std::string> profileEnv;
-            if (selectedProfile >= 0 &&
-                static_cast<std::size_t>(selectedProfile) < choices.size()) {
-                profileEnv = choices[static_cast<std::size_t>(selectedProfile)].env;
-            }
-            if (profileEnv.empty()) {
-                const std::string argumentsText = TrimAscii(argsField.Utf8());
-                for (const npide::AcpProfileSettings& saved : acpSettings.savedProfiles) {
-                    if (!npide::path::EqualI(saved.program, program)) continue;
-                    if (JoinArguments(saved.arguments) != argumentsText) continue;
-                    profileEnv = saved.env;
-                    break;
-                }
-            }
-            for (const std::string& entry : npide::AcpProfileSettings::SanitizeEnv(profileEnv)) {
-                const std::size_t equals = entry.find('=');
-                if (equals == std::string::npos) continue;
-                options.environment.emplace_back(entry.substr(0, equals),
-                                                 entry.substr(equals + 1));
-            }
+            const std::string argumentsText = TrimAscii(argsField.Utf8());
+            AgentLaunchEnvironment inherited = AgentPanel::ResolveLaunchEnvironment(
+                selectedProfile, choices, program, argumentsText, acpSettings.savedProfiles);
+            selectedProfile = inherited.matchedProfile;
+            options.environment = std::move(inherited.variables);
         }
         // v1.4.2 (ACP-R11-01 / SR-27): shared_ptr by value: the connectThread
         // below copies `options`, so the policy outlives any workspace rebuild.
@@ -1494,6 +1591,11 @@ struct AgentPanel::Impl {
             }
             options.manuallyApproved = true;
         }
+
+        // v1.4.3 (RAC-93 evidence): the host may observe the fully resolved
+        // launch options on the UI thread right before AcpClient::start(). Null
+        // in production; it never alters the launch.
+        if (host.launchOptionsObserver) host.launchOptionsObserver(options);
 
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1658,9 +1760,13 @@ struct AgentPanel::Impl {
             }
         }
         const AgentProfileChoice& choice = choices[static_cast<std::size_t>(index)];
+        // v1.4.3 (AGENT-R12-01 / SR-30): a drop-down switch rewrites programField,
+        // so the previous selection is invalidated first. Only a persisted
+        // (saved) profile may re-establish the index; a discovered local-path row
+        // keeps selectedProfile = -1 and therefore never inherits an env block.
         programField.SetText(npide::Utf8ToWide(choice.program));
         argsField.SetText(npide::Utf8ToWide(choice.argumentsText));
-        selectedProfile = index;
+        selectedProfile = choice.saved ? index : -1;
         acpSettings.activeProfileId = choice.id;
         if (choice.saved) {
             for (const npide::AcpProfileSettings& saved : acpSettings.savedProfiles) {
@@ -1803,7 +1909,14 @@ struct AgentPanel::Impl {
         context.popClip();
     }
 
-    void PlaceCaret(AgentTextField& field, const RectF& rect, float pointX) {
+    // v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): `fieldWasFocused` is the state
+    // captured by onMouseDown() BEFORE it set hasFocus/focusedField. DrawField()
+    // only scrolls a focused field, so a click that first focuses an unfocused
+    // long path must map the caret at scroll 0; later clicks keep the
+    // scroll-corrected mapping so the caret stays under the pointer.
+    void PlaceCaret(AgentTextField& field, const RectF& rect, float pointX,
+                    bool fieldWasFocused) {
+        lastCaretClickWasFocused = fieldWasFocused;
         if (fonts == nullptr) {
             field.End(false);
             return;
@@ -1817,10 +1930,8 @@ struct AgentPanel::Impl {
         // long absolute path places the caret `scroll` DIP to the left.
         const float caretX = fonts->measureWidth(
             std::wstring_view(text).substr(0, field.caret()), format);
-        const bool focused = hasFocus && (&field == &promptField || &field == &programField ||
-                                          &field == &argsField);
         const float scroll =
-            focused ? AgentPanel::FieldScrollOffset(caretX, area.width()) : 0.0f;
+            AgentPanel::ClickCaretScroll(fieldWasFocused, caretX, area.width());
         const float target = pointX - area.left + scroll;
         const auto measurePrefix = [this, format](std::wstring_view prefix) {
             return fonts != nullptr ? fonts->measureWidth(prefix, format) : 0.0f;
@@ -1906,7 +2017,11 @@ bool AgentPanel::onImeComposition(std::wstring_view text, bool commit) {
                 impl.focusedField == 1   ? impl.programField
                 : impl.focusedField == 2 ? impl.argsField
                                          : impl.promptField;
-            field.Insert(text);  // UTF-16 -> UTF-8 happens as one whole conversion
+            // v1.4.3 (AGENT-R12-01 / SR-30): an IME commit that rewrites the
+            // executable path invalidates the selected profile immediately.
+            if (field.Insert(text)) {  // UTF-16 -> UTF-8 happens as one conversion
+                impl.InvalidateSelectedProfileIfProgramEdited(field);
+            }
         }
         impl.imeComposition.clear();
     } else {
@@ -1948,6 +2063,42 @@ void AgentPanel::showCaptureDemoMessages() {
 std::vector<AgentMessageModel> AgentPanel::conversationMessages() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->messages;
+}
+
+// ---- v1.4.3 (RAC-93 / RAC-96) evidence accessors --------------------------
+
+void AgentPanel::installLayoutForTest(const RectF& bounds, bool connected) {
+    Impl& impl = *impl_;
+    // Exactly what paint() installs, so onMouseDown() hit testing is exercised
+    // without a D2D device or an HWND.
+    impl.layout = ComputeLayout(bounds, connected, impl.quickSettingsExpanded);
+}
+
+int AgentPanel::selectedProfileIndexForTest() const { return impl_->selectedProfile; }
+
+std::string AgentPanel::programTextUtf8() const { return impl_->programField.Utf8(); }
+
+void AgentPanel::setProgramTextForTest(std::wstring_view text) {
+    Impl& impl = *impl_;
+    impl.programField.SetText(std::wstring(text));
+    // Same invalidation a user edit performs: the path was rewritten.
+    impl.InvalidateSelectedProfileIfProgramEdited(impl.programField);
+    impl.Invalidate();
+}
+
+bool AgentPanel::pasteFocusedFieldForTest(std::wstring_view text) {
+    return impl_->PasteIntoFocusedField(text);
+}
+
+bool AgentPanel::selectProfileForTest(int index) {
+    Impl& impl = *impl_;
+    if (index < 0 || static_cast<std::size_t>(index) >= impl.choices.size()) return false;
+    impl.SelectProfile(index);
+    return true;
+}
+
+bool AgentPanel::lastCaretClickWasFocusedForTest() const {
+    return impl_->lastCaretClickWasFocused;
 }
 
 // ---------------------------------------------------------------- painting
@@ -2407,6 +2558,11 @@ bool AgentPanel::onMouseMove(PointF point) {
 bool AgentPanel::onMouseDown(PointF point, MouseButton button) {
     Impl& impl = *impl_;
     if (!impl.visible || !impl.layout.card.contains(point)) return false;
+    // v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): capture the PRE-click focus state
+    // before the click itself takes keyboard ownership. A first click on an
+    // unfocused long path is painted at scroll=0 (DrawField), so its caret must
+    // be mapped at scroll=0 too (<= 1 px drift).
+    const bool wasFocusedBeforeClick = impl.hasFocus;
     // Clicking anywhere inside the dock takes keyboard/IME ownership (SR-26).
     impl.hasFocus = true;
     if (button != MouseButton::Left) return true;  // swallow right/middle over the card
@@ -2498,20 +2654,27 @@ bool AgentPanel::onMouseDown(PointF point, MouseButton button) {
         if (layout.browse.contains(point)) {
             if (impl.host.pickExecutable) {
                 const std::string picked = impl.host.pickExecutable();
-                if (!picked.empty()) impl.programField.SetText(npide::Utf8ToWide(picked));
+                if (!picked.empty()) {
+                    // v1.4.3 (AGENT-R12-01 / SR-30): browsing replaces the
+                    // executable path -> the old selected profile is invalid.
+                    impl.programField.SetText(npide::Utf8ToWide(picked));
+                    impl.selectedProfile = -1;
+                }
                 impl.Invalidate();
             }
             return true;
         }
         if (layout.program.contains(point)) {
+            const bool fieldWasFocused = wasFocusedBeforeClick && impl.focusedField == 1;
             impl.focusedField = 1;
-            impl.PlaceCaret(impl.programField, layout.program, point.x);
+            impl.PlaceCaret(impl.programField, layout.program, point.x, fieldWasFocused);
             impl.Invalidate();
             return true;
         }
         if (layout.args.contains(point)) {
+            const bool fieldWasFocused = wasFocusedBeforeClick && impl.focusedField == 2;
             impl.focusedField = 2;
-            impl.PlaceCaret(impl.argsField, layout.args, point.x);
+            impl.PlaceCaret(impl.argsField, layout.args, point.x, fieldWasFocused);
             impl.Invalidate();
             return true;
         }
@@ -2526,8 +2689,9 @@ bool AgentPanel::onMouseDown(PointF point, MouseButton button) {
         return true;
     }
     if (layout.input.contains(point)) {
+        const bool fieldWasFocused = wasFocusedBeforeClick && impl.focusedField == 0;
         impl.focusedField = 0;
-        impl.PlaceCaret(impl.promptField, layout.input, point.x);
+        impl.PlaceCaret(impl.promptField, layout.input, point.x, fieldWasFocused);
         impl.Invalidate();
         return true;
     }
@@ -2630,14 +2794,17 @@ bool AgentPanel::onKeyDown(WPARAM virtualKey) {
             std::wstring selection;
             if (field.Cut(&selection)) {
                 WriteClipboardUtf16(impl.OwnerWindow(), selection);
+                // v1.4.3 (AGENT-R12-01 / SR-30): cutting the path edits it.
+                impl.InvalidateSelectedProfileIfProgramEdited(field);
                 impl.Invalidate();
             }
             return true;
         }
         if (virtualKey == 'V') {
             std::wstring clipboard;
-            if (ReadClipboardUtf16(impl.OwnerWindow(), &clipboard) && field.Paste(clipboard)) {
-                impl.Invalidate();
+            if (ReadClipboardUtf16(impl.OwnerWindow(), &clipboard)) {
+                // Shared implementation: paste + program-edit invalidation.
+                impl.PasteIntoFocusedField(clipboard);
             }
             return true;
         }
@@ -2660,11 +2827,11 @@ bool AgentPanel::onKeyDown(WPARAM virtualKey) {
             impl.Invalidate();
             return true;
         case VK_BACK:
-            field.Backspace();
+            if (field.Backspace()) impl.InvalidateSelectedProfileIfProgramEdited(field);
             impl.Invalidate();
             return true;
         case VK_DELETE:
-            field.DeleteForward();
+            if (field.DeleteForward()) impl.InvalidateSelectedProfileIfProgramEdited(field);
             impl.Invalidate();
             return true;
         case VK_TAB: {
@@ -2713,7 +2880,11 @@ void AgentPanel::onChar(wchar_t character) {
         impl.focusedField == 1 && !impl.Connected()
             ? impl.programField
             : (impl.focusedField == 2 && !impl.Connected() ? impl.argsField : impl.promptField);
-    field.AppendUtf16Unit(character);  // high surrogate cached until the low half
+    // v1.4.3 (AGENT-R12-01 / SR-30): every WM_CHAR that actually lands in the
+    // executable field invalidates the selected profile before the next launch.
+    if (field.AppendUtf16Unit(character)) {  // high surrogate cached until the low half
+        impl.InvalidateSelectedProfileIfProgramEdited(field);
+    }
     impl.Invalidate();
 }
 

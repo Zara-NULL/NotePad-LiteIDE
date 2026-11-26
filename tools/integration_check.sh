@@ -8,9 +8,17 @@ if [ -z "${CMAKE_BIN_DIR:-}" ]; then
     if command -v cmake >/dev/null 2>&1; then
         CMAKE_BIN_DIR="$(dirname "$(command -v cmake)")"
     else
-        for candidate in             "/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"             "/c/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"; do
-            [ -x "$candidate/cmake.exe" ] && CMAKE_BIN_DIR="$candidate" && break
-        done
+        # v1.4.3 (CLEAN-R12-01 / SR-31): vswhere-driven detection only, no personal paths.
+        VSWHERE_PROBE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+        if [ -x "$VSWHERE_PROBE" ]; then
+            cmake_bin="$("$VSWHERE_PROBE" -latest -products '*' -find 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe' 2>/dev/null | head -1)"
+            if [ -n "$cmake_bin" ]; then CMAKE_BIN_DIR="$(dirname "$cmake_bin")"; fi
+        fi
+        if [ -z "${CMAKE_BIN_DIR:-}" ]; then
+            for candidate in                 "/c/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"                 "/c/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"; do
+                [ -x "$candidate/cmake.exe" ] && CMAKE_BIN_DIR="$candidate" && break
+            done
+        fi
     fi
 fi
 if [ -z "${CMAKE_BIN_DIR:-}" ]; then echo "FAIL: cmake not found (set CMAKE_BIN_DIR=...)" >&2; exit 2; fi
@@ -32,10 +40,10 @@ if [ $? -ne 0 ]; then
 fi
 
 FAILED=0
-MODULES=(npide_core_obj npide_security_obj npide_platform_obj npide_editor_obj npide_intel_obj npide_toolchain_obj npide_ui_obj NotePadLiteIDE)
+MODULES=(npide_core_obj npide_security_obj npide_platform_obj npide_editor_obj npide_intel_obj npide_toolchain_obj npide_acp_obj npide_ui_obj NotePadLiteIDE)
 for target in "${MODULES[@]}"; do
     log="$BUILD_DIR/build_${target}.log"
-    if cmake --build "$BUILD_DIR" --config "$CONFIG" --target "$target" --parallel > "$log" 2>&1; then
+    if cmake --build "$BUILD_DIR" --config "$CONFIG" --target "$target" --parallel 4 > "$log" 2>&1; then
         echo "  PASS  $target"
     else
         echo "  FAIL  $target   ($(grep -cE 'error [A-Z]+[0-9]+|error:' "$log") errors)  -> $log"

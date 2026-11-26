@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cwctype>
 
+#include "acp/LiveAgentBridge.hpp"
 #include "ui/D2DContext.hpp"
 #include "ui/FontManager.hpp"
 #include "ui/ImageAssets.hpp"
@@ -30,8 +31,8 @@ constexpr float kTopBarGap = 12.0f;  // UI-R5-01: hard gap between top-bar items
 constexpr float kOpenConfigWidth = 168.0f;
 constexpr float kFontSizeMin = 8.0f;
 constexpr float kFontSizeMax = 28.0f;
-constexpr wchar_t const* kPageTitles[4] = {L"外观与主题", L"编辑器排版", L"智能感知与会话",
-                                            L"工具链与构建"};
+constexpr wchar_t const* kPageTitles[5] = {L"外观与主题", L"编辑器排版", L"智能感知与会话",
+                                            L"工具链与构建", L"AI / ACP"};
 
 enum Action : int {
     ActionNone = 0,
@@ -50,6 +51,9 @@ enum Action : int {
     // v1.4.0 (BR-74 / T3.2): dynamic preset pills + "manage presets" button.
     ActionPresetBase = 600,  // + active-preset list index
     ActionManagePresets = 700,
+    // v1.4.3 (EXT-AGENT-01 / SR-32): AI / ACP page controls.
+    ActionExternalAgentApi = 800,
+    ActionAcpConnectionInfo = 801,
 };
 
 enum SwitchField : int {
@@ -132,7 +136,7 @@ void SettingsTab::layoutChrome(const RectF& area) {
 }
 
 RectF SettingsTab::navItemRect(int index) const {
-    if (index < 0 || index >= 4 || navRect_.width() <= 0.0f) return {};
+    if (index < 0 || index >= 5 || navRect_.width() <= 0.0f) return {};
     return RectF::FromXYWH(navRect_.left + 8.0f,
                            navRect_.top + 12.0f + static_cast<float>(index) * 40.0f,
                            navRect_.width() - 16.0f, 34.0f);
@@ -366,7 +370,7 @@ void SettingsTab::setSliderFromPoint(PointF point) {
 }
 
 void SettingsTab::activate(int action) {
-    if (action >= ActionNavBase + 0 && action < ActionNavBase + 4) {
+    if (action >= ActionNavBase + 0 && action < ActionNavBase + 5) {
         page_ = static_cast<Page>(action - ActionNavBase);
         scrollOffset_ = 0.0f;
         filterFocused_ = false;
@@ -415,6 +419,20 @@ void SettingsTab::activate(int action) {
     }
     if (action == ActionManagePresets) {
         if (delegate_.onRequestToolchainDialog) delegate_.onRequestToolchainDialog();
+        return;
+    }
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / BR-107): fail-closed opt-in switch.
+    if (action == ActionExternalAgentApi) {
+        settings_.acp.externalAgentApi = !settings_.acp.externalAgentApi;
+        if (settings_.acp.externalAgentApi) acpInfoVisible_ = true;
+        notifyChanged();
+        if (delegate_.onExternalAgentApiChanged) {
+            delegate_.onExternalAgentApiChanged(settings_.acp.externalAgentApi);
+        }
+        return;
+    }
+    if (action == ActionAcpConnectionInfo) {
+        acpInfoVisible_ = !acpInfoVisible_;
         return;
     }
     if (action == ActionBuildDebug) {
@@ -496,7 +514,7 @@ void SettingsTab::layoutForTest(const RectF& area) {
     fontDropdownRect_ = {};
     addChromeHit(filterRect_, ActionFilter);
     addChromeHit(openConfigRect_, ActionOpenConfigJson);
-    for (int i = 0; i < 4; ++i) addChromeHit(navItemRect(i), ActionNavBase + i);
+    for (int i = 0; i < 5; ++i) addChromeHit(navItemRect(i), ActionNavBase + i);
 }
 
 void SettingsTab::paint(D2DContext& context, const RectF& area) {
@@ -518,7 +536,7 @@ void SettingsTab::paint(D2DContext& context, const RectF& area) {
     context.fillRect(navRect_, theme.surfaceRaised);
     context.drawLine({navRect_.right - 0.5f, navRect_.top}, {navRect_.right - 0.5f, navRect_.bottom},
                      theme.panelBorder, 1.0f);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         const RectF rect = navItemRect(i);
         kit_.drawNavigationItem(context, rect, kPageTitles[i], static_cast<int>(page_) == i,
                                 rect.contains(hoverPoint_));
@@ -530,6 +548,7 @@ void SettingsTab::paint(D2DContext& context, const RectF& area) {
         case Page::Editor: drawEditor(context, contentRect_); break;
         case Page::Intelligence: drawIntelligence(context, contentRect_); break;
         case Page::Toolchain: drawToolchain(context, contentRect_); break;
+        case Page::Acp: drawAcp(context, contentRect_); break;
     }
     context.popClip();
     // Finalise scroll metrics for this page and clamp for the next frame.
@@ -885,6 +904,94 @@ void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
         recordContentRow(noteRow);
     }
+}
+
+void SettingsTab::drawAcp(D2DContext& context, const RectF& content) {
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / BR-107 / RAC-99): opt-in switch for the
+    // external-Agent live interface. Fail-closed by default; the details panel
+    // reads the bridge's live status (pipeName / PID / token prefix only).
+    const Theme& theme = theme_->theme();
+    RowCursor cursor{content.top - scrollOffset_};
+    if (!filter_.empty() && !rowVisible(L"外部 Agent")) return;
+    const RectF section = cursor.row(content, 28.0f);
+    kit_.drawSectionHeader(context, section, L"外部 Agent 前后台活体接口");
+    recordContentRow(section);
+    cursor.advance(34.0f);
+
+    const RectF toggleRow = cursor.row(content, kRowHeight);
+    context.drawText(L"启用外部 Agent 活体接口（本机命名管道）", fonts_->uiSmall(),
+                     RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                     kRowHeight),
+                     theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    kit_.drawSwitch(context, UiWidgetKit::switchBox(toggleRow),
+                    settings_.acp.externalAgentApi, hoverAction_ == ActionExternalAgentApi,
+                    focusAction_ == ActionExternalAgentApi);
+    addContentHit(toggleRow, ActionExternalAgentApi);
+    cursor.advance(kRowHeight);
+
+    const auto infoRow = [&](const std::string& text, bool strong) {
+        const RectF row = cursor.row(content, 22.0f);
+        context.drawTextEllipsis(text, fonts_->uiSmall(), row,
+                                 strong ? theme.panelForeground : theme.panelMutedForeground,
+                                 DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        recordContentRow(row);
+        cursor.advance(24.0f);
+    };
+    infoRow("提示：开启后仅本机当前用户可连接（Owner-only DACL / 256-bit 会话令牌），"
+            "零网络端口、零网络 DLL；编辑以单步 Ctrl+Z 事务写入。",
+            false);
+
+    const RectF buttonRect = RectF::FromXYWH(content.left, cursor.y + 6.0f, 200.0f, 30.0f);
+    kit_.drawPillButton(context, buttonRect, L"查看实时连接信息", acpInfoVisible_,
+                        hoverAction_ == ActionAcpConnectionInfo,
+                        focusAction_ == ActionAcpConnectionInfo);
+    addContentHit(buttonRect, ActionAcpConnectionInfo);
+    recordContentRow(RectF::FromXYWH(content.left, cursor.y, content.width(), 42.0f));
+    cursor.advance(44.0f);
+    if (acpInfoVisible_) {
+        for (const std::string& line : acpConnectionInfoLines()) {
+            infoRow(line, line.rfind("状态", 0) == 0);
+        }
+    } else {
+        infoRow("点击“查看实时连接信息”显示管道名、PID 与会话令牌前 8 位。", false);
+    }
+}
+
+std::vector<std::string> SettingsTab::acpConnectionInfoLines() const {
+    std::vector<std::string> lines;
+    if (delegate_.acpConnectionInfoProvider) {
+        const std::string provided = delegate_.acpConnectionInfoProvider();
+        std::size_t start = 0;
+        while (start < provided.size()) {
+            const std::size_t newline = provided.find('\n', start);
+            const std::size_t end = newline == std::string::npos ? provided.size() : newline;
+            if (end > start) lines.push_back(provided.substr(start, end - start));
+            start = newline == std::string::npos ? provided.size() : newline + 1;
+        }
+        if (!lines.empty()) return lines;
+    }
+    const std::optional<npide::acp::LiveAgentConnectionStatus> status =
+        npide::acp::LiveAgentBridge::CurrentStatus();
+    if (!settings_.acp.externalAgentApi) {
+        lines.push_back("未开启：外部 Agent 活体接口当前关闭（无命名管道、无发现清单）。");
+        lines.push_back("开启后请重新打开本页查看实时连接信息。");
+        return lines;
+    }
+    if (!status.has_value() || !status->running) {
+        lines.push_back("已启用：等待主窗口创建活体命名管道…");
+        return lines;
+    }
+    lines.push_back("状态：运行中（仅本机当前用户可连接）");
+    lines.push_back("PID：" + std::to_string(status->pid));
+    lines.push_back("管道名：" + status->pipeName);
+    lines.push_back("会话令牌（前 8 位）：" + status->tokenPrefix +
+                    "（完整令牌仅写入受 ACL 保护的发现清单）");
+    if (!status->workspaceRoot.empty()) lines.push_back("工作区：" + status->workspaceRoot);
+    if (!status->startedAt.empty()) lines.push_back("启动时间：" + status->startedAt);
+    lines.push_back("外部程序可直连管道，或运行 NotePadLiteIDE.exe --acp-attach 以 stdio 桥接。");
+    return lines;
 }
 
 void SettingsTab::drawScrollbar(D2DContext& context) {

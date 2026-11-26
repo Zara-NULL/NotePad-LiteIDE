@@ -135,3 +135,15 @@ if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_acp_agent.cpp")
     npide_copy_asan_runtime(npide_mock_acp_agent)
     add_test(NAME npide_mock_acp_agent COMMAND npide_mock_acp_agent --self-test)
 endif()
+
+# v1.4.3 (EXT-AGENT-01 / SR-32 / RAC-99): scripted live-agent pipe client used by
+# the --acp-attach E2E and the bridge self-test.
+if(EXISTS "${NPIDE_TEST_DIR}/mock/mock_live_agent_client.cpp")
+    add_executable(npide_mock_live_agent_client "${NPIDE_TEST_DIR}/mock/mock_live_agent_client.cpp")
+    npide_apply_defaults(npide_mock_live_agent_client)
+    npide_apply_security_flags(npide_mock_live_agent_client)
+    target_include_directories(npide_mock_live_agent_client PRIVATE "${NPIDE_SRC}")
+    target_link_libraries(npide_mock_live_agent_client PRIVATE npide_acp npide_core npide_security npide_platform)
+    npide_copy_asan_runtime(npide_mock_live_agent_client)
+    add_test(NAME npide_mock_live_agent_client COMMAND npide_mock_live_agent_client --self-test)
+endif()

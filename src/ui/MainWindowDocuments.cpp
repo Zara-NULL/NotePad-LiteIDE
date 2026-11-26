@@ -308,6 +308,11 @@ void MainWindow::openFolder(const std::filesystem::path& path) {
     rebuildBreadcrumbs();
     updateStatusBar();
     relayoutAndPaint();
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / RAC-99): a folder opened after launch also
+    // brings up the opt-in live-agent interface (never before a real workspace).
+    if (services_ != nullptr && services_->settings.acp.externalAgentApi) {
+        startLiveAgentBridge();
+    }
 }
 
 int MainWindow::findTabForPath(const std::filesystem::path& path) const {
@@ -326,6 +331,7 @@ MainWindow::TabState* MainWindow::activeTab() {
     if (activeTab_ < 0 || activeTab_ >= static_cast<int>(tabs_.size())) return nullptr;
     return &tabs_[static_cast<std::size_t>(activeTab_)];
 }
+
 
 void MainWindow::activateTab(int index) {
     if (settingsVisible_ && index == static_cast<int>(tabs_.size())) { openSettingsTab(); return; }

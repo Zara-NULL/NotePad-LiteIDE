@@ -512,6 +512,46 @@ bool LooksLikeIniSection(std::string_view line) {
     return true;
 }
 
+// TOML-R12-01 / BR-104 / RAC-95: one dot-separated segment of a table header.
+// A segment is either a bare key (`[A-Za-z0-9_-]+`) or a quoted key. Quoted keys
+// must be complete (both delimiters present, at least one payload char) and may
+// not contain an unescaped delimiter of the same kind; `["]` and `[']` are
+// therefore rejected instead of being read as a 1-char quoted key.
+bool ValidTomlKeySegment(std::string_view segment) {
+    if (segment.empty()) return false;
+    const char front = segment.front();
+    if (front == '"') {
+        if (segment.size() < 2 || segment.back() != '"') return false;
+        bool escaped = false;
+        for (std::size_t i = 1; i + 1 < segment.size(); ++i) {
+            const char c = segment[i];
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                return false;  // unescaped inner delimiter ends the key early
+            }
+        }
+        return !escaped;  // dangling `\` means the closing quote was escaped
+    }
+    if (front == '\'') {
+        if (segment.size() < 2 || segment.back() != '\'') return false;
+        // A single-line literal key cannot contain a single quote at all.
+        for (std::size_t i = 1; i + 1 < segment.size(); ++i) {
+            if (segment[i] == '\'') return false;
+        }
+        return true;
+    }
+    for (const char c : segment) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsAsciiDigit(c) || c == '_' ||
+              c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // True for a single-line TOML table header (`[a.b]`, `["quoted key"]`,
 // `[[array-of-table]]`). Unlike the INI check this accepts dotted and quoted
 // keys while still rejecting JSON-ish arrays (`[1, 2]`).
@@ -522,6 +562,14 @@ bool LooksLikeIniSection(std::string_view line) {
 // array-of-tables header now needs the mirrored closing `]]`, and the body may
 // not be a quoted, comma-separated list - that shape is a JSON 2-D string array
 // (`[["a", "b"]]`), never a TOML dotted key.
+//
+// TOML-R12-01 / BR-104 / RAC-95 (v1.4.3): splitting on the first `.` without
+// looking at quotes tore `["a.b"]` / `[["a.b"]]` into the invalid pieces `"a`
+// and `b"` (legal TOML was rejected) while `["a", "b"]` / `["]` / `[']` passed
+// (JSON arrays and malformed keys were accepted). The scan below is a small
+// quote-aware state machine: `"..."` (with `\"` escapes) and `'...'` suppress
+// both the dot split and the comma rejection, so the former defects are fixed in
+// both directions.
 bool LooksLikeTomlTableHeader(std::string_view line) {
     if (line.size() <= 2 || line.front() != '[' || line.back() != ']') return false;
     const bool arrayTable = line.size() >= 4 && line[1] == '[';
@@ -530,28 +578,48 @@ bool LooksLikeTomlTableHeader(std::string_view line) {
     const std::size_t close = line.size() - (arrayTable ? 2 : 1);
     if (open >= close) return false;
     const std::string_view body = line.substr(open, close - open);
-    if (arrayTable && body.find(',') != std::string_view::npos) return false;  // JSON 2-D array
+    if (body.empty()) return false;
+
     std::size_t segmentStart = 0;
-    while (segmentStart <= body.size()) {
-        const std::size_t dot = body.find('.', segmentStart);
-        const std::size_t end = dot == std::string_view::npos ? body.size() : dot;
-        const std::string_view segment = body.substr(segmentStart, end - segmentStart);
-        if (segment.empty()) return false;
-        if ((segment.front() == '"' && segment.back() == '"') ||
-            (segment.front() == '\'' && segment.back() == '\'')) {
-            // Quoted key: keep it simple, only require the matching quotes.
-        } else {
-            for (const char c : segment) {
-                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsAsciiDigit(c) || c == '_' ||
-                      c == '-')) {
-                    return false;
-                }
+    bool inDoubleQuote = false;
+    bool inSingleQuote = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        const char c = body[i];
+        if (inDoubleQuote) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inDoubleQuote = false;
             }
+            continue;
         }
-        if (dot == std::string_view::npos) break;
-        segmentStart = dot + 1;
+        if (inSingleQuote) {
+            if (c == '\'') inSingleQuote = false;
+            continue;
+        }
+        if (c == '"') {
+            inDoubleQuote = true;
+            continue;
+        }
+        if (c == '\'') {
+            inSingleQuote = true;
+            continue;
+        }
+        // An unquoted comma means the body is a JSON array (1-D `["a", "b"]` or
+        // 2-D `[["a", "b"]]`), never a TOML dotted key.
+        if (c == ',') return false;
+        // Only an unquoted dot separates key segments, so a dot inside a quoted
+        // key (`["a.b"]`, `[[tool.features]]` has none, `['c.d'.e]`) is kept.
+        if (c == '.') {
+            if (!ValidTomlKeySegment(body.substr(segmentStart, i - segmentStart))) return false;
+            segmentStart = i + 1;
+        }
     }
-    return true;
+    if (inDoubleQuote || inSingleQuote || escaped) return false;
+    return ValidTomlKeySegment(body.substr(segmentStart));
 }
 
 bool IsTomlBooleanValue(std::string_view value) {

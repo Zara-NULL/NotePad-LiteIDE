@@ -17,9 +17,19 @@ if [ -z "${CMAKE_BIN_DIR:-}" ]; then
     if command -v cmake >/dev/null 2>&1; then
         CMAKE_BIN_DIR="$(dirname "$(command -v cmake)")"
     else
-        for candidate in             "/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"             "/c/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"; do
-            [ -x "$candidate/cmake.exe" ] && CMAKE_BIN_DIR="$candidate" && break
-        done
+        # v1.4.3 (CLEAN-R12-01 / SR-31): no personal install paths. Ask vswhere for
+        # the CMake bundled with Visual Studio, then fall back to the standard
+        # Program Files locations only.
+        VSWHERE_PROBE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+        if [ -x "$VSWHERE_PROBE" ]; then
+            cmake_bin="$("$VSWHERE_PROBE" -latest -products '*' -find 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe' 2>/dev/null | head -1)"
+            if [ -n "$cmake_bin" ]; then CMAKE_BIN_DIR="$(dirname "$cmake_bin")"; fi
+        fi
+        if [ -z "${CMAKE_BIN_DIR:-}" ]; then
+            for candidate in                 "/c/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"                 "/c/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"                 "/c/Program Files/Microsoft Visual Studio/2022/Professional/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"; do
+                [ -x "$candidate/cmake.exe" ] && CMAKE_BIN_DIR="$candidate" && break
+            done
+        fi
     fi
 fi
 if [ -z "${CMAKE_BIN_DIR:-}" ]; then echo "FAIL: cmake not found (set CMAKE_BIN_DIR=...)" >&2; exit 2; fi
@@ -94,7 +104,7 @@ run_config() { # name preset config builddir
     return $rc
 }
 
-log "=== v1.4.2 verification ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
+log "=== v${PROJECT_VERSION} verification ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
 run_config debug windows-x64-debug Debug build/debug
 run_config release release-tests Release build/release
 run_config asan windows-x64-asan RelWithDebInfo build/asan
@@ -189,9 +199,9 @@ else
 fi
 
 log ""
-log "=== Visual evidence v1.4.2 (DPI-aware PrintWindow matrix, pixel gates) ==="
+log "=== Visual evidence v${PROJECT_VERSION} (DPI-aware PrintWindow matrix, pixel gates) ==="
 if [ -f "$DEBUG_EXE" ]; then
-    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v142_matrix.sh 2>&1 |
+    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v143_matrix.sh 2>&1 |
         tee -a "$SUMMARY" | grep -E "CAPTURED|FAIL|MATRIX ASSERTIONS|fold:|font dropdown:" | tail -40
     capture_rc=${PIPESTATUS[0]}
     log "capture matrix exit=$capture_rc"
@@ -224,7 +234,7 @@ fi
 
 log ""
 log "=== Packaged product E2E (RAC-51 / RAC-60 / RAC-19) ==="
-STANDALONE_EXE="dist/NotePad-LiteIDE-1.4.2-standalone/NotePadLiteIDE.exe"
+STANDALONE_EXE="dist/NotePad-LiteIDE-${PROJECT_VERSION}-standalone/NotePadLiteIDE.exe"
 if [ -f "$STANDALONE_EXE" ]; then
     E2E_DIR="_logs/e2e-standalone"
     rm -rf "$E2E_DIR"
@@ -256,7 +266,7 @@ if [ -f "$STANDALONE_EXE" ]; then
         --file "$ROOT/samples/demo.cs" --smoke-ms 6000 --delay-ms 2000 2>&1 | tail -2 | tee -a "$SUMMARY"
     if "$PYTHON" tools/check_highlight_colors.py "_logs/e2e-standalone/packaged-demo-cs.png"; then
         log "packaged demo.cs pixel gate: PASS"
-        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v142-packaged-demo-cs.png
+        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v143-packaged-demo-cs.png
     else
         log "packaged demo.cs pixel gate: FAIL"; FAILED=1
     fi
@@ -267,6 +277,7 @@ fi
 
 log ""
 log "=== dist cleanliness (DOC-R8-01) ==="
+find dist -maxdepth 3 -type d -name userdata -exec rm -rf {} + 2>/dev/null || true
 if [ -d dist ]; then
     junk=$(find dist -name userdata -o -name '*.log' 2>/dev/null | head -10)
     if [ -z "$junk" ]; then

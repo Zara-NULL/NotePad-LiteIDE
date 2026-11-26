@@ -164,3 +164,46 @@ TEST_CASE("array-of-table headers need symmetric ]] and JSON arrays are not TOML
     };
     CHECK_CASES(plainCases);
 }
+
+// ---------------------------------------------------------------------------
+// TOML-R12-01 / BR-104 / RAC-95: the table-header validator is now quote-aware.
+// A dot inside a quoted key must not split that key, an unquoted comma marks a
+// JSON array (1-D or 2-D), and a bare single quote character (`["]` / `[']`) is
+// not a complete quoted key. Extension-less content still needs a real section
+// plus a TOML value (or an array-of-tables header) to classify as TOML, so a
+// header that is itself also a legal JSON array (`["a.b"]` alone) stays
+// conservative - the same policy that protects JSON files today.
+// ---------------------------------------------------------------------------
+TEST_CASE("quoted dotted table headers are TOML and JSON string arrays are not (RAC-95)",
+          "[core][language][content][toml][r12]") {
+    // Legal headers that the v1.4.2 dot-splitting logic rejected.
+    const ContentCase tomlCases[] = {
+        {"[[\"a.b\"]]\n", LanguageId::Toml},  // 2-D header, dotted quoted key
+        {"[[\"a.b\"]]\nname = \"demo\"\n", LanguageId::Toml},
+        {"[\"a.b\"]\ntitle = \"demo\"\n", LanguageId::Toml},  // 1-D dotted quoted key
+        {"['c.d'.e]\ntitle = 'demo'\n", LanguageId::Toml},    // literal quoted + bare segment
+        {"[\"a.b\".\"c.d\"]\ntitle = \"demo\"\n", LanguageId::Toml},
+        {"[\"a\\\"b\"]\ntitle = \"demo\"\n", LanguageId::Toml},  // escaped quote inside key
+        {"[a.b.c]\ntitle = \"demo\"\n", LanguageId::Toml},       // plain dotted key untouched
+        {"[[table]]\n", LanguageId::Toml},
+        {"[[tool.features]]\n", LanguageId::Toml},
+    };
+    CHECK_CASES(tomlCases);
+
+    // JSON arrays, malformed / empty quoted keys and empty segments stay non-TOML.
+    const ContentCase plainCases[] = {
+        {"[\"a\", \"b\"]\n", LanguageId::PlainText},    // 1-D JSON string array
+        {"[\"a\",\"b\"]\n", LanguageId::PlainText},
+        {"[[\"a\", \"b\"]]\n", LanguageId::PlainText},  // 2-D JSON string array
+        {"[\"]\n", LanguageId::PlainText},              // single-char quote body
+        {"[']\n", LanguageId::PlainText},
+        {"[\"a\"b]\n", LanguageId::PlainText},          // malformed quoted key
+        {"[\"a.b\"]\n", LanguageId::PlainText},  // header-only is JSON-ambiguous
+    };
+    CHECK_CASES(plainCases);
+
+    // `[a..b]` is not a TOML header (empty segment); the legacy INI heuristic
+    // still claims the bare-section shape, which is fine as long as it is not
+    // misreported as TOML.
+    CHECK(LanguageFromContent("[a..b]\ntitle = \"demo\"\n") != LanguageId::Toml);
+}

@@ -1,0 +1,12 @@
+core: All tests passed (967736 assertions in 129 test cases)
+security: All tests passed (673 assertions in 46 test cases)
+editor: All tests passed (568 assertions in 40 test cases)
+intel: test cases: 167 | 166 passed | 1 skipped; assertions: 9766 | 9766 passed
+tables: All tests passed (190 assertions in 2 test cases)
+tables_concurrency: All tests passed (59 assertions in 2 test cases)
+toolchain: All tests passed (840 assertions in 60 test cases)
+ui: test cases: 201 | 200 passed | 1 skipped; assertions: 8258 | 8258 passed
+acp: All tests passed (1194 assertions in 64 test cases)
+fuzz: All tests passed (727934 assertions in 6 test cases)
+bench: All tests passed (78 assertions in 9 test cases)
+mock_live_agent_client: self-test OK (registered ctest)

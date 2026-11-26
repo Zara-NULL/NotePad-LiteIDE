@@ -1,6 +1,6 @@
 # NotePad-LiteIDE — 第三方依赖 SBOM 清单
 
-文档编号：`SBOM-NPIDE-001` · 版本：`v1.4.2` · 生成时间：2026-11-26T12:12:52Z
+文档编号：`SBOM-NPIDE-001` · 版本：`v1.4.3` · 生成时间：2026-11-26T15:09:46Z
 
 > 全部依赖均以源码形式 vendor 于 `third_party/`，离线可复现构建（NFR-10）。
 > 版本以 Git tag/Release 锁定，SHA256 为源码压缩包哈希（SB-L05）。
@@ -62,10 +62,10 @@ tree-sitter-toml sha256=7d52a7d4884f307aabc872867c69084d94456d8afcdc63b0a73031a8
 
 | 依赖 | 用途 | 许可证/来源 | 是否随包分发 |
 |---|---|---|---|
-| Python 3（≥3.8，仅标准库） | v1.4.2 构建期生成解析表压缩负载与指针补丁源码（`tools/gen_grammar_dump.py` / `tools/gen_grammar_tables.py`） | PSF-2.0（构建机自带） | 否 |
+| Python 3（≥3.8，仅标准库） | v1.4.3 构建期生成解析表压缩负载与指针补丁源码（`tools/gen_grammar_dump.py` / `tools/gen_grammar_tables.py`） | PSF-2.0（构建机自带） | 否 |
 | Windows Compression API（`Cabinet.dll`，LZMS） | 运行期首次使用某语法时解压内嵌解析表；文档化系统 API（Windows 10 1809+） | Windows 系统组件 | 否（系统 DLL，非随包文件） |
 
-> v1.4.2 未 vendor 任何压缩/解压实现：构建期 dumper 仅用同一系统 API，且写盘前解压回读校验。
+> v1.4.3 未 vendor 任何压缩/解压实现：构建期 dumper 仅用同一系统 API，且写盘前解压回读校验。
 
 ## 3 拒绝清单说明
 

@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ARCH-NPIDE-001` |
-| 版本 / 日期 | `v1.4.2` · 2026-11-26（§17 十一次审查结构增补） |
+| 版本 / 日期 | `v1.4.3` · 2026-11-26（§18 十二次审查 + EXT-AGENT-01 结构增补） |
 | 对应基线 | `REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001` |
 | 代码规模（审计时） | `src/` 81 个 `.cpp` + 公共头；`third_party/` 全离线 vendor（tree-sitter 0.25.10 + 8 grammars、nlohmann/json、Catch2、PCRE2） |
 | 配套文档 | `docs/SEC-CODE-AUDIT.md`（安全红线静态审计）、`docs/LSP-VERIFICATION.md`（LSP mock 端到端验证）、`docs/SBOM.md`（依赖与许可证）、`docs/ACCEPTANCE.md`（验收矩阵）、`cmake/Dependencies.lock` |
@@ -800,3 +800,38 @@ Track B 位于**独立仓库** `D:\DSh workspace\NotePad-LiteIDE-rs`（独立 Gi
 与本仓库的 C++ 源码物理隔离、零文件改动。Track A 的 C++ 代码仍是 `v1.4.2` 交付基线；Track B 的
 `v2.0.0` 在 T4.1 因 gpui 单 EXE 体积（7,146 KB > 6,500 KB 红线）**停闸**，待项目方裁决，详见
 `NotePad-LiteIDE-rs/docs/evidence/` 与 `docs/ACCEPTANCE.md` §9。
+
+## 18 v1.4.3 结构增补（十二次审查 + `EXT-AGENT-01`）
+
+### 18.1 活体外部 Agent 接口（`EXT-AGENT-01`）
+
+外部程序操作正在运行的 IDE 是"第二入口"，必须与人工 UI 共享同一套真值与撤销语义：
+
+```
+[外部 Agent] ⇄ stdio ⇄ NotePadLiteIDE.exe --acp-attach ⇄ Named Pipe(owner-only) ⇄ LiveAgentBridge(acp)
+                                                                                       │ host.postTask
+                                                                                       ▼
+                                                          UI 线程：LiveAgentHostWiring → TextDocument 单步 Undo 事务
+```
+
+- **分层**：`src/acp/LiveAgentBridge.*` 只做传输/授权/JSON-RPC（非 UI 模块，禁止 include UI）；宿主契约
+  `src/acp/LiveAgentHost.hpp` 由 `src/ui/LiveAgentHostWiring.*` 实现，`MainWindow` 持有 bridge 生命周期。
+- **安全边界**：默认关闭（`settings.acp.externalAgentApi=false`）；管道 DACL 仅 OWNER RIGHTS；256bit 令牌
+  由 CSPRNG 生成并只写入 owner-only manifest；业务方法必须 `initialize`；路径走 `ResolveWorkspacePath`
+  （阻止 workspace 逃逸/junction/敏感目录/设备名）；无网络调用，导入表仅新增系统 `bcrypt.dll`。
+- **一致性与撤销**：外部批量编辑作为一个 `TextDocument` undo 事务（`beginUndoGroup/applyEdits/endUndoGroup`），
+  用户一次 `Ctrl+Z` 回滚整轮外部修改；`expectedRevision` 冲突返回 `-32010`，防止覆盖用户新输入。
+- **前后台**：bridge 的 Overlapped 线程通过 `postTask`（`PostMessageW` 唤醒）把任务投递到 UI 线程；最小化/
+  失焦/被遮挡时仍能完成编辑并刷新重绘；从不调用 `SetForegroundWindow`。
+- **发现**：`<userdata>/run/live-agent.json`（原子写、退出删除、死 PID 清理）供外部客户端定位 pid/pipe/token；
+  `--acp-attach --pid N` 在 GUI 初始化前分流，把 stdio NDJSON 透明桥接到管道。
+
+### 18.2 附件化配置与发行卫生
+
+- `externalAgentApi` 是 `AppSettings::acp` 的新字段，随 `config.json` 持久化；设置页 AI/ACP 页与
+  `SettingsTab::Delegate` 的可选回调（`onExternalAgentApiChanged`/`acpConnectionInfoProvider`）解耦
+  UI 与 bridge 生命周期。
+- 构建脚本零私人路径：`verify_all.sh`/`integration_check.sh` 通过 `CMAKE_BIN_DIR` 或 vswhere 探测 CMake，
+  失败 fail-closed；版本号由 CMakeLists `VERSION` 派生（`package.ps1`/`gen_sbom.sh`/文档）。
+- **Track B 终止**：`NotePad-LiteIDE-rs` 与 C++ 仓库物理隔离、独立 Git；用户裁决 `CANCELLED` 后只读保留，
+  C++ 主线不依赖其任何产物，`v2.0.0` 不签发。

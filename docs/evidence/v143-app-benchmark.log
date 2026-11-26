@@ -1,0 +1,5 @@
+NPIDE_BENCHMARK startup_first_frame_ms=118.27 ws_mb_initial=44.58 ws_mb_idle=19.69 private_mb_idle=34.23 renderer=hwnd
+NPIDE_BENCHMARK startup_first_frame_ms=128.60 ws_mb_initial=44.45 ws_mb_idle=19.17 private_mb_idle=32.38 renderer=hwnd
+NPIDE_BENCHMARK startup_first_frame_ms=128.49 ws_mb_initial=44.86 ws_mb_idle=19.56 private_mb_idle=32.27 renderer=hwnd
+NPIDE_BENCHMARK startup_first_frame_ms=149.62 ws_mb_initial=45.13 ws_mb_idle=19.27 private_mb_idle=34.16 renderer=hwnd
+NPIDE_BENCHMARK startup_first_frame_ms=136.63 ws_mb_initial=44.37 ws_mb_idle=19.52 private_mb_idle=34.40 renderer=hwnd

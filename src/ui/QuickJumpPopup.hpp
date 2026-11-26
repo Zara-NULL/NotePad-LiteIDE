@@ -56,6 +56,10 @@ public:
     Mode mode() const { return mode_; }
     const RectF& bounds() const { return bounds_; }
     const std::string& filter() const { return filter_; }
+    // v1.4.3 (UI-R12-01 / RAC-96): DIP caret rectangle of the filter field, used
+    // by MainWindow to anchor the IME candidate window inside the popup instead of
+    // letting the composition window jump back to the editor.
+    RectF filterCaretRect() const;
     // First candidate index of the visible window (scroll offset). Read-only,
     // used by the wheel/keyboard scroll regression tests.
     int firstVisibleIndex() const { return scroll_; }

@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "acp/AcpDiscovery.hpp"
@@ -90,6 +91,15 @@ struct AgentProfileChoice {
     bool saved = false;      // persisted in config.json "acp.savedProfiles"
     // v1.4.2 (BR-94): controlled environment of a persisted profile.
     std::vector<std::string> env;
+};
+
+// v1.4.3 (AGENT-R12-01 / SR-30 / RAC-93): environment inherited by ONE launch.
+// `matchedProfile` is the `choices` index that was actually honored (-1 when the
+// previous selection was stale and had to be dropped); `variables` is exactly
+// the sanitized KEY/VALUE list copied verbatim into AcpClientOptions::environment.
+struct AgentLaunchEnvironment {
+    int matchedProfile = -1;
+    std::vector<std::pair<std::string, std::string>> variables;
 };
 
 // v1.4.2 (AGENT-R11-02 / BR-95): non-overlapping columns of one Profile
@@ -256,6 +266,11 @@ struct AgentPanelHost {
     // Local-only discovery (acp/AcpDiscovery): saved profiles are merged by the
     // panel; an empty/shared callback simply yields "no discovered agents".
     std::function<std::vector<npide::acp::AcpAgentProfile>()> discoverProfiles;
+    // v1.4.3 (RAC-93 evidence, optional): observes the fully resolved launch
+    // options on the UI thread right before AcpClient::start(). Null in
+    // production; tests use it to assert the inherited environment. It never
+    // changes the launch itself.
+    std::function<void(const npide::acp::AcpClientOptions&)> launchOptionsObserver;
     // Active ThemeManager tokens (5 built-ins + High Contrast); nullptr when
     // the host has no theme manager -> built-in light tokens.
     std::function<const Theme*()> theme;
@@ -320,6 +335,26 @@ public:
     // Test/evidence accessor: a snapshot of the rendered conversation model.
     std::vector<AgentMessageModel> conversationMessages() const;
 
+    // ---- v1.4.3 (RAC-93 / RAC-96) evidence accessors (no HWND/D2D needed) --
+    // Installs the dock geometry paint() would compute so the hit-test paths are
+    // unit-testable without rendering; `connected` selects the row-2 variant.
+    void installLayoutForTest(const RectF& bounds, bool connected);
+    // Currently selected profile index (-1 = none / stale selection dropped).
+    int selectedProfileIndexForTest() const;
+    // Current executable-path field text (UTF-8).
+    std::string programTextUtf8() const;
+    // Rewrites the executable path through the exact "program field edited"
+    // invalidation a user edit performs (typing / paste / browse / IME commit).
+    void setProgramTextForTest(std::wstring_view text);
+    // Drives the exact Ctrl+V paste edit path with caller-supplied clipboard
+    // text (the unit test never touches the real Win32 clipboard).
+    bool pasteFocusedFieldForTest(std::wstring_view text);
+    // Selects one Profile drop-down row exactly like a click on that row.
+    bool selectProfileForTest(int index);
+    // Pre-click focus state captured by the latest field click in onMouseDown(),
+    // i.e. whether PlaceCaret() may add back the horizontal scroll offset.
+    bool lastCaretClickWasFocusedForTest() const;
+
     // ---- pure, UI-free model helpers (unit-testable) -------------------
     // Line diff for the permission card: common prefix/suffix trimmed, the
     // removed lines are red and the added lines green (bounded to maxLines).
@@ -349,10 +384,34 @@ public:
                                           std::string argumentsText,
                                           AgentPermissionMode mode);
     static bool DeleteSavedProfile(npide::AcpSettings* settings, std::string_view id);
+    // v1.4.3 (AGENT-R12-01 / SR-30 / RAC-93): resolves the environment of ONE
+    // launch with a mandatory double factor. A selected profile index is honored
+    // only when it is in range AND its program still equals the program being
+    // launched (`npide::path::EqualI`); otherwise it is dropped and only an
+    // exact (program, argumentsText) saved-profile match may contribute env.
+    // Matching by name/id alone is forbidden, so a stale selection can never
+    // leak one executable's env into another program.
+    static AgentLaunchEnvironment ResolveLaunchEnvironment(
+        int selectedProfile, const std::vector<AgentProfileChoice>& choices,
+        const std::string& program, const std::string& argumentsText,
+        const std::vector<npide::AcpProfileSettings>& savedProfiles);
     // Session-preserving visibility policy (BR-87): only Disconnect / profile
     // switch / destruction may end the ACP session.
     enum class SessionEvent : std::uint8_t { Show, Hide, Disconnect, SwitchProfile };
     static bool EventEndsSession(SessionEvent event);
+    // v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): a single, de-duplicated launch
+    // failure text. AcpClient already appends " (exit code N); stderr: <cause>"
+    // to a pre-reply failure; these helpers never append a second copy of a
+    // marker that is already present, so the chat bubble and the status strip
+    // each carry the exit code / stderr first cause exactly once.
+    static bool FailureTextHasExitCode(std::string_view text);
+    static bool FailureTextHasStderrCause(std::string_view text);
+    static std::string ComposeFailureDiagnosis(const std::string& error,
+                                               std::optional<int> exitCode,
+                                               std::string_view stderrTail);
+    static std::string ComposeFailureStatus(const std::string& what,
+                                            const std::string& error,
+                                            std::optional<int> exitCode);
     // Pure dock geometry; `quickSettingsExpanded` includes the inline popover.
     static AgentPanelLayout ComputeLayout(const RectF& bounds, bool connected,
                                           bool quickSettingsExpanded);
@@ -364,6 +423,12 @@ public:
     // paints with; PlaceCaret() adds it back so a click on a long path lands on
     // the intended character (<= 1 px drift).
     static float FieldScrollOffset(float caretX, float areaWidth);
+    // v1.4.3 (AGENT-R12-02 / BR-105 / RAC-96): the scroll a click must add back.
+    // DrawField() only scrolls while the field is focused, so the FIRST click on
+    // a long path that is still unfocused is painted at scroll 0 and must map the
+    // caret at scroll 0 as well; a click on an already-focused field keeps the
+    // scroll-corrected mapping.
+    static float ClickCaretScroll(bool fieldWasFocused, float caretX, float areaWidth);
     // Maps a click position expressed in text-run coordinates (already
     // scroll-corrected) to the nearest UTF-16 caret index. `measurePrefixWidth`
     // returns the rendered width of a text prefix (DirectWrite in production).

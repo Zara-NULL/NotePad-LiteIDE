@@ -1,0 +1,39 @@
+NotePad-LiteIDE v1.4.3 — 十二次审查验证摘要（2026-11-26）
+================================================================
+
+[范围] VULN/ADV/RTASK/CR-NPIDE-011：7 项问题（P1×3/P2×4）+ 新特性 EXT-AGENT-01（外部 Agent 前后台
+       活体接口，3 项任务）+ Track B 正式 CANCELLED 归档；目标版本 v1.4.3
+[方式] 3 个并行工作包（agent-ux / core-fix / live-bridge）+ lead 预置与集成
+       （MainWindow QuickJump IME 守卫、LiveAgentHostWiring 主窗接线、脚本/版本单一来源、验证与签发）
+
+[1] 三配置 CTest（真实执行，日志 docs/evidence/v143_ctest_*.log）
+    Debug / Release / ASan-RelWithDebInfo：14/14 目标 100% PASS（新增 npide_mock_live_agent_client），
+    ASan 0 告警。
+[2] npide_bench（宿主自适应门禁沿用）
+    Release saved_ms=1474.1 floor=1194.7（vcvars_reference 1327.5）PASS
+    ASan    saved_ms=1590.5 floor=1463.9（vcvars_reference 1626.6）PASS
+[3] 性能（docs/evidence/v143-app-benchmark.log）
+    启动首帧 118.3 / 128.5 / 128.6 / 136.6 / 149.6 ms（NFR-01 <150 ms；最高距门禁 0.38 ms，擦线，
+    如实披露）；空闲工作集 19.17–19.69 MB；私有内存 32.27–34.40 MB；语法表首解压 13.2 ms（预算 30）
+[4] 截图矩阵（tools/capture_v143_matrix.sh，v143-screenshot-matrix.log）
+    55 张截图全像素门禁 PASS、failed=0；新增「AI / ACP」设置页（v143-settings-acp-live.png）
+[5] EXT-AGENT-01 打包实测（docs/evidence/v143-live-agent-e2e.log）
+    默认关闭：无 manifest、无管道、--acp-attach 无清单 exit 2 且无弹窗
+    开启后：manifest owner-only（ACL OWNER RIGHTS:(F)）+ 256bit 令牌；direct 管道 / --acp-attach 子进程 /
+    最小化后台（ide/status foreground=0,minimized=1）三链路均完成 initialize→status→open→read→
+    applyEdits(rev+1,dirty)→stale -32010→save→close→越界 -32001；文件落盘；退出清 manifest；
+    打包 EXE 网络 DLL 命中 0（bcrypt 为唯一新增系统依赖）
+[6] 打包（dist/，PACKAGING-SUMMARY.txt）
+    standalone 6,370.5 KB (6,523,392 B) sha256 d32ee1b9eab684e50f186cfa79728b9e4d2bb1e01ea384c7bbfe892956950ecf
+    portable   6,386.0 KB (6,539,264 B) sha256 c85259d6c4b4414f737e930d872725e212ae37fa9e21c842791d4518ac2316e3
+    VERSIONINFO 1.4.3.0；PE 加固/体积/洁净 PASS；SBOM 21 组件 0 MISSING 同源一致
+    打包后 E2E：--print-version=1.4.3、--smoke 3000 --portable exit 0、demo.cs 像素 PASS（1062 runs/4 桶）
+    体积余量仅 129.5 / 114 KB（6,500 KB 门禁），已逼近红线
+[7] Track B
+    十二审复核确认 CANCELLED：NotePad-LiteIDE-rs 只读保留，本轮 0 文件改动/0 构建/0 探索；
+    C++ 仓库 v1.4.3 为唯一演进主线
+[8] 未验证项（如实）
+    - 冷启动最高 149.6 ms、体积余量 114–129.5 KB 均擦线；下轮必须懒初始化/裁剪
+    - 真实外部 LLM Agent（Claude Code 等）未安装：活体接口由真实管道客户端 + --acp-attach 覆盖
+    - editor/open 的 activateWindow=true 受策略限制未放开验证（默认 false 且从不抢焦点）
+    - ASan 下未额外做活体接口 8 并发 × 长时间压力；IME 预编辑串不显示实时拼音预览

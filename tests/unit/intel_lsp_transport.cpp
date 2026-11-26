@@ -870,3 +870,99 @@ TEST_CASE("LspManager latches CircuitOpen across client rebuilds (LSP-R10-02)",
     fs::remove(file, removeError);
     fs::remove(CrashMarkerPath(), removeError);
 }
+
+// ===========================================================================
+// LSP-R12-01 / SR-30 / RAC-96: concurrent start / first-response / stop. Each
+// client owns its own Impl and only shares the ThreadPool, so this runs real
+// child processes whose `initialize` response may be decoded from pool threads
+// while another client resets its decoder. The v1.4.2 code reset the decoder
+// without decoderMutex and wrote a plain `initializeId` after ProcessRunner had
+// already spawned the read thread; this case fails (crash / never Ready) under
+// ASan/TSan for that ordering and passes with the atomic + mutex fix.
+// ===========================================================================
+TEST_CASE("concurrent LspClient start / first response / stop cycles are race free (LSP-R12-01)",
+          "[intel][lsp][transport][concurrency][r12]") {
+    constexpr int kClients = 4;
+    constexpr int kCycles = 2;
+    ThreadPool pool(8, "lsp-concurrent-start-test");
+    const LspServerConfig config = MakeMockConfig(MockArguments("[lsp-mock-child]"));
+    std::atomic<int> startFailures{0};
+    std::atomic<int> readyCount{0};
+    std::atomic<int> responseCount{0};
+
+    for (int cycle = 0; cycle < kCycles; ++cycle) {
+        std::vector<std::unique_ptr<LspClient>> clients;
+        clients.reserve(kClients);
+        for (int i = 0; i < kClients; ++i) clients.push_back(std::make_unique<LspClient>(pool));
+        startFailures.store(0);
+        readyCount.store(0);
+        responseCount.store(0);
+
+        // Phase A: all clients start on their own thread simultaneously; each
+        // must decode its initialize response (first response) and answer one
+        // request while the other handshakes are still racing.
+        std::vector<std::thread> starters;
+        starters.reserve(kClients);
+        for (int i = 0; i < kClients; ++i) {
+            LspClient* client = clients[static_cast<std::size_t>(i)].get();
+            starters.emplace_back([&, client]() {
+                std::string error;
+                if (!client->start(config, &error)) {
+                    startFailures.fetch_add(1);
+                    return;
+                }
+                if (!WaitUntil([client]() { return client->state() == LspServerState::Ready; },
+                               30000)) {
+                    return;
+                }
+                readyCount.fetch_add(1);
+                std::atomic<bool> got{false};
+                client->request("textDocument/documentSymbol", "{}",
+                                [&got](const std::string&, bool ok) { got.store(ok); });
+                if (WaitUntil([&got]() { return got.load(); }, 10000)) {
+                    responseCount.fetch_add(1);
+                }
+            });
+        }
+        for (std::thread& thread : starters) thread.join();
+        INFO("cycle " << cycle << " startFailures=" << startFailures.load()
+                      << " ready=" << readyCount.load()
+                      << " firstResponse=" << responseCount.load());
+        CHECK(startFailures.load() == 0);
+        CHECK(readyCount.load() == kClients);
+        CHECK(responseCount.load() == kClients);
+
+        // Phase B: all clients stop concurrently. stop() retires the generation
+        // and resets the decoder under decoderMutex while pool callbacks may
+        // still deliver output - the LSP-R12-01 race window.
+        std::vector<std::thread> stoppers;
+        stoppers.reserve(kClients);
+        for (const std::unique_ptr<LspClient>& client : clients) {
+            stoppers.emplace_back([client = client.get()]() { client->stop(); });
+        }
+        for (std::thread& thread : stoppers) thread.join();
+        for (const std::unique_ptr<LspClient>& client : clients) {
+            CHECK(client->state() == LspServerState::Stopped);
+            CHECK(client->crashCount() == 0);
+        }
+
+        // Phase C: start followed immediately by stop, without waiting for the
+        // handshake, on every client in parallel: the initialize response can
+        // still be in flight when the decoder is reset.
+        std::vector<std::thread> quickStoppers;
+        quickStoppers.reserve(kClients);
+        for (const std::unique_ptr<LspClient>& client : clients) {
+            quickStoppers.emplace_back([&, ptr = client.get()]() {
+                std::string error;
+                ptr->start(config, &error);
+                ptr->stop();
+            });
+        }
+        for (std::thread& thread : quickStoppers) thread.join();
+        for (const std::unique_ptr<LspClient>& client : clients) {
+            CHECK(client->state() == LspServerState::Stopped);
+            CHECK(client->crashCount() == 0);
+            CHECK_FALSE(client->circuitOpen());
+        }
+    }
+}

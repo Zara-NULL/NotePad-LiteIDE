@@ -199,7 +199,12 @@ struct LspClient::Impl {
     std::vector<Clock::time_point> crashTimes;
 
     std::atomic<int> nextId{1};
-    int initializeId = 0;
+    // LSP-R12-01 / SR-30 / RAC-96: the ProcessRunner read thread may deliver the
+    // `initialize` response as soon as it starts, so this id must be published
+    // with store() BEFORE the child is started and only read with load() from
+    // handleResponse(). A plain `int` written after start() was a write/read race
+    // (the reader could compare a stale 0 and drop the handshake response).
+    std::atomic<int> initializeId{0};
     mutable std::mutex pendingMutex;
     std::map<int, RawResponseCallback> pending;
 
@@ -392,7 +397,9 @@ struct LspClient::Impl {
             }
         }
         const bool ok = message.kind == lsp::MessageKind::Response;
-        if (message.id == initializeId) {
+        // LSP-R12-01: acquire-read of the id that start() stored before spawning
+        // the read thread; never touch the member non-atomically here.
+        if (message.id == initializeId.load(std::memory_order_acquire)) {
             const LspServerState current = state.load();
             if (current == LspServerState::Failed || current == LspServerState::Stopped ||
                 current == LspServerState::CircuitOpen) {
@@ -624,7 +631,13 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
     // left a window in which a late exit from the previous child passed the
     // generation check and was counted as a crash of this new session.
     const std::uint64_t generation = impl_->generations.begin();
-    impl_->decoder.reset();
+    {
+        // LSP-R12-01 / SR-30 / RAC-96: the decoder is shared with onOutput(),
+        // which ProcessRunner may call from pool threads. Reset it under the same
+        // decoderMutex so a late callback can never observe a torn FrameDecoder.
+        std::lock_guard<std::mutex> lock(impl_->decoderMutex);
+        impl_->decoder.reset();
+    }
     {
         // A fresh child process has no open documents: never replay the previous
         // session's didOpen bookkeeping into the new process.
@@ -658,6 +671,12 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
     // weak_ptr + the generation `begin()` allocated above instead of a raw
     // Impl*, so (a) destroying the client is never a use-after-free and (b) an
     // exit that arrives after a restart is classified as stale.
+    // LSP-R12-01 / SR-30 / RAC-96: allocate and publish the initialize request id
+    // BEFORE ProcessRunner::start() spawns the reader thread. The previous order
+    // wrote the plain int after start(), racing with handleResponse() on the
+    // thread pool (a stale/missing id dropped the handshake response).
+    const int initializeId = impl_->nextId.fetch_add(1);
+    impl_->initializeId.store(initializeId, std::memory_order_release);
     const std::weak_ptr<Impl> weakImpl = impl_;
     impl_->job = ProcessRunner::start(
         options,
@@ -687,8 +706,7 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
         return false;
     }
 
-    impl_->initializeId = impl_->nextId.fetch_add(1);
-    if (!impl_->send(lsp::makeRequest(impl_->initializeId, "initialize",
+    if (!impl_->send(lsp::makeRequest(initializeId, "initialize",
                                       makeInitializeParamsJson(config)))) {
         stop();
         if (error != nullptr) *error = "无法写入 LSP 进程 stdin";

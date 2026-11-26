@@ -2,6 +2,9 @@
 // Main window: lifecycle, custom Mica chrome, layout, painting and input route.
 #include "ui/MainWindow.hpp"
 
+#include "acp/LiveAgentBridge.hpp"
+#include "ui/LiveAgentHostWiring.hpp"
+
 #include "ui/AgentPanel.hpp"
 #include "ui/LspPanel.hpp"
 #include "ui/SettingsTab.hpp"
@@ -167,6 +170,9 @@ MainWindow::MainWindow(HINSTANCE instance, const app::CommandLineOptions& option
 }
 
 MainWindow::~MainWindow() {
+    // v1.4.3 (EXT-AGENT-01 / RAC-99): close the live-agent listener and delete the
+    // manifest before the window (and the UI thread) goes away.
+    stopLiveAgentBridge();
     if (hwnd_ != nullptr) {
         // R1.6 / UI-DEF-06: always release every timer the window may own.
         ::KillTimer(hwnd_, kTimerCaret);
@@ -402,7 +408,29 @@ void MainWindow::initializeSubsystems() {
             saveSettings();
             relayoutAndPaint();
         },
-        [this]() { openToolchainDialog(); }});
+        [this]() { openToolchainDialog(); },
+        // v1.4.3 (EXT-AGENT-01 / SR-32): toggling the external-agent switch takes
+        // effect immediately (onChanged already persisted settings.acp).
+        [this](bool enabled) {
+            if (enabled) {
+                startLiveAgentBridge();
+                if (!liveAgentBridgeRunning()) {
+                    setTransientMessage("外部 Agent 接口未启动：请先打开文件夹或检查信任状态");
+                }
+            } else {
+                stopLiveAgentBridge();
+                setTransientMessage("外部 Agent 接口已关闭");
+            }
+        },
+        // v1.4.3 (RAC-99): live connection info for the AI / ACP page.
+        [this]() -> std::string {
+            if (!liveAgentBridgeRunning()) {
+                return "未开启";
+            }
+            return "管道 " + liveAgentBridge_->PipeName() + " · PID " +
+                   std::to_string(::GetCurrentProcessId()) + " · 令牌 " +
+                   liveAgentBridge_->SessionTokenPrefix(8) + "…";
+        }});
     settingsTab_->setBuildDebugPreset(buildDebugPreset_);
     // ---- components --------------------------------------------------------
     tabBar_.initialize(&fonts_, &theme_, &icons_);
@@ -790,6 +818,11 @@ void MainWindow::initializeSubsystems() {
             openedSomething = true;
         }
     }
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / RAC-99): the opt-in live-agent interface starts
+    // only after session + command-line targets resolved the real workspace root,
+    // so the manifest advertises the folder the user actually opened. Disabled by
+    // default (fail-closed).
+    if (!options_.benchmarkMode) startLiveAgentBridge();
     if (skippedTargets > 0) {
         setTransientMessage("已忽略 " + std::to_string(skippedTargets) +
                             " 个无法识别的命令行路径（含空格请用引号包裹）");
@@ -1393,6 +1426,25 @@ void MainWindow::onImeStartComposition() {
         invalidateAll();
         return;
     }
+    // v1.4.3 (UI-R12-01 / RAC-96): when the quick-jump popup owns the keyboard the
+    // composition belongs to its filter field. Do NOT forward the composition to
+    // the editor (that used to jump the candidate window back to the document);
+    // anchor the IME window at the filter caret instead.
+    if (quickJump_.visible()) {
+        const RectF caret = quickJump_.filterCaretRect();
+        if (!caret.empty()) {
+            if (const HIMC context = ::ImmGetContext(hwnd_); context != nullptr) {
+                COMPOSITIONFORM form{};
+                form.dwStyle = CFS_POINT;
+                form.ptCurrentPos.x = static_cast<LONG>(std::lround(caret.left * scale()));
+                form.ptCurrentPos.y = static_cast<LONG>(std::lround(caret.top * scale()));
+                ::ImmSetCompositionWindow(context, &form);
+                ::ImmReleaseContext(hwnd_, context);
+            }
+        }
+        invalidateAll();
+        return;
+    }
     imeBridge_.onStartComposition();
     editor_.beginImeComposition();
     invalidateEditor();
@@ -1401,6 +1453,12 @@ void MainWindow::onImeStartComposition() {
 void MainWindow::onImeEndComposition() {
     if (agentPanel_ && agentPanel_->visible() && agentPanel_->focused() &&
         agentPanel_->onImeEndComposition()) {
+        invalidateAll();
+        return;
+    }
+    // v1.4.3 (UI-R12-01 / RAC-96): the popup consumed the composition start, so it
+    // must also consume the end; the editor never entered a composition state.
+    if (quickJump_.visible()) {
         invalidateAll();
         return;
     }
@@ -3007,6 +3065,13 @@ void MainWindow::applySettingsFromTab(const AppSettings& settings,
     updateStatusBar();
     // v1.2.0 T0.3 (4): the intelligence switches take effect immediately.
     applyIntelligenceToggles();
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / RAC-99): config.json edits or the settings
+    // page switch take effect without a restart (fail-closed when disabled).
+    if (services_->settings.acp.externalAgentApi) {
+        if (!liveAgentBridgeRunning()) startLiveAgentBridge();
+    } else if (liveAgentBridgeRunning()) {
+        stopLiveAgentBridge();
+    }
     relayoutAndPaint();
 }
 

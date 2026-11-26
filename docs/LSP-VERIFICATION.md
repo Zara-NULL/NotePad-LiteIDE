@@ -398,3 +398,15 @@ v1.4.1 的 `LspClient::start()` 先 `stopping.store(false)`，35 行之后才 `g
 - ASan 下 500 轮 stop/start 压测未单独跑（本包为纯逻辑单测，三配置 ASan 全量 `ctest` 由 T3.3 覆盖，
   结果 13/13 PASS、0 告警）。
 - 真实 clangd/pyright/gopls 仍未安装，真实长会话未验证（mock 端到端覆盖）。
+
+## 14 v1.4.3 十二次审查 LSP 复核（`LSP-R12-01` / `BR-104`）
+
+- `LspClient::start()` 中 `impl_->decoder.reset()` 现在在 `decoderMutex` 锁内执行，与读线程的
+  `onOutput`/`stop` 路径互斥；`Impl::initializeId` 改为 `std::atomic<int>`，且在
+  `ProcessRunner::start()` 启动读线程**之前** `store(release)` 写入，读线程只 `load(acquire)`，
+  不再存在"读线程启动后才写 id"的数据竞争。
+- 回归：`intel_lsp_transport [r12]` 用 4 个客户端并行拉起 16 次真实 mock LSP 子进程，覆盖并发
+  start → 等首个 initialize 响应 → 并发 stop，以及"start 后立即 stop 抢首响应"阶段；断言全部
+  `Stopped`、`crashCount == 0`、`circuitOpen == false`，无未定义行为。
+- 三配置 ASan 全量 `ctest`（14/14）0 告警。
+- 未覆盖：真实 clangd/pyright/gopls 未安装，真实长会话仍未验证（mock 端到端覆盖）。

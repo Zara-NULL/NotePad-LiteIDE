@@ -147,6 +147,9 @@ struct AcpSettings {
     bool allowTerminal = true;           // terminal/create allowed with workspace scope
     std::string permissionMode = "ask";  // global default for new sessions
     int maxSessionUpdates = 0;           // 0 -> security/Limits kAcpMaxSessionUpdates
+    // v1.4.3 (EXT-AGENT-01 / SR-32): opt-in live-agent Named Pipe interface.
+    // Fail-closed default: no pipe, no discovery manifest, no listener.
+    bool externalAgentApi = false;
 };
 
 struct AppSettings {

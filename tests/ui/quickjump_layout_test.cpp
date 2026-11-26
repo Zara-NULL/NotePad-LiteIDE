@@ -419,3 +419,32 @@ TEST_CASE("QuickJump filter matches Chinese label and detail", "[quickjump][ui-r
     REQUIRE(popup.handleKeyDown(VK_RETURN));
     CHECK(acceptedLabel == "保存文件");
 }
+
+TEST_CASE("QuickJump filter caret rectangle is inside the popup and clamps right",
+          "[quickjump][ui-r12-01]") {
+    // v1.4.3 (UI-R12-01 / RAC-96): the IME candidate window is anchored at this
+    // DIP rectangle. It must stay inside the filter field, and a long query may
+    // never push the anchor outside the popup (right clamp at bounds.right - 12).
+    const RectF window = RectF::FromXYWH(0.0f, 0.0f, 1000.0f, 800.0f);
+    QuickJumpPopup popup;
+    popup.show(QuickJumpPopup::Mode::WorkspaceSymbol,
+               std::vector<PopupItem>{MakeItem("alpha", "src/a.cpp"),
+                                      MakeItem("beta", "src/b.cpp")},
+               PointF{40.0f, 40.0f}, window);
+    REQUIRE(popup.visible());
+    const RectF shortCaret = popup.filterCaretRect();
+    CHECK_FALSE(shortCaret.empty());
+    CHECK(shortCaret.left > popup.bounds().left);
+    CHECK(shortCaret.left < popup.bounds().right);
+    CHECK(shortCaret.top > popup.bounds().top);
+    CHECK(shortCaret.top < popup.bounds().bottom);
+
+    for (int i = 0; i < 40; ++i) {
+        popup.handleChar(L'x');
+    }
+    const RectF longCaret = popup.filterCaretRect();
+    CHECK_FALSE(longCaret.empty());
+    CHECK(longCaret.left + longCaret.width() <= popup.bounds().right - 12.0f + 1.0f);
+    CHECK(longCaret.top >= shortCaret.top - 1.0f);
+    CHECK(longCaret.top <= shortCaret.top + 1.0f);
+}

@@ -1,0 +1,73 @@
+=== v1.4.3 packaged live-agent E2E (2026-11-26T15:13:48Z) ===
+[1] default-off (externalAgentApi=false): no manifest, attach fails cleanly
+    PASS: run/ has no live-agent manifest while disabled
+    PASS: attach without manifest exits 2 (expect 2), no dialog
+[2] enabled (externalAgentApi=true): manifest + direct pipe + --acp-attach
+    PASS: manifest created: _logs/live-e2e/userdata/run/live-agent.json
+{
+  "capabilities": [
+    "liveEditorOps",
+    "supportsBackgroundEdit",
+    "expectedRevisionGuard",
+    "singleStepUndo"
+  ],
+  "pid": 40336,
+  "pipeName": "\\\\.\\pipe\\NotePadLiteIDE-Agent-v1-40336",
+  "protocolVersion": 1,
+  "startedAt": "2026-11-26T15:13:54Z",
+  "token": "e5331d5b5950921460edc6feb1344662d2aafa4de63f286e8899e8656357f8f8",
+  "workspaceRoot": "D:\\DSh workspace\\NotePad-LiteIDE"
+}
+    manifest pid=40336 (manifest ACL:)
+_logs\live-e2e\userdata\run OWNER RIGHTS:(F)
+                            Mandatory Label\Low Mandatory Level:(I)(OI)(CI)(NW)
+
+已成功处理 1 个文件; 处理 0 个文件时失败
+    -- direct Named Pipe sequence --
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-40336
+[step] initialize OK (pid=40336)
+[step] ide/status OK (foreground=1, minimized=0, tabs=0)
+[step] editor/open OK (revision=1)
+[step] editor/read OK (24 bytes)
+[step] editor/applyEdits OK (newRevision=2, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] editor/close OK
+[step] workspace escape rejected (-32001) OK
+mock_live_agent_client E2E OK
+    direct_exit=0
+    file after direct edit: live-agent-e2e-original||// live-agent e2e|
+    -- --acp-attach child-process sequence --
+[info] using --acp-attach child bridge
+[step] initialize OK (pid=40336)
+[step] ide/status OK (foreground=1, minimized=0, tabs=0)
+[step] editor/open OK (revision=1)
+[step] editor/read OK (43 bytes)
+[step] editor/applyEdits OK (newRevision=2, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] editor/close OK
+[step] workspace escape rejected (-32001) OK
+[step] --acp-attach child exited cleanly (0)
+mock_live_agent_client E2E OK
+    attach_exit=0
+    file after attach edit: live-agent-e2e-original||// live-agent e2e||// live-agent e2e|
+[3] background edit (window minimised) still completes:
+minimized=2558510
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-40336
+[step] initialize OK (pid=40336)
+[step] ide/status OK (foreground=0, minimized=1, tabs=0)
+[step] editor/open OK (revision=1)
+[step] editor/read OK (62 bytes)
+[step] editor/applyEdits OK (newRevision=2, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] editor/close OK
+[step] workspace escape rejected (-32001) OK
+mock_live_agent_client E2E OK
+    background_direct_exit=0
+[4] clean exit: manifest removed
+    PASS: run/ cleaned after clean exit
+[5] packaged exe network imports
+    network_dll_hits=0
+=== live-agent E2E finished ===

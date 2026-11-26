@@ -442,6 +442,59 @@ TEST_CASE("Legacy /LIBPATH and mixed-case /link migrate once into libraryDirs",
     CHECK(std::count(active->libraryDirs.begin(), active->libraryDirs.end(), "C:\\lib") == 1);
 }
 
+TEST_CASE("MSVC linker switches win over the generic /I and /D prefixes (BUILD-R12-01)",
+          "[core][settings][preset][migration][linkflags][r12]") {
+    const fs::path directory = MakeTempDirectory("linkflags-r12");
+    const AppPaths paths = PathsFor(directory);
+    ConfigStore config(paths);
+    AppSettings settings = AppSettings::FromConfig(config);
+
+    // RAC-94 / BR-103: the v1.4.2 generic `/I` and `/D` prefix rules tore these
+    // five apart (includeDirs = MPLIB:out.lib / NCREMENTAL:NO, defines =
+    // EFAULTLIB:... / YNAMICBASE / debug), so they never reached the linker and
+    // Debug builds received bogus compiler inputs.
+    settings.applyLegacyCustomFlags(
+        "/IMPLIB:out.lib /INCREMENTAL:NO /DEFAULTLIB:user32.lib /DYNAMICBASE /debug");
+    const BuildPreset* active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK(Contains(active->extraLinkFlags, "/IMPLIB:out.lib"));
+    CHECK(Contains(active->extraLinkFlags, "/INCREMENTAL:NO"));
+    CHECK(Contains(active->extraLinkFlags, "/DEFAULTLIB:user32.lib"));
+    CHECK(Contains(active->extraLinkFlags, "/DYNAMICBASE"));
+    CHECK(Contains(active->extraLinkFlags, "/debug"));  // original casing preserved
+    CHECK(active->extraLinkFlags.size() == 5);
+    CHECK(active->includeDirs.empty());
+    CHECK(active->defines.empty());
+    CHECK(active->extraCompileFlags.empty());
+
+    // Case-insensitive linker switches and the /DEBUG: variants, plus `/NXCOMPAT`
+    // and `/DLL` which the generic prefixes would also have swallowed.
+    settings.applyLegacyCustomFlags(
+        "/implib:second.lib /Incremental:NO /DefaultLib:kernel32.lib /dynamicbase:NO "
+        "/Debug /DEBUG:FULL /DEBUG:FASTLINK /NXCOMPAT /DLL");
+    active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    for (const char* flag : {"/implib:second.lib", "/Incremental:NO", "/DefaultLib:kernel32.lib",
+                             "/dynamicbase:NO", "/Debug", "/DEBUG:FULL", "/DEBUG:FASTLINK",
+                             "/NXCOMPAT", "/DLL"}) {
+        CHECK(Contains(active->extraLinkFlags, flag));
+    }
+    CHECK(active->includeDirs.empty());
+    CHECK(active->defines.empty());
+    CHECK(active->extraCompileFlags.empty());
+
+    // The generic single-letter rules still handle real compiler flags, and
+    // /LIBPATH: keeps its dedicated libraryDirs branch (BUILD-R11-01).
+    settings.applyLegacyCustomFlags("/Iextra /DEXTRA=1 /LIBPATH:C:\\sdk\\lib");
+    active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK(Contains(active->includeDirs, "extra"));
+    CHECK(Contains(active->defines, "EXTRA=1"));
+    CHECK(Contains(active->libraryDirs, "C:\\sdk\\lib"));
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/Iextra"));
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/DEXTRA=1"));
+}
+
 TEST_CASE("Quote-aware flag tokenizer keeps quoted paths intact",
           "[core][settings][preset][splitflags][v140]") {
     const std::vector<std::string> tokens =

@@ -36,7 +36,14 @@ class ImageAssets;
 
 class SettingsTab {
 public:
-    enum class Page : int { Appearance = 0, Editor = 1, Intelligence = 2, Toolchain = 3 };
+    enum class Page : int {
+        Appearance = 0,
+        Editor = 1,
+        Intelligence = 2,
+        Toolchain = 3,
+        // v1.4.3 (EXT-AGENT-01 / SR-32): external-Agent live interface page.
+        Acp = 4
+    };
 
     struct Delegate {
         // Called for every control change: apply + atomically persist.
@@ -60,6 +67,14 @@ public:
         std::function<void(const std::string& presetId)> onActivePresetChanged;
         // v1.4.0 (BR-74): "管理构建预设…" asks the host to open ToolchainDialog.
         std::function<void()> onRequestToolchainDialog;
+        // v1.4.3 (EXT-AGENT-01 / SR-32 / BR-107): the user toggled the
+        // externalAgentApi switch. onChanged already persists the setting; the
+        // host uses this callback to start/stop the LiveAgentBridge immediately.
+        std::function<void(bool enabled)> onExternalAgentApiChanged;
+        // Optional live connection-info provider (pipeName/PID/token prefix).
+        // When empty the AI / ACP page reads LiveAgentBridge::CurrentStatus()
+        // directly, so no extra MainWindow wiring is required.
+        std::function<std::string()> acpConnectionInfoProvider;
     };
 
     void initialize(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -134,6 +149,10 @@ private:
     void drawEditor(D2DContext& context, const RectF& content);
     void drawIntelligence(D2DContext& context, const RectF& content);
     void drawToolchain(D2DContext& context, const RectF& content);
+    // v1.4.3 (EXT-AGENT-01): "AI / ACP" page - externalAgentApi switch,
+    // owner-only notice and "查看实时连接信息" details.
+    void drawAcp(D2DContext& context, const RectF& content);
+    std::vector<std::string> acpConnectionInfoLines() const;
     bool rowVisible(std::wstring_view label) const;
     // Chrome controls live outside the scroll viewport.
     void addChromeHit(const RectF& rect, int action);
@@ -183,13 +202,15 @@ private:
     float maxScroll_ = 0.0f;
     float contentHeight_ = 0.0f;  // of the currently painted page
     float contentBottom_ = 0.0f;  // transient row accumulator during paint
-    float pageHeights_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float pageHeights_[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     PointF hoverPoint_{-1.0f, -1.0f};
     int hoverAction_ = 0;
     int pressedAction_ = 0;
     int focusAction_ = 0;
     bool draggingSlider_ = false;
     bool buildDebugPreset_ = true;
+    // v1.4.3 (EXT-AGENT-01): "查看实时连接信息" details are expanded.
+    bool acpInfoVisible_ = false;
     std::vector<Hit> hits_;
     UiWidgetKit kit_;
     RectF area_{};

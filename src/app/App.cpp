@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -20,11 +21,13 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "acp/AcpProtocol.hpp"
 #include "acp/AcpServer.hpp"
 #include "acp/AcpWorkspace.hpp"
+#include "acp/LiveAgentBridge.hpp"
 #include "app/CommandLine.hpp"
 #include "app/SingleInstance.hpp"
 #include "core/ConfigStore.hpp"
@@ -607,6 +610,245 @@ int RunAcpServerMode(const std::filesystem::path& exeDir,
     return npide::acp::runAcpServer(serverOptions);
 }
 
+// ---------------------------------------------------------------- ACP attach
+// v1.4.3 (EXT-AGENT-01 / SR-32 / BR-107 / RAC-99): `--acp-attach [--pid N]`.
+//
+// A headless, window-less stdio bridge: any external stdio ACP/MCP agent can
+// spawn `NotePadLiteIDE.exe --acp-attach` and speak NDJSON on its stdin/stdout
+// exactly as it would with a child agent; the bytes are forwarded verbatim to
+// the *running* desktop instance through the owner-only Named Pipe discovered in
+// `<userdata>/run/live-agent.json` (or live-agent-<pid>.json for --pid).
+// The manifest is validated (PID alive, 256-bit token length, pipe namespace)
+// before any byte flows. When the main window disappears the bridge exits 0.
+
+bool AttachWriteAll(HANDLE target, const char* data, std::size_t size) {
+    std::size_t written = 0;
+    while (written < size) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size - written, 1u << 20));
+        DWORD transferred = 0;
+        if (::WriteFile(target, data + written, chunk, &transferred, nullptr) == FALSE) {
+            return false;
+        }
+        if (transferred == 0) return false;
+        written += transferred;
+    }
+    return true;
+}
+
+// Overlapped helpers so the main thread can CancelIoEx() the pipe when stdin
+// reaches EOF (the external agent is done) without joining a blocked read.
+bool AttachPipeRead(HANDLE pipe, HANDLE event, char* buffer, DWORD capacity,
+                    DWORD* readBytes) {
+    if (readBytes != nullptr) *readBytes = 0;
+    ::ResetEvent(event);
+    OVERLAPPED overlapped{};
+    overlapped.hEvent = event;
+    DWORD bytes = 0;
+    const BOOL ok = ::ReadFile(pipe, buffer, capacity, &bytes, &overlapped);
+    if (ok == FALSE) {
+        if (::GetLastError() != ERROR_IO_PENDING) return false;
+        if (::WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) return false;
+        if (::GetOverlappedResult(pipe, &overlapped, &bytes, FALSE) == FALSE) return false;
+    }
+    if (readBytes != nullptr) *readBytes = bytes;
+    return true;
+}
+
+bool AttachPipeWriteAll(HANDLE pipe, HANDLE event, const char* data, std::size_t size) {
+    std::size_t written = 0;
+    while (written < size) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size - written, 1u << 20));
+        ::ResetEvent(event);
+        OVERLAPPED overlapped{};
+        overlapped.hEvent = event;
+        DWORD transferred = 0;
+        const BOOL ok = ::WriteFile(pipe, data + written, chunk, &transferred, &overlapped);
+        if (ok == FALSE) {
+            if (::GetLastError() != ERROR_IO_PENDING) return false;
+            if (::WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) return false;
+            if (::GetOverlappedResult(pipe, &overlapped, &transferred, FALSE) == FALSE) {
+                return false;
+            }
+        }
+        if (transferred == 0) return false;
+        written += transferred;
+    }
+    return true;
+}
+
+int RunAcpAttachMode(const std::filesystem::path& exeDir,
+                     const npide::app::CommandLineOptions& options) {
+    SetAcpBinaryStdio();
+    // ---- discovery manifest ----------------------------------------------
+    std::string fallbackReason;
+    const npide::AppPaths paths =
+        npide::AppPaths::resolveWithFallback(exeDir, &fallbackReason, options.portable);
+    const std::filesystem::path runDir = paths.baseDir / L"run";
+    std::filesystem::path manifestPath = runDir / L"live-agent.json";
+    if (options.acpAttachPid > 0) {
+        manifestPath = runDir / (L"live-agent-" + std::to_wstring(options.acpAttachPid) + L".json");
+    }
+    std::string manifestError;
+    const std::optional<npide::acp::LiveAgentManifest> manifest =
+        npide::acp::LiveAgentBridge::ReadManifestFile(manifestPath, &manifestError);
+    if (!manifest.has_value()) {
+        ReportAcpError("--acp-attach 无法读取活体连接清单: " +
+                       (manifestError.empty() ? npide::path::PathToUtf8(manifestPath)
+                                              : manifestError));
+        ReportAcpError("请在「设置 → AI / ACP」启用外部 Agent 接口后重试。");
+        return 2;
+    }
+    if (options.acpAttachPid > 0 &&
+        manifest->pid != static_cast<std::uint32_t>(options.acpAttachPid)) {
+        ReportAcpError("--acp-attach 清单 PID 与 --pid 不一致");
+        return 2;
+    }
+    if (manifest->pid == 0 || !npide::acp::LiveAgentBridge::IsProcessAlive(manifest->pid)) {
+        ReportAcpError("--acp-attach 目标 IDE 进程已退出（活体连接清单已陈旧）");
+        return 2;
+    }
+    if (manifest->token.size() != npide::acp::kLiveAgentTokenHexChars) {
+        ReportAcpError("--acp-attach 清单会话令牌长度非法");
+        return 2;
+    }
+    for (const char ch : manifest->token) {
+        if (std::isxdigit(static_cast<unsigned char>(ch)) == 0) {
+            ReportAcpError("--acp-attach 清单会话令牌格式非法");
+            return 2;
+        }
+    }
+    if (manifest->pipeName.compare(0, 9, "\\\\.\\pipe\\") != 0) {
+        ReportAcpError("--acp-attach 清单管道名不在 \\\\.\\pipe\\ 命名空间");
+        return 2;
+    }
+    const std::wstring pipeName = npide::Utf8ToWide(manifest->pipeName);
+    if (pipeName.empty()) {
+        ReportAcpError("--acp-attach 清单管道名无法解码");
+        return 2;
+    }
+    // ---- connect to the live instance ------------------------------------
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        pipe = ::CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE && pipe != nullptr) break;
+        const DWORD error = ::GetLastError();
+        if (error == ERROR_PIPE_BUSY) {
+            ::WaitNamedPipeW(pipeName.c_str(), 50);
+        } else {
+            ::Sleep(20);
+        }
+    }
+    if (pipe == INVALID_HANDLE_VALUE || pipe == nullptr) {
+        ReportAcpError("--acp-attach 无法连接活体 IDE 命名管道");
+        return 2;
+    }
+    // ---- bidirectional NDJSON pump ---------------------------------------
+    HANDLE readEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE writeEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (readEvent == nullptr || writeEvent == nullptr) {
+        if (readEvent != nullptr) ::CloseHandle(readEvent);
+        if (writeEvent != nullptr) ::CloseHandle(writeEvent);
+        ::CloseHandle(pipe);
+        ReportAcpError("--acp-attach 无法创建 I/O 事件");
+        return 1;
+    }
+    std::atomic<bool> stopRequested{false};
+    std::atomic<bool> writerExited{false};
+    std::mutex waitMutex;
+    std::condition_variable waitCv;
+    bool finished = false;
+    int exitCode = 0;
+    const auto finish = [&](int code) {
+        {
+            std::lock_guard<std::mutex> lock(waitMutex);
+            if (!finished) {
+                finished = true;
+                exitCode = code;
+            }
+        }
+        waitCv.notify_all();
+    };
+    std::thread writer([&]() {
+        int code = 0;
+        HANDLE input = ::GetStdHandle(STD_INPUT_HANDLE);
+        std::vector<char> buffer(16u * 1024u);
+        if (input == nullptr || input == INVALID_HANDLE_VALUE) {
+            code = 1;
+        } else {
+            for (;;) {
+                DWORD read = 0;
+                if (::ReadFile(input, buffer.data(), static_cast<DWORD>(buffer.size()), &read,
+                               nullptr) == FALSE) {
+                    const DWORD readError = ::GetLastError();
+                    // The external agent closed its stdin: that is the documented
+                    // clean end of an --acp-attach bridge (anonymous-pipe reads
+                    // report ERROR_BROKEN_PIPE rather than a zero-byte read).
+                    if (readError == ERROR_BROKEN_PIPE || readError == ERROR_HANDLE_EOF ||
+                        readError == ERROR_PIPE_NOT_CONNECTED) {
+                        break;
+                    }
+                    code = 1;
+                    break;
+                }
+                if (read == 0) break;  // stdin EOF -> the external agent is done
+                if (!AttachPipeWriteAll(pipe, writeEvent, buffer.data(), read)) {
+                    code = stopRequested.load() ? 0 : 1;
+                    break;
+                }
+            }
+        }
+        writerExited.store(true);
+        finish(code);
+    });
+    std::thread reader([&]() {
+        int code = 0;
+        HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
+        std::vector<char> buffer(16u * 1024u);
+        for (;;) {
+            DWORD read = 0;
+            if (!AttachPipeRead(pipe, readEvent, buffer.data(),
+                                static_cast<DWORD>(buffer.size()), &read)) {
+                // Cancelled by our own stdin EOF or broken because the main
+                // window exited: both are a clean end of the bridge.
+                break;
+            }
+            if (read == 0) break;
+            if (output == nullptr || output == INVALID_HANDLE_VALUE ||
+                !AttachWriteAll(output, buffer.data(), read)) {
+                code = 1;
+                break;
+            }
+        }
+        finish(code);
+    });
+    {
+        std::unique_lock<std::mutex> lock(waitMutex);
+        waitCv.wait(lock, [&]() { return finished; });
+    }
+    stopRequested.store(true);
+    ::CancelIoEx(pipe, nullptr);
+    if (writer.joinable()) {
+        if (writerExited.load()) {
+            writer.join();
+        } else {
+            // The main window vanished while stdin is still open: no way to
+            // interrupt a blocking console read, so let the process exit take
+            // the (already idle) thread down with it.
+            writer.detach();
+        }
+    }
+    if (reader.joinable()) reader.join();
+    ::CloseHandle(readEvent);
+    ::CloseHandle(writeEvent);
+    ::CloseHandle(pipe);
+    HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output != nullptr && output != INVALID_HANDLE_VALUE) {
+        (void)::FlushFileBuffers(output);
+    }
+    return exitCode;
+}
+
 }  // namespace
 
 void PrintSelfTestJson(const std::string& line) {
@@ -733,6 +975,13 @@ int App::run(HINSTANCE instance, const CommandLineOptions& options, int showComm
     // function only returns when the NDJSON stdin stream reached EOF.
     if (options.acpServer) {
         return RunAcpServerMode(exeDir, options);
+    }
+
+    // v1.4.3 (EXT-AGENT-01 / SR-32 / BR-107 / RAC-99): transparent stdio
+    // bridge to the *running* GUI instance. Also taken before SingleInstance
+    // and the window; never shows a MessageBox and exits 0 on main-window exit.
+    if (options.acpAttach) {
+        return RunAcpAttachMode(exeDir, options);
     }
 
     if (options.selfTestSingleInstance) {

@@ -73,8 +73,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         npide::app::CommandLine::parse(argc, arguments.data());
     ::LocalFree(argv);
     if (!options.error.empty()) {
-        if (acpServerRequested || options.acpServer) {
-            // Headless ACP mode: no GUI dialog is ever allowed.
+        if (acpServerRequested || options.acpServer || options.acpAttach) {
+            // Headless ACP / live-agent attach mode: no GUI dialog is ever allowed.
             PrintErrorToStderr(options.error);
             return 2;
         }
