@@ -636,6 +636,12 @@ void TextDocument::applyEdits(const std::vector<TextEdit>& edits, bool recordUnd
     Size minOffset = bufferLength;
     Size maxEnd = 0;
     Size lastOffset = bufferLength;
+    // v1.4.4 (LIVE-R13-09 / SR-35): `minOffset == bufferLength` is NOT proof that
+    // every edit was dropped - a pure append at end-of-document (or the very first
+    // write into an empty buffer) has offset == bufferLength too. The old early
+    // return skipped markModified()/notifyChange(), so an EOF-only insert never
+    // reached the UI/LSP listeners. Track whether anything was actually replaced.
+    bool appliedAny = false;
     for (const TextEdit& edit : pending) {
         // Reject overlapping edits instead of corrupting the buffer.
         if (edit.offset + edit.length > lastOffset) continue;
@@ -643,6 +649,7 @@ void TextDocument::applyEdits(const std::vector<TextEdit>& edits, bool recordUnd
         state.buffer.replace(edit.offset, edit.length, edit.text);
         minOffset = std::min(minOffset, edit.offset);
         maxEnd = std::max(maxEnd, edit.offset + edit.text.size());
+        appliedAny = true;
     }
 
     if (ownGroup) {
@@ -650,7 +657,7 @@ void TextDocument::applyEdits(const std::vector<TextEdit>& edits, bool recordUnd
         if (suppressUndo) state.buffer.setUndoEnabled(true);
     }
 
-    if (minOffset == bufferLength) return;  // every edit was dropped as invalid
+    if (!appliedAny) return;  // every edit was dropped as invalid
 
     state.dropSnapshot();
     state.markModified();
@@ -866,6 +873,29 @@ bool TextDocument::saveAs(const std::filesystem::path& newPath, std::string* err
     options.preserveTimestamps = false;
     std::error_code existsError;
     const bool targetExisted = std::filesystem::exists(newPath, existsError) && !existsError;
+    // v1.4.4 (LIVE-R13-01 / BR-108): the live-agent interface may save a brand-new
+    // file into a brand-new sub-directory of the trusted workspace (e.g.
+    // `agent-probe/sub/new.md`). Create the missing parents recursively and
+    // idempotently BEFORE the atomic write; a failure is reported through `error`
+    // and leaves the document state untouched, exactly like a failed write. The
+    // destination path has already passed PathSanitizer above and the caller (the
+    // GUI host) has already canonicalised it below the trusted workspace root, so
+    // this cannot be used to escape the workspace.
+    const std::filesystem::path parent = newPath.parent_path();
+    if (!parent.empty()) {
+        std::error_code parentError;
+        const bool parentExists = std::filesystem::exists(parent, parentError) && !parentError;
+        if (!parentExists) {
+            std::error_code createError;
+            std::filesystem::create_directories(parent, createError);
+            if (createError) {
+                if (error != nullptr) {
+                    *error = "cannot create parent directory: " + createError.message();
+                }
+                return false;
+            }
+        }
+    }
     std::string writeError;
     if (!atomicWriteFile(newPath, bytes, options, &writeError)) {
         // Failure must not change document state (SV-10).

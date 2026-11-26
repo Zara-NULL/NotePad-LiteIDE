@@ -77,6 +77,8 @@ constexpr UINT_PTR kTimerAnim = 9;
 constexpr UINT_PTR kTimerStatusPulse = 10;
 // v1.4.0 (RAC-61): one-shot screenshot aid that folds a line after analysis.
 constexpr UINT_PTR kTimerFoldShot = 14;
+// v1.4.4 (LIVE-R13-12 / SR-35): dedicated 8 s live-agent "Ctrl+Z" hint timer.
+constexpr UINT_PTR kTimerAgentHint = 15;
 
 constexpr float kTitleBarHeight = 40.0f;
 constexpr float kMenuBarHeight = 28.0f;
@@ -189,12 +191,14 @@ MainWindow::~MainWindow() {
         ::KillTimer(hwnd_, kTimerIndexUpdate);
         ::KillTimer(hwnd_, kTimerSemanticTokens);
         ::KillTimer(hwnd_, kTimerFoldShot);
+        ::KillTimer(hwnd_, kTimerAgentHint);
         caretTimer_ = 0;
         draftTimer_ = 0;
         externalTimer_ = 0;
         breadcrumbTimer_ = 0;
         smokeTimer_ = 0;
         messageTimer_ = 0;
+        agentHintTimer_ = 0;
         idleTrimTimer_ = 0;
         benchmarkTimer_ = 0;
         symbolTimer_ = 0;
@@ -979,6 +983,11 @@ void MainWindow::initializeSubsystems() {
 }
 
 void MainWindow::shutdown() {
+    // v1.4.4 (LIVE-R13-08 / SR-35): stop the live-agent listener *before* the
+    // tabs_/editor_ teardown below so no posted host task can touch documents
+    // that are being destroyed. Idempotent; ~MainWindow() keeps the defensive
+    // second call for early-exit paths that never reach shutdown().
+    stopLiveAgentBridge();
     if (hwnd_ != nullptr) {
         ::KillTimer(hwnd_, kTimerCaret);
         ::KillTimer(hwnd_, kTimerDraft);
@@ -994,6 +1003,7 @@ void MainWindow::shutdown() {
         ::KillTimer(hwnd_, kTimerIndexUpdate);
         ::KillTimer(hwnd_, kTimerSemanticTokens);
         ::KillTimer(hwnd_, kTimerFoldShot);
+        ::KillTimer(hwnd_, kTimerAgentHint);
         symbolTimer_ = 0;
         indexTimer_ = 0;
         semanticTimer_ = 0;
@@ -1330,6 +1340,20 @@ void MainWindow::onTimer(UINT_PTR timerId) {
         case kTimerMessage:
             ::KillTimer(hwnd_, kTimerMessage);
             messageTimer_ = 0;
+            // v1.4.4 (LIVE-R13-12 / SR-35): expiring an ordinary (4 s) transient
+            // must not wipe the longer-lived live-agent edit hint.
+            if (!AgentStatusHintActive(agentStatusHintExpiresTick_, ::GetTickCount64())) {
+                statusBar_.setTransientMessage({});
+            }
+            invalidateAll();
+            break;
+        case kTimerAgentHint:
+            // v1.4.4 (LIVE-R13-12 / SR-35): the 8 s window elapsed; release the
+            // status line back to the ordinary transient messages.
+            ::KillTimer(hwnd_, kTimerAgentHint);
+            agentHintTimer_ = 0;
+            agentStatusHintExpiresTick_ = 0;
+            agentStatusHint_.clear();
             statusBar_.setTransientMessage({});
             invalidateAll();
             break;
@@ -1395,15 +1419,71 @@ void MainWindow::onQueuedTasks() {
 
 void MainWindow::queueUiTask(std::function<void()> task) {
     if (!task) return;
+    bool runInline = false;
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
-        if (pendingTasks_.size() > 512) pendingTasks_.erase(pendingTasks_.begin());
-        pendingTasks_.push_back(std::move(task));
+        if (ShouldInlineUiTask(pendingTasks_.size())) {
+            // v1.4.4 (LIVE-R13-12): the v1.4.3 code silently erased the oldest
+            // task once the queue passed 512 entries, which dropped live-agent
+            // host tasks and stalled the JSON-RPC request for the full 30 s
+            // timeout. Never evict: at the cap the producer runs this task
+            // synchronously *outside* the lock so onQueuedTasks()/flushUiTasks()
+            // can keep draining without deadlocking on taskMutex_.
+            runInline = true;
+        } else {
+            pendingTasks_.push_back(std::move(task));
+        }
+    }
+    if (runInline) {
+        if (!quitting_) task();
+        return;
     }
     if (hwnd_ != nullptr) ::PostMessageW(hwnd_, kMessageQueuedTasks, 0, 0);
 }
 
 void MainWindow::flushUiTasks() { onQueuedTasks(); }
+
+// v1.4.4 (LIVE-R13-08 / SR-35): openFolder() must rebind the live-agent pipe and
+// run/live-agent.json manifest to the *new* workspace root. Calling
+// startLiveAgentBridge() alone early-returns while the old listener is still
+// running, leaving the bridge bound to the previous folder, so force a
+// stop->start cycle. The opt-in switch and the "no workspace => no listener"
+// rule are both preserved; when the interface is disabled we only stop.
+void MainWindow::restartLiveAgentBridgeForWorkspace() {
+    stopLiveAgentBridge();
+    if (services_ == nullptr) return;
+    if (!services_->settings.acp.externalAgentApi) return;
+    if (workspaceRoot_.empty()) return;
+    startLiveAgentBridge();
+}
+
+// ---------------------------------------------------------------- test hooks
+
+// v1.4.4 (LIVE-R13-08 / LIVE-R13-12) HWND-free regression hooks used by
+// tests/ui/ui_lifecycle_queue_test.cpp. They drive the production queue and
+// status-hint paths instead of re-implementing the policy in the test.
+std::size_t MainWindow::UiTaskQueueSelfTest(std::size_t count) {
+    std::size_t ran = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        queueUiTask([&ran]() { ++ran; });
+    }
+    flushUiTasks();
+    return ran;
+}
+
+bool MainWindow::AgentHintSurvivesStatusUpdateForTest(const std::string& message) {
+    setAgentStatusHint(std::string(message));
+    const bool hintShown = statusBar_.transientMessage() == message;
+    // The save/close path re-renders the whole status state (LIVE-R13-12: the
+    // hint used to vanish at this point).
+    updateStatusBar();
+    const bool survivedStatusUpdate = statusBar_.transientMessage() == message;
+    // ... and then posts its own "已保存" transient message.
+    setTransientMessage("已保存");
+    const bool survivedTransient = statusBar_.transientMessage() == message;
+    setAgentStatusHint({});
+    return hintShown && survivedStatusUpdate && survivedTransient;
+}
 
 void MainWindow::onImeStartComposition() {
     // v1.4.1 (AGENT-R10-02 / SR-26): while the ACP agent dock owns the keyboard
@@ -2903,9 +2983,40 @@ void MainWindow::restoreWindowPlacement() {
 }
 
 void MainWindow::setTransientMessage(std::string message) {
+    // v1.4.4 (LIVE-R13-12 / SR-35): an active live-agent edit hint owns the
+    // status line for its 8 s lifetime. The save/close path that follows
+    // applyEdits() posts "已保存" here and used to erase the "Ctrl+Z" instruction
+    // before the user could read it.
+    if (!TransientMessageMayOverride(agentStatusHintExpiresTick_, ::GetTickCount64())) {
+        return;
+    }
     statusBar_.setTransientMessage(std::move(message));
     if (messageTimer_ != 0) ::KillTimer(hwnd_, kTimerMessage);
     messageTimer_ = ::SetTimer(hwnd_, kTimerMessage, 4000, nullptr);
+    invalidateAll();
+}
+
+void MainWindow::setAgentStatusHint(std::string message) {
+    // v1.4.4 (LIVE-R13-12 / SR-35): dedicated 8 s hint slot for "外部 Agent 已编辑
+    // …（可 Ctrl+Z 单步撤销）". It is independent of the 4 s ordinary transient so
+    // updateStatusBar()/save/close cannot clear it early, and it always picks the
+    // most recent agent edit. An empty message clears the slot immediately.
+    if (agentHintTimer_ != 0 && hwnd_ != nullptr) {
+        ::KillTimer(hwnd_, kTimerAgentHint);
+    }
+    agentHintTimer_ = 0;
+    agentStatusHint_ = std::move(message);
+    if (agentStatusHint_.empty()) {
+        agentStatusHintExpiresTick_ = 0;
+        statusBar_.setTransientMessage({});
+        invalidateAll();
+        return;
+    }
+    agentStatusHintExpiresTick_ = ::GetTickCount64() + kAgentStatusHintLifetimeMs;
+    statusBar_.setTransientMessage(agentStatusHint_);
+    if (hwnd_ != nullptr) {
+        agentHintTimer_ = ::SetTimer(hwnd_, kTimerAgentHint, kAgentStatusHintLifetimeMs, nullptr);
+    }
     invalidateAll();
 }
 

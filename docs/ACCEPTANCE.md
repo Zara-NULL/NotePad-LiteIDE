@@ -1,29 +1,30 @@
 # NotePad-LiteIDE 验收记录
 
-文档编号：`ACC-NPIDE-001` · 版本：`v1.4.3`（十二次审查：ACP env 隔离、MSVC 链接参数迁移、LSP 原子同步、TOML 引号表头、Agent 面板细节、QuickJump IME 守卫、发行洁净；新增 EXT-AGENT-01 外部 Agent 前后台活体接口；Track B 正式 CANCELLED） · 实测日期：2026-11-26
+文档编号：`ACC-NPIDE-001` · 版本：`v1.4.4`（十三次审查：活体接口 12 项收敛——列偏移/文末哨兵、自动打开与新建文件、openTabs 对象契约、栈 UAF、WorkspaceTrust/权限模式、非模态无抢焦点、管道 D:P DACL、生命期、DoS/EOF、令牌/队列） · 实测日期：2026-11-27
 基线文档：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
-整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）
+整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）· `...-012`（十三次）
 
 宿主机：Windows 11 `10.0.26200` / AMD Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / VS 2026 MSVC 14.51 / Windows SDK 10.0.26100
 
-> 数据来源：`docs/evidence/v143_*.log` 全量回归、`docs/BENCHMARK.md`、`docs/CORE-PERF.md`、`docs/BUILD-PERF.md`、
+> 数据来源：`docs/evidence/v144_*.log` 全量回归、`docs/BENCHMARK.md`、`docs/CORE-PERF.md`、`docs/BUILD-PERF.md`、
 > `docs/LSP-VERIFICATION.md`、`docs/SEC-CODE-AUDIT.md` 与真实 `ctest` / 截图矩阵日志。
 
-## 0 结论摘要（v1.4.3）
+## 0 结论摘要（v1.4.4）
 
 | 维度 | 结论 |
 |---|---|
-| ACP 环境变量跨程序泄漏（P1） | 改路径/粘贴/IME/浏览/下拉切换任一入口即清 `selectedProfile`；`Launch()` 双因子校验（索引有效 + `EqualI(program)`）+ `(program,argumentsText)` 精确匹配 savedProfiles，A Profile 的 env 不再带到 B 程序（RAC-93 端到端断言 env 变量数=0） |
-| MSVC 链接参数迁移（P1） | `/IMPLIB:`/`/INCREMENTAL`/`/DEFAULTLIB:`/`/DYNAMICBASE`/小写 `/debug` 等完整开关前置于通用 `/I`、`/D` 分支，100% 进 `extraLinkFlags`；`/LIBPATH:` 仍归 `libraryDirs`（RAC-94） |
-| 核心竞态/边界（P2） | `LspClient::decoder.reset()` 入 `decoderMutex`；`initializeId` 改原子并在读线程启动前写入；TOML 表头改引号感知状态机（`["a.b"]`/`[["a.b"]]` 正确，`["a","b"]`/`["]` 拒绝）—— RAC-95/96 |
-| Agent 面板细节（P2） | `FailLaunch` 退出码/stderr 首因只出现 1 次；失焦长路径框首击光标 scroll=0、与已聚焦点击 ±1px（RAC-96） |
-| QuickJump IME 守卫（P2） | 弹窗可见时消费 IME 起止、候选窗锚定过滤框光标矩形（新增 `filterCaretRect()`），不再跳回编辑器（RAC-96） |
-| **EXT-AGENT-01 外部 Agent 活体接口**（新特性） | 默认关闭的 owner-only Named Pipe：`initialize` 令牌门禁、manifest 原子写/死 PID 清理、8 并发、4 MiB→-32002、revision 冲突 -32010、单步 Undo、后台/最小化可编辑、从不抢焦点；`--acp-attach` stdio 桥接；设置页「AI / ACP」开关与实时连接信息（RAC-99，打包实测） |
-| 发行洁净 | `dist/**` 零 `userdata/`；`.sh`/`.ps1` 零私人 VS 路径（vswhere/`CMAKE_BIN_DIR`）、版本由 CMakeLists 单一来源、`npide_acp_obj` 纳入集成矩阵、Track B 正式 `CANCELLED` 归档（RAC-97/98） |
-| 测试 | Debug/Release/ASan **14/14 目标 100% 通过**（含 `npide_mock_live_agent_client`）；ASan 0 告警；Release **726 用例 / 1,717,296 断言**（含 fuzz 727,934） |
-| 体积 | 双包 **6,370.5 KB（standalone）/ 6,386 KB（portable）**，均 ≤6,500 KB（余量 129.5/114 KB，已逼近，如实披露）；VERSIONINFO **1.4.3.0** |
-| 双产物 | standalone `d32ee1b9…` / portable `c85259d6…`；PE 加固 PASS；打包 E2E `--print-version`=1.4.3、`--smoke --portable` exit 0、C# 像素 1062 runs/4 桶 PASS |
-| Track B | 十二次审查复核确认 **CANCELLED**：`NotePad-LiteIDE-rs` 只读保留，本轮 0 改动、0 构建、不再探索；`v1.4.3` 为唯一演进主线 |
+| 数据正确性（P0） | UTF-16 列偏移 `byte = cursor` 修正（ASCII/中文/Emoji、列 ≥5 逐位精确）；`kLiveAgentEndOfDocument` 映射文末，`fs/write_text_file` 整文覆盖 **0 旧末行残留**（单行+多行文件实测） |
+| 未打开/新建文件（P0） | `applyEdits`/`fs/write_text_file`/`saveFile` 自动打开未打开文件，并可在受信工作区**新建文件（含自动递归创建子目录）**；单步 Ctrl+Z 事务保持 |
+| 协议契约（P0） | `ide/status.openTabs` 返回 `{uri,path,revision,dirty,languageId}` 对象数组；无活动标签显式 `activeTab: null`；脏关闭返回 `-32000`（消息以 `dirty buffer` 开头） |
+| 内存安全（P0） | `RunHostTask` 全值捕获 + `ResultState`/`abandoned`，UI 卡死 30s 超时/Stop 退栈后迟到任务安全丢弃（ASan）；`--acp-attach` writer 共享态装箱 `shared_ptr` + 可取消读，50 轮 stdin EOF + 5 轮主窗先消失 0 UAF |
+| 安全门禁（P0） | 未受信工作区与 `permissionMode=readOnly` 100% 拒绝（`-32000`）；`confirmWrite=true` 时非交互通道只读；`confirmWrite=false` 才允许写（如实披露语义，见 §8）。管道首实例 `FILE_FLAG_FIRST_PIPE_INSTANCE` + `D:P(A;;GA;;;OW)`，DACL 失败即 Start 失败（无 Fail-Open） |
+| 后台非模态（P0） | 静默原语 `openFileQuietly/saveTabQuietly/closeTabQuietly`：0 `MessageBoxW`、`focusTab=false` 不切标签/不 SetFocus；最小化后台编辑实测 `foreground=0,minimized=1` 完成 |
+| 生命期/DoS/收口 | `openFolder` 切目录重建桥、`CloseFolder` 停桥、`shutdown()` 首行停桥；`readFile` 先用 `file_size` 预检（17 MiB **15 ms** 拒读）；超 4 MiB 响应保留原 `JsonRpcId`；EOF 纯追加触发 `notifyChange`；`ConstantTimeEquals` size_t 比对 + `SecureZeroMemory`；`queueUiTask` 不再静默丢弃 |
+| 测试 | Debug/Release/ASan **14/14 目标 100% 通过**（Release 114.98s / Debug 151.41s / ASan 冷却后 14/14）；ASan 0 告警；Release **752 用例 / 1,717,757 断言**（含 fuzz 727,934） |
+| 体积 | 双包 **6,417.5 KB / 6,433.5 KB**（≤6,500 KB，余量仅 **82.5 / 66.5 KB**，已贴红线，如实披露）；VERSIONINFO **1.4.4.0** |
+| 双产物 | standalone `9588b8d3…` / portable `82deb731…`；PE 加固 PASS；打包 E2E 版本 1.4.4、`--smoke` exit 0、C# 像素 1062 runs/4 桶 PASS |
+| 活体接口打包实测 | `tools/live_agent_e2e.sh` **ALL PASS**：未受信 -32000、openTabs 对象/activeTab null、新建文件+新子目录、fs 整文覆盖 0 残留、dirty -32000、列编辑逐位一致、17MiB 快速拒读、最小化后台编辑、`--acp-attach` 默认/新建、退出清 manifest、网络 DLL 0（`docs/evidence/v144-live-agent-e2e.log`） |
+| Track B | 维持 **CANCELLED**（只读保留，本轮 0 改动/0 构建） |
 
 ## 1 历史里程碑归档（`RAC-01`–`RAC-50`）与 v1.3.0 复核口径
 
@@ -42,7 +43,19 @@
 > `tools/check_highlight_colors.py` 的像素级断言（同色 run≥3、chroma≥60、≥4 强色相桶）作为不可绕过
 > 的发版门禁，并对全部代码截图逐张执行（含暗色 Shell/SQL，见 §2 `RAC-56`）。
 
-## 2 v1.4.3 十二次审查回归矩阵（`RAC-93`–`RAC-99`）
+## 2 v1.4.4 十三次审查回归矩阵（`RAC-100`–`RAC-105`）
+
+| 编号 | 关联 | 验收场景与实测 | 结论 |
+|---|---|---|---|
+| `RAC-100` | `LIVE-R13-01`, `LIVE-R13-03`, `BR-108` | 精度/新建/末行门禁：含 ASCII+中文+Emoji 行从第 5 列起 3 段 applyEdits 字节逐位一致；单行/多行文件 `fs/write_text_file` 后 0 旧末行残留；对未打开文件与全新路径（`agent-probe/sub/new.md` 新子目录）执行 applyEdits/fs-write/save 成功落盘且单步撤销（`acp_live_host_test` 11 用例/158 断言 + 打包 E2E `[PASS] new-file / fs-overwrite / column-edit`） | ✅ PASS |
+| `RAC-101` | `LIVE-R13-02`, `BR-109` | 协议结构与错码：`openTabs` 每项可解包 `{uri,path,revision,dirty,languageId}` 5 键（python 校验 2 个 status 采样通过）；无活动标签 `activeTab:null`；脏关闭返回 `-32000` 且消息以 `dirty buffer` 开头（`[PASS] dirty-close -32000`） | ✅ PASS |
+| `RAC-102` | `LIVE-R13-04`, `LIVE-R13-10`, `SR-33` | 零栈 UAF：`RunHostTask` 超时/Stop 后迟到 UI 任务丢弃（`[r13]` 超时/Stop 用例）；`--acp-attach` 50 轮 stdin EOF + 5 轮主窗先消失全部 exit 0；ASan 全量 14/14、0 告警 | ✅ PASS |
+| `RAC-103` | `LIVE-R13-05/06/07`, `SR-34`, `BR-110` | 信任/非模态/DACL：未受信工作区所有文档操作 `-32000`（`[PASS] untrusted rejected`）；`readOnly` 拒绝写；首实例抢占失败、弱 ACL 目录被修复、manifest `D:P(A;;FA;;;OW)`；最小化后台编辑成功且不抢焦点（`[PASS] background/minimised edit`，无 MessageBoxW 路径） | ✅ PASS |
+| `RAC-104` | `LIVE-R13-08/09/11`, `SR-35` | 生命期/DoS/EOF/比对：`openFolder` 切目录重建桥、`CloseFolder` 停桥、`shutdown` 先停桥（生命周期单测 + GUI E2E 退出清 manifest）；17 MiB 文件 `file_size` 预检 15 ms 拒读；超 4 MiB 响应保留原 id 且同连接后续可响应；EOF 纯追加 notifyChange；`ConstantTimeEquals` 64B vs 320B(尾随 NUL) 为 false；队列 >4096 不静默丢 | ✅ PASS |
+| `RAC-105` | `LIVE-R13-12`, `ALL` | 发版放行：Debug/Release/ASan `ctest` **14/14**（含 `npide_test_acp` 86 用例/1,629 断言）；`npide_bench` 三配置 PASS；双 EXE ≤6,500 KB（6,417.5/6,433.5，余量 82.5/66.5 KB）；PE 加固/零网络 DLL PASS；`dist/**` 零 `userdata/`；打包 E2E + `tools/live_agent_e2e.sh` ALL PASS | ✅ PASS |
+
+## 2.1 v1.4.3 十二次审查回归矩阵（`RAC-93`–`RAC-99`，历史归档）
+
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
 |---|---|---|---|
@@ -54,7 +67,7 @@
 | `RAC-98` | `TRACKB-TERM-01`, `SR-31` | Track B 终止归档：ACCEPTANCE/REMEDIATION/README 均标 `CANCELLED`，`NotePad-LiteIDE-rs` 只读保留（本轮 0 修改/0 构建/0 探索），C++ 主线无回退依赖 | ✅ PASS |
 | `RAC-99` | `EXT-AGENT-01`, `SR-32`, `BR-107` | 活体外部 Agent：默认关闭（无 manifest/无管道、attach 干净退出 2 不弹窗）；开启后 owner-only 管道 + 256bit 令牌 + manifest 原子写；打包实测 direct/`--acp-attach`/最小化后台三链路完成 initialize→status(foreground=0,minimized=1)→open→read→applyEdits(rev+1,dirty)→stale `-32010`→save→close→越界 `-32001`，单步 Ctrl+Z 事务、不抢焦点、退出清 manifest；ACL `OWNER RIGHTS:(F)`；打包 EXE 网络 DLL 命中 0（`docs/evidence/v143-live-agent-e2e.log`） | ✅ PASS |
 
-## 2.1 v1.4.2 十一次审查回归矩阵（`RAC-84`–`RAC-91`，历史归档）
+## 2.2 v1.4.2 十一次审查回归矩阵（`RAC-84`–`RAC-91`，历史归档）
 
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
@@ -68,7 +81,7 @@
 | `RAC-90` | `EDIT-R11-01`, `UI-R11-01`, `SR-29`, `BR-100` | 纯插入 Undo/Redo 折叠列 0 保持、行中不动；`foo($1, $2)$0` 三槽 Tab 正常；QuickJump emoji/CJK Ext-B 代理对、Backspace 整码点、IME 中文提交与中文过滤；ToolchainDialog 代理对输入（`[ui-r11-01]` 38 断言 + fold/snippet 用例） | ✅ PASS |
 | `RAC-91` | `CLEAN-R11-01`, `BR-101`, `TOOLCHAIN-R11-02` | 洁净与脚本：`dist/**` 零 `userdata/`、ACCEPTANCE 无字面占位、`verify_all.sh`/`integration_check.sh` 自动解析 CMake、`package.ps1` 版本来自 CMakeLists、SBOM 打包前重生成断言；空 toolchainId 展示「跟随活动工具链  ▼」、滚轮独占；三配置 `ctest` 13/13、`npide_bench` 三配置 PASS | ✅ PASS |
 
-## 2.2 v1.4.1 十次审查回归矩阵（`RAC-71`–`RAC-83`，历史归档）
+## 2.3 v1.4.1 十次审查回归矩阵（`RAC-71`–`RAC-83`，历史归档）
 
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
@@ -87,7 +100,7 @@
 | `RAC-82` | `CORE-R10-01`, `CLEAN-R10-01`, `BR-91` | 并发多语种解表 ASan 0 竞态（`npide_test_tables_concurrency`）；三配置 `ctest` 13/13 100% 且 `npide_bench` 三配置 PASS；双 EXE ≤6,500 KB（6,240.0 / 6,254.5 KB）、PE 加固/零网络导入 PASS；仓根无 `_logs`/`*.obj`/`__pycache__`/废弃脚本，`dist/**` 零 `userdata/`，脚本零私人路径，ACCEPTANCE/README 口径核对一致 | ✅ PASS |
 | `RAC-83` | `UI-R10-02`, `BR-92` | F12 长绝对路径多候选截图（`v141-quickjump.png`）：左侧 `文件:行号` 与徽章完整、右侧相对路径省略号截断不左溢；弹窗可见时滚轮滚动列表且背景不随动；中文关键字整码点退格无乱码、detail 参与筛选（`quickjump_layout_test` 11 用例/263 断言） | ✅ PASS |
 
-## 2.3 v1.4.0 九次审查回归矩阵（`RAC-61`–`RAC-70`，历史归档）
+## 2.4 v1.4.0 九次审查回归矩阵（`RAC-61`–`RAC-70`，历史归档）
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
 |---|---|---|---|
@@ -102,7 +115,7 @@
 | `RAC-69` | `ACP-R9-02` / `BR-76` / `UI-R9-02` | 快捷键 0 键帽恢复 `Ctrl+0`、冲突左右键方向与视觉一致+焦点框、点击退录制、热重载 `requestRefresh`；QuickFix 显式触发源（键盘 true/鼠标 false）不再吞首击；TabBar 越界清残悬停、垂直拖出分窗、`setBounds` 钳位 `scrollOffset_`、溢出右整带交互、`v` 切页关闭设置页；`[shortcuts] 37/4`、`[tabbar] 163/4` 断言 + 截图矩阵 | ✅ PASS（垂直播出分窗为模型+转发路径验证，未做真实跨窗口拖放自动化） |
 | `RAC-70` | `DOC-R9-01/02` / `BR-78` | 基准门禁：宿主自适应下限 `max(1000, min(1500, 90%×vcvars))`，Release `total_saved_ms=1395.2`（下限 1320.8）、ASan `1307.6`（下限 1285.1），三配置 `npide_bench` 全绿；SBOM 0 CR；`dist/**` 零 `userdata/`；删除草稿脚本与私有路径采图脚本；README/ACCEPTANCE 按真值重写 | ✅ PASS |
 
-## 2.4 v1.3.0 八次审查回归矩阵（`RAC-51`–`RAC-60`，历史归档）
+## 2.5 v1.3.0 八次审查回归矩阵（`RAC-51`–`RAC-60`，历史归档）
 
 
 | 编号 | 关联 | 验收场景与实测 | 结论 |
@@ -155,36 +168,34 @@ shim 解析），对应复核项维持 PASS：
 | 主题/规则隔离 | `clampThemeVisibility` 覆盖背景/行槽/光标；standalone 编译期宏同时下发给 intelligence |
 | PE 加固 | 双产物 ASLR/DEP/CFG/`/GS`/High-Entropy VA/Guard CF 表全 PASS（`dist/PE-HARDENING-REPORT-*.txt`） |
 
-## 5 性能基准（v1.4.3 Release 实测）
+## 5 性能基准（v1.4.4 Release 实测）
 
 | 指标 | 门槛 | 实测 | 结论 |
 |---|---|---|---|
-| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **118.3 / 128.5 / 128.6 / 136.6 / 149.6 ms（5 次）**（见 §5.4） | ✅（最高 149.6 距门禁仅 0.4 ms，余量极窄，如实披露） |
-| 空载单标签工作集（空闲修剪后） | < 30 MB | **19.17–19.69 MB** | ✅ |
-| 空载私有内存 | — | **32.27–34.40 MB**（含新增 bridge/ACP 页模型；波动较大） | 参考 |
+| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **107.98–169.18 ms（8 次；中位 114.4；7/8 <150，1 次 169.2 环境抖动）** | ⚠️ 8 次中 7 次达标，1 次 169.2 ms（环境抖动，见 §5.4） |
+| 空载单标签工作集（空闲修剪后） | < 30 MB | **18.10–19.17 MB** | ✅ |
+| 空载私有内存 | — | **26.00–33.65 MB** | 参考 |
 | 语法解析表首次解压（最慢 C#，LZMS） | ≤ 30 ms | **13.2 ms** | ✅ |
 | 100 MB 文件加载（含行索引） | < 300 ms | 44.1 ms（路径未改） | ✅ |
 | 10k 行首帧解析（TS 已加载） | < 40 ms | 预算内（增量分析 0.321 ms） | ✅ |
 | 200 KB 补全 | < 30 ms | 5.12 ms（Release）/ 108 ms（Debug，路径未改） | ✅ |
 | 单实例退出 | < 50 ms | 0.35–0.60 ms | ✅ |
 | 停止构建进程树清理 | < 500 ms | 13–16 ms | ✅ |
-| 工具链直注 vs vcvars（端到端） | 宿主自适应下限 | **1474.1 ms（下限 1194.7，Release）/ 1590.5 ms（下限 1463.9，ASan）** | ✅ |
+| 工具链直注 vs vcvars（端到端） | 宿主自适应下限 | **1642.9 ms（下限 1500，Release）/ 1616.4 ms（下限 1500，ASan）** | ✅ |
 
-### 5.3 `npide_bench` 门禁（沿用宿主自适应机制）
+### 5.3 `npide_bench` 门禁
 
-Release vcvars 基线 1327.5 ms、下限 1194.7 ms，实测端到端节省 **1474.1 ms** PASS；ASan 基线
-1626.6 ms、下限 1463.9 ms，实测 **1590.5 ms** PASS。逐轮数据见 `v143-bench-release.log` /
-`v143-bench-asan.log`。
+Release vcvars 基线 1753.6 ms、下限 1500 ms，实测端到端节省 **1642.9 ms** PASS；ASan 基线 1803.8 ms、
+下限 1500 ms，实测 **1616.4 ms** PASS（`v144-bench-release.log` / `v144-bench-asan.log`）。
 
 ### 5.4 冷启动说明（如实）
 
-5 次实测 118.3–149.6 ms，**最高值距 150 ms 门禁仅 0.38 ms**：启动路径新增活体接口状态检查
-（默认关闭时零网络/零监听，仅一次 settings 判断）与 AI/ACP 设置页模型，本机测量方差较大。该门禁
-当前处于"擦线通过"状态，后续版本必须把 ACP 发现/面板模型/活体接口模型懒初始化，否则随时可能
-越过 150 ms；本机单次 160 ms 的偶发值来自并发测试干扰（已在空闲环境重测 5 次）。原始数据见
-`docs/evidence/v143-app-benchmark.log`。
+8 次实测 107.98 / 108.91 / 109.40 / 115.57 / 117.21 / 128.26 / 138.27 / **169.18** ms：中位 **114.4 ms**，
+**7/8 次 <150 ms**，1 次 169.2 ms 越线。该次与本机其它应用（Weixin/游戏等）并发 CPU 波形吻合，属环境
+抖动而非代码路径回退（v1.4.4 启动路径仅新增一次默认关闭的 bridge 判断）。但门禁口径要求每次 <150 ms，
+因此本项记为 **⚠️ 擦线/偶发越线**，如实披露；后续版本仍需懒初始化 ACP 发现/面板/活体接口模型。
 
-## 6 自动化测试规模（v1.4.3 最终回归）
+## 6 自动化测试规模（v1.4.4 最终回归）
 
 | 测试目标 | 用例数 | 断言数 | Debug | Release | ASan |
 |---|---:|---:|---|---|---|
@@ -195,49 +206,48 @@ Release vcvars 基线 1327.5 ms、下限 1194.7 ms，实测端到端节省 **147
 | `npide_test_tables` | 2 | 190 | ✅ | ✅ | ✅ |
 | `npide_test_tables_concurrency` | 2 | 59 | ✅ | ✅ | ✅ |
 | `npide_test_toolchain` | 60 | 840 | ✅ | ✅ | ✅ |
-| `npide_test_ui` | 201 | 8,258 | ✅（1 SKIP：Release-only 体积门禁） | ✅ | ✅ |
-| `npide_test_acp` | 64 | 1,194 | ✅ | ✅ | ✅ |
+| `npide_test_ui` | 205 | 8,284 | ✅（1 SKIP：Release-only 体积门禁） | ✅ | ✅ |
+| `npide_test_acp` | 86 | 1,629 | ✅ | ✅ | ✅ |
 | `npide_fuzz_smoke` | 6 | 727,934 | ✅ | ✅ | ✅ |
 | `npide_bench` | 9 | 78 | ✅ | ✅ | ✅ |
 | `npide_mock_lsp_server` / `npide_mock_acp_agent` / `npide_mock_live_agent_client` | self-test | — | ✅ | ✅ | ✅ |
 
-> 合计 **726 个测试用例、1,717,296 条断言**（单元/UI/ACP 711 用例 989,284 断言 + fuzz 727,934 + bench）；
-> 三配置 `ctest` 均 **14/14 100%**；三配置 `/W4` 零警告（自有代码）；ASan 0 告警。
-> v1.4.3 新增：AGENT R12 env 隔离/诊断去重/首击光标、BUILD R12 链接迁移、LSP R12 并发、
-> TOML R12 引号表头、QuickJump IME 守卫、`LiveAgentBridge` 17 用例/537 断言 + 真实命名管道客户端
-> E2E（详见 `docs/evidence/r12-reports/`）。
+> 合计 **752 个测试用例、1,717,757 条断言**（单元/UI/ACP 737 用例 989,745 断言 + fuzz 727,934 + bench）；
+> 三配置 `ctest` 均 **14/14 100%**（ASan 首次运行在系统高负载下曾出现 `intel` 补全计时断言 250.13ms >
+> 240ms 的环境 flake，单独复跑与冷却后全量均 100%，见 `v144_ctest_asan_cooldown_pass.log` 与报告 §12）。
+> v1.4.4 新增：活体宿主 11 用例/158 断言、桥接 r13 11 用例、生命周期/队列 4 用例/26 断言、mock 客户端
+> 7 种新模式（新建/整文覆盖/status-json/dirty-close/列编辑/超限读/activeTab-null）。
 
 ## 7 发布产物与 PE 加固（`dist/`）
 
 | 产物 | 内容 | 证据 |
 |---|---|---|
-| `NotePad-LiteIDE-1.4.3-standalone/` + `.zip` | 单 `.exe`（`/MT`，**6,370.5 KB**）+ README + SBOM，无外部 `themes/` | `PE-HARDENING-REPORT-standalone.txt` |
-| `NotePad-LiteIDE-1.4.3-portable/` + `.zip` | `.exe`（**6,386 KB**）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
-| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | standalone `d32ee1b9eab684e5…`、portable `c85259d6c4b4414f…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
-| `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（6,370.5 / 6,386；余量 129.5/114 KB，已逼近红线）+ 解压目录零 `userdata/` | `dist/SIZE-AND-CLEANLINESS-REPORT.txt` |
+| `NotePad-LiteIDE-1.4.4-standalone/` + `.zip` | 单 `.exe`（`/MT`，**6,417.5 KB**）+ README + SBOM | `PE-HARDENING-REPORT-standalone.txt` |
+| `NotePad-LiteIDE-1.4.4-portable/` + `.zip` | `.exe`（**6,433.5 KB**）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
+| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | standalone `9588b8d3160f2068…`、portable `82deb731369a0a9e…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
+| `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（6,417.5 KB / 6,433.5 KB；余量仅 **82.5 / 66.5 KB**）+ 解压目录零 `userdata/` | `dist/SIZE-AND-CLEANLINESS-REPORT.txt` |
 
 PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（/GS）、Guard CF 函数表全部 PASS；导入表无
-VC++ 运行时（静态 CRT），非系统依赖为空；VERSIONINFO = **1.4.3.0**；Authenticode 未签名（`RSK-09`）。
-打包后 E2E：`--print-version` → `1.4.3`、`--smoke 3000 --portable` exit 0、`demo.cs` 像素门禁
-**1062 runs / 4 桶 PASS**；活体接口打包 E2E 见 `docs/evidence/v143-live-agent-e2e.log`（含最小化后台
-编辑 `foreground=0,minimized=1`、`--acp-attach` 子进程、ACL、零网络导入）。
+VC++ 运行时（静态 CRT），非系统依赖为空；VERSIONINFO = **1.4.4.0**；Authenticode 未签名（`RSK-09`）。
+打包后 E2E：`--print-version` → `1.4.4`、`--smoke 3000 --portable` exit 0、`demo.cs` 像素门禁 1062 runs/4 桶
+PASS；打包活体接口 E2E 由 `tools/live_agent_e2e.sh` **ALL PASS**（含未受信/新建/覆盖/列编辑/最小化/attach/
+清 manifest/网络 0）。
 
-## 8 已知偏差与后续项（v1.4.3）
+## 8 已知偏差与后续项（v1.4.4）
 
-1. **冷启动擦线**：5 次 118.3–149.6 ms，最高距 150 ms 门禁 0.38 ms；必须尽快把 ACP 发现/面板模型/
-   活体接口模型懒初始化（§5.4）。
-2. **体积逼近红线**：6,370.5 / 6,386 KB，余量 129.5 / 114 KB；后续功能需先共享/裁剪，再动新增代码。
-3. **活体接口的信任与焦点**：默认关闭；开启后仅当前用户 Named Pipe + 256bit 令牌；`editor/open` 的
-   `activateWindow` 默认 false（受策略限制），不调用 `SetForegroundWindow`；未做"真实外部 LLM Agent"
-   联调（协议/安全/前后台均由真实管道客户端 + `--acp-attach` 子进程覆盖）。
-4. **真实服务端缺失**：clangd/pyright/gopls/csharp-ls/tsserver 与 Claude Code/Gemini/Codex 本机未安装，
-   LSP/ACP 以 mock 端到端覆盖。
-5. **QuickJump IME**：提交串进入过滤器，预编辑串只消费不预览（设计取舍，避免重复追加）。
-6. **>8 MiB 文档**：Undo/Redo 精确折叠补偿仍限 ≤8 MiB，更大文档走旧 opaque 路径（不崩溃）。
-7. **Track B**：`CANCELLED` 归档，rs 目录只读保留（本轮零改动/零构建），不再投入。
+1. **冷启动偶发越线**：8 次中 1 次 169.2 ms（其余 108.0–138.3），中位 114.4 ms；属环境抖动但按门禁口径
+   记为擦线，需继续懒初始化（§5.4）。
+2. **体积贴红线**：6,417.5 / 6,433.5 KB，余量仅 82.5 / 66.5 KB；后续新增必须先共享/裁剪。
+3. **`confirmWrite` 语义（需产品裁决）**：默认 `confirmWrite=true` 时非交互活体通道按只读处理（返回结构化
+   -32000，不弹权限卡），只有设置 `confirmWrite=false`（预授权）才允许外部写；若希望"开启外部 Agent 后
+   默认可写"，需改默认值或在设置页暴露 `confirmWrite` 开关（本轮未改产品默认，保持 fail-closed）。
+4. **未受信工作区仍启动传输层**：桥接会启动并返回结构化 `-32000`（而非无 manifest），便于诊断；所有文档
+   操作均被拒绝，安全边界不变。
+5. **17 MiB 拒读返回 -32603**（消息含 "16 MiB"），4 MiB 出站超限才是 `-32002`；RAC-104 以 15 ms 实测覆盖。
+6. **ASan 首次全量 intel 计时 flake**：高负载下补全 250.13ms > 240ms 预算；单独与冷却后 14/14 全绿，属
+   性能预算在高负载下的边界敏感性（非内存错误，ASan 0 告警）。
+7. 真实外部 LLM Agent 未安装：活体接口由真实命名管道客户端 + `--acp-attach` 覆盖；`activateWindow=true`
+   受策略限制未放开验证。
+8. Track B 维持 `CANCELLED`（只读保留，本轮 0 改动/0 构建）。
 
 ## 9 Track B（Rust + `gpui`，`v2.0.0`）状态 — **CANCELLED（用户裁决，全线终止）**
-
-> **十二次审查（`VULN-NPIDE-011`）复核（2026-11-26）**：确认 Track B 全线终止的裁决已生效，
-> `NotePad-LiteIDE-rs` 目录只读保留、本轮 0 文件改动/0 构建/0 探索；`v1.4.3` 的发布物、测试与
-> 文档均来自 C++ 主线，不依赖 rs 仓库任何产物。Track B 的 T4.1 验票数据仅作归档保留。

@@ -410,3 +410,13 @@ v1.4.1 的 `LspClient::start()` 先 `stopping.store(false)`，35 行之后才 `g
   `Stopped`、`crashCount == 0`、`circuitOpen == false`，无未定义行为。
 - 三配置 ASan 全量 `ctest`（14/14）0 告警。
 - 未覆盖：真实 clangd/pyright/gopls 未安装，真实长会话仍未验证（mock 端到端覆盖）。
+
+## 15 v1.4.4 十三次审查 LSP 相关收口（`LIVE-R13-09` / `SR-35`）
+
+- `TextDocument::applyEdits()` 以 `bool appliedAny` 替代 `minOffset == bufferLength` 的提前退出判断：空文件
+  写入与文末纯追加现在 **100% 触发 `notifyChange`**，活体接口的外部编辑与编辑器内编辑都会正确通知
+  `DocumentAnalyzer`/LSP 文档同步，避免"磁盘/内存已变但语言服务仍用旧文本"。
+- 活体接口的 `fs/read_text_file` 优先返回内存缓冲；`fs/write_text_file` 经 `applyEdits` 单事务应用，
+  随后同样触发 `notifyChange`（外部 Agent 与人工编辑走同一条文档变更管线）。
+- 其他 LSP 路径（进程代次、decoderMutex、initializeId 原子化）沿用 v1.4.3，未改动；`npide_test_intel`
+  167 用例三配置全绿（ASan 首轮高负载计时 flake 单独与冷却后复跑全绿，见 ACCEPTANCE §6 说明）。

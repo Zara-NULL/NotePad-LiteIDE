@@ -1,0 +1,44 @@
+NotePad-LiteIDE v1.4.4 — 十三次审查验证摘要（2026-11-27）
+============================================================
+
+[范围] VULN/ADV/RTASK/CR-NPIDE-012：活体接口 EXT-AGENT-01 12 项实证漏洞（P0×6/P1×4/P2×2）
+       8 项任务 / RAC-100–RAC-105；目标版本 v1.4.4；Track B 维持 CANCELLED
+[方式] 3 个并行工作包（bridge-harden / host-contract / lifecycle-queue）+ lead 预置与集成
+       （MainWindow 静默原语声明、版本号、E2E 工具、脚本/文档/签发）
+
+[1] 三配置 CTest（真实执行，日志 docs/evidence/v144_ctest_*.log）
+    Debug / Release / ASan-RelWithDebInfo：14/14 目标 100% PASS，ASan 0 告警。
+    说明：ASan 首轮在系统高负载下出现 intel 补全计时断言 flake（250.13ms > 240ms 预算），
+    单独复跑 intel 167/167 通过、冷却后全量 14/14 通过（v144_ctest_asan_cooldown_pass.log），
+    非内存错误；已在 ACCEPTANCE §6/§8 如实披露。
+[2] npide_bench（宿主自适应门禁）
+    Release saved_ms=1642.9 floor=1500（vcvars_reference 1753.6）PASS
+    ASan    saved_ms=1616.4 floor=1500（vcvars_reference 1803.8）PASS
+[3] 性能（docs/evidence/v144-app-benchmark.log）
+    启动首帧 8 次：107.98/108.91/109.40/115.57/117.21/128.26/138.27/169.18 ms
+    中位 114.4 ms，7/8 <150 ms，1 次 169.2 ms 环境抖动越线（如实披露）
+    空闲工作集 18.10–19.17 MB；私有内存 26.00–33.65 MB；语法表首解压 13.2 ms（预算 30）
+[4] 截图矩阵（tools/capture_v144_matrix.sh，v144-screenshot-matrix.log）55 张像素门禁 PASS、failed=0
+[5] 活体接口打包 E2E（tools/live_agent_e2e.sh → docs/evidence/v144-live-agent-e2e.log）ALL PASS
+    未受信工作区所有文档操作 -32000；openTabs 对象 5 键 + activeTab null（python 校验）；
+    新建文件+新子目录落盘；fs/write 整文覆盖 0 旧末行残留；dirty close -32000（dirty buffer 前缀）；
+    UTF-16 列编辑（ASCII+中文+Emoji，列≥5）逐位一致；17MiB 文件 15ms 快速拒读；
+    最小化后台编辑 foreground=0,minimized=1 完成；--acp-attach 默认/新建两条链路；
+    退出清 manifest；manifest/run ACL OWNER RIGHTS 采样；打包 EXE 网络 DLL 命中 0
+[6] 打包（dist/，PACKAGING-SUMMARY.txt）
+    standalone 6,417.5 KB (6,571,520 B) sha256 9588b8d3160f206891f4e1313717c42e86515b88cc0652bf040972c5b979836d
+    portable   6,433.5 KB (6,587,904 B) sha256 82deb731369a0a9e8d320a2ddfa51ebe69520084a3f2b1058ba217a0a942fa54
+    VERSIONINFO 1.4.4.0；PE 加固/体积/洁净 PASS；SBOM 21 组件 0 MISSING；余量仅 82.5/66.5 KB
+    打包后 E2E：--print-version=1.4.4、--smoke 3000 --portable exit 0、demo.cs 像素 1062 runs/4 桶 PASS
+[7] abort() 弹框事件（调试过程，仅测试可执行件，非产品路径）
+    根因：v1.4.4 新增的 RunHostTask 完成路径对同一非递归 std::mutex 嵌套加锁（外层 unique_lock 未释放），
+    MSVC Debug CRT 递归加锁触发 abort() 模态框；修复为单锁读取后返回；同时在测试 TU 加 CRT 防弹窗
+    guard（报告 stderr、禁用 abort MessageBox、set_terminate 打印逃逸异常）。修复后 npide_test_acp
+    86 用例 / 1,629 断言全绿，0 abort。
+[8] 未验证项 / 待裁决（如实）
+    - confirmWrite 默认 true 时非交互活体通道只读（fail-closed），需 confirmWrite=false 才可写；
+      若产品希望"开启外部 Agent 默认即可写"需改默认或暴露设置开关（本轮未改，待裁决）
+    - 真实外部 LLM Agent（Claude Code 等）未安装；activateWindow=true 受策略限制未放开验证
+    - 冷启动 1/8 越线、体积余量 <83 KB：下轮必须懒初始化/裁剪
+    - ASan 高负载计时 flake（非内存错误），已在 ACCEPTANCE 记录
+    - Track B CANCELLED（rs 目录只读，本轮 0 改动/0 构建）

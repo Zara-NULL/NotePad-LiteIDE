@@ -377,6 +377,11 @@ void MainWindow::bindCommands() {
     });
     c.bind(Command::CloseFolder, [this]() {
         workspaceRoot_.clear();
+        // v1.4.4 (LIVE-R13-08 / SR-35): the live-agent listener and
+        // run/live-agent.json manifest were bound to the folder that is now
+        // closed. Stop it immediately so no background client can keep operating
+        // on a stale workspace root (v1.4.3 left the bridge running).
+        stopLiveAgentBridge();
         projectScanned_ = false;
         sidebarVisible_ = false;
         fileTree_.clear();
@@ -992,6 +997,12 @@ void MainWindow::updateStatusBar() {
         if (!lspStatus.empty()) state.lspLabel = lspStatus;
     }
     statusBar_.setState(std::move(state));
+    // v1.4.4 (LIVE-R13-12 / SR-35): a full status refresh (save/close/selection)
+    // must not clear the live-agent edit hint while its 8 s window is open -
+    // re-assert it after the state swap.
+    if (!TransientMessageMayOverride(agentStatusHintExpiresTick_, ::GetTickCount64())) {
+        statusBar_.setTransientMessage(agentStatusHint_);
+    }
 }
 
 const ToolchainInfo* MainWindow::activeToolchainInfo() {

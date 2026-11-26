@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ARCH-NPIDE-001` |
-| 版本 / 日期 | `v1.4.3` · 2026-11-26（§18 十二次审查 + EXT-AGENT-01 结构增补） |
+| 版本 / 日期 | `v1.4.4` · 2026-11-27（§19 十三次审查活体接口收敛后的结构） |
 | 对应基线 | `REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001` |
 | 代码规模（审计时） | `src/` 81 个 `.cpp` + 公共头；`third_party/` 全离线 vendor（tree-sitter 0.25.10 + 8 grammars、nlohmann/json、Catch2、PCRE2） |
 | 配套文档 | `docs/SEC-CODE-AUDIT.md`（安全红线静态审计）、`docs/LSP-VERIFICATION.md`（LSP mock 端到端验证）、`docs/SBOM.md`（依赖与许可证）、`docs/ACCEPTANCE.md`（验收矩阵）、`cmake/Dependencies.lock` |
@@ -835,3 +835,42 @@ Track B 位于**独立仓库** `D:\DSh workspace\NotePad-LiteIDE-rs`（独立 Gi
   失败 fail-closed；版本号由 CMakeLists `VERSION` 派生（`package.ps1`/`gen_sbom.sh`/文档）。
 - **Track B 终止**：`NotePad-LiteIDE-rs` 与 C++ 仓库物理隔离、独立 Git；用户裁决 `CANCELLED` 后只读保留，
   C++ 主线不依赖其任何产物，`v2.0.0` 不签发。
+
+## 19 v1.4.4 活体接口收敛后的结构（十三次审查）
+
+### 19.1 宿主原语与信任门禁
+
+- **静默文档原语**：`openFileQuietly(path, focusTab, createIfMissing)`、`saveTabQuietly`、
+  `closeTabQuietly` 仅服务外部接口：不调 `MessageBoxW`，`focusTab=false` 时不改 `activeTab_`、不
+  `::SetFocus`；返回 tab index/布尔 + `std::string* error`，供桥接映射 JSON-RPC 错误。`applyEdits` 对
+  `index<0` 自动 open/create（`createIfMissing`），保存时由 `TextDocument::save/saveAs` 递归创建受信
+  工作区内父目录（幂等）。
+- **信任与权限**：所有入口先 `workspaceTrusted()`；`trustPolicy()` 在桥接启动时缓存只读快照（无策略时
+  按当前 workspaceRoot 构造）；`permissionMode=readOnly` 或默认 `confirmWrite=true` 时写入路径返回
+  `kUntrustedWorkspaceError`→-32000（非交互通道无法弹权限卡，按 fail-closed 处理）。
+- **坐标模型**：`LiveAgentEdit` 列号是 **UTF-16 code units**，宿主侧经 `Utf16ColumnToByteColumn`
+  转换为 UTF-8 字节列（`byte = cursor` 绝对位置语义）；`kLiveAgentEndOfDocument` 映射文末而非行首，
+  保证 `fs/write_text_file` 整文替换无旧末行残留。
+
+### 19.2 桥接的线程与生命周期
+
+- `HostTaskState<T>`：UI 任务结果用 `shared_ptr` 载体 + `done/ok/abandoned`，`postTask` 全值捕获；
+  30s 超时或 `Stop()` 后置 abandoned，迟到任务只读状态标记、绝不触碰已退栈帧。
+- `AttachBridgeState`：`--acp-attach` 的 reader/writer 共享态全部堆上，退出时 `CancelSynchronousIo`
+  取消阻塞读、有界等待后 join；console stdin 不可取消时仅 detach（其引用均指向堆上 state）。
+- 管道：首实例 `FILE_FLAG_FIRST_PIPE_INSTANCE` + `D:P(A;;GA;;;OW)`（owner-only、阻断继承）；DACL 失败
+  `Start()` 直接失败；manifest 原子写、退出前按 pid+token 身份校验后删除；`Start/Stop` 幂等可重入。
+- 生命期联动：`openFolder` → `restartLiveAgentBridgeForWorkspace()`（stop→start 换根/换 manifest）；
+  `CloseFolder` → stop；`shutdown()` 首行 stop 后再拆 UI；`queueUiTask` 满 4096 时锁外同步执行、绝不
+  静默丢任务。
+
+### 19.3 协议契约
+
+`ide/status.openTabs` 为对象数组 `{uri, path, revision, dirty, languageId}`；无活动路径标签时
+`activeTab` 显式为 `null`；脏关闭错误固定以 `dirty buffer` 开头（桥接映射 -32000）；超 4 MiB 出站响应
+返回 `-32002` 且携带原请求 id；17 MiB 输入在读盘前被 `file_size` 预检拒绝。
+
+### 19.4 与 Track B 的边界
+
+Track B 维持 `CANCELLED`（`NotePad-LiteIDE-rs` 只读保留，本轮 0 改动/0 构建），C++ 主线 v1.4.4 不依赖
+其任何产物。

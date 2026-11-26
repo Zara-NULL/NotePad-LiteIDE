@@ -1,0 +1,11 @@
+core: All tests passed (967736 assertions in 129 test cases) 
+security: All tests passed (673 assertions in 46 test cases) 
+editor: All tests passed (568 assertions in 40 test cases) 
+intel: test cases:  167 |  166 passed | 1 skipped 
+tables: All tests passed (190 assertions in 2 test cases) 
+tables_concurrency: All tests passed (59 assertions in 2 test cases) 
+toolchain: All tests passed (840 assertions in 60 test cases) 
+ui: All tests passed (8284 assertions in 205 test cases) 
+acp: All tests passed (1629 assertions in 86 test cases) 
+fuzz: All tests passed (727934 assertions in 6 test cases)
+bench: All tests passed (78 assertions in 9 test cases)

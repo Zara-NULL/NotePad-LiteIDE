@@ -14,6 +14,7 @@
 #include <windows.h>
 // System CSPRNG only (RED-11: no network / no third-party crypto DLL).
 #include <bcrypt.h>
+#include <aclapi.h>
 #include <sddl.h>
 
 #include <algorithm>
@@ -52,10 +53,12 @@ namespace path = npide::path;
 
 namespace {
 
-// Owner-only DACL: "D:(A;;GA;;;OW)" grants generic-all to the object owner
-// (the current logged-on user) and nobody else. Same hardened model as
-// app/SingleInstance.cpp (NP-09 / VULN-01).
-constexpr wchar_t kOwnerOnlySddl[] = L"D:(A;;GA;;;OW)";
+// v1.4.4 (LIVE-R13-07 / SR-34 / RAC-103): owner-only *protected* DACL
+// "D:P(A;;GA;;;OW)" grants generic-all to the object owner (the current
+// logged-on user) and nobody else; the `P` protection bit stops every parent
+// directory ACE from being inherited into the pipe/manifest/run directory.
+// Same hardened model as app/SingleInstance.cpp (NP-09 / VULN-01).
+constexpr wchar_t kOwnerOnlySddl[] = L"D:P(A;;GA;;;OW)";
 constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\";
 constexpr wchar_t kDefaultPipeStem[] = L"NotePadLiteIDE-Agent-v1-";
 constexpr std::size_t kPipeBufferBytes = 64u * 1024u;
@@ -63,6 +66,12 @@ constexpr std::size_t kManifestReadLimit = 256u * 1024u;
 constexpr std::size_t kMaxEditsPerBatch = 10'000;
 constexpr std::size_t kMaxMethodNameEcho = 128;
 constexpr DWORD kStartReadyTimeoutMs = 5'000;
+
+// Re-exported bounds (security/Limits.hpp is the single source of truth for the
+// production limits; these two stay separate so a request-frame regression can
+// never silently widen the response cap).
+static_assert(kLiveAgentMaxRequestFrameBytes == limits::kAcpMaxLineBytes,
+              "the request-frame cap must match security/Limits.hpp kAcpMaxLineBytes");
 
 std::mutex& StatusMutex() {
     static std::mutex mutex;
@@ -125,13 +134,18 @@ bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && EqualsIgnoreCase(text.substr(0, prefix.size()), prefix);
 }
 
+// v1.4.4 (LIVE-R13-11 / SR-35 / RAC-104): constant-time comparison over the
+// *full width* of the length difference. The old code stored the size_t length
+// XOR in an `unsigned char`, so two lengths whose XOR low byte was 0 (e.g. 64 vs
+// 320 bytes = 256 apart) collapsed to "equal" and a token with 256 trailing NULs
+// was accepted. The accumulator is a size_t and every byte is folded in.
 bool ConstantTimeEquals(std::string_view left, std::string_view right) {
-    unsigned char difference = static_cast<unsigned char>(left.size() ^ right.size());
+    std::size_t difference = left.size() ^ right.size();
     const std::size_t length = std::max(left.size(), right.size());
     for (std::size_t index = 0; index < length; ++index) {
         const unsigned char a = index < left.size() ? static_cast<unsigned char>(left[index]) : 0;
         const unsigned char b = index < right.size() ? static_cast<unsigned char>(right[index]) : 0;
-        difference = static_cast<unsigned char>(difference | (a ^ b));
+        difference |= static_cast<std::size_t>(a ^ b);
     }
     return difference == 0;
 }
@@ -174,21 +188,50 @@ bool IsUncPath(std::string_view utf8) {
     return true;
 }
 
-void EnsureOwnerOnlyDirectory(const fs::path& directory) {
-    std::error_code ec;
-    if (directory.empty() || fs::is_directory(directory, ec)) return;
-    const fs::path parent = directory.parent_path();
-    if (!parent.empty()) fs::create_directories(parent, ec);
+// Applies the protected owner-only DACL to an existing file/directory. Returns
+// false when the security descriptor cannot be built or the ACL cannot be written
+// - callers MUST fail closed instead of passing a nullptr SECURITY_ATTRIBUTES
+// (that was the LIVE-R13-07 Fail-Open that exposed the plaintext session token).
+bool ApplyOwnerOnlyAcl(const fs::path& path) {
+    if (path.empty()) return false;
     PSECURITY_DESCRIPTOR descriptor = MakeOwnerOnlyDescriptor();
-    if (descriptor != nullptr) {
-        SECURITY_ATTRIBUTES attributes{};
-        attributes.nLength = sizeof(attributes);
-        attributes.bInheritHandle = FALSE;
-        attributes.lpSecurityDescriptor = descriptor;
-        (void)::CreateDirectoryW(directory.c_str(), &attributes);
-        ::LocalFree(descriptor);
+    if (descriptor == nullptr) return false;
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    bool ok = ::GetSecurityDescriptorDacl(descriptor, &daclPresent, &dacl, &daclDefaulted) != FALSE &&
+              daclPresent != FALSE && dacl != nullptr;
+    if (ok) {
+        const DWORD status = ::SetNamedSecurityInfoW(
+            const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr,
+            dacl, nullptr);
+        ok = status == ERROR_SUCCESS;
     }
-    if (!fs::is_directory(directory, ec)) fs::create_directories(directory, ec);
+    ::LocalFree(descriptor);
+    return ok;
+}
+
+// Creates (or repairs) the manifest directory so it is protected owner-only.
+// v1.4.4 (LIVE-R13-07): returns false instead of Fail-Opening with a nullptr
+// DACL; a pre-existing world-readable `run/` directory is repaired in place and
+// a failed repair aborts Start().
+bool EnsureOwnerOnlyDirectory(const fs::path& directory, std::string* error) {
+    if (directory.empty()) {
+        if (error != nullptr) *error = "the manifest directory is not configured";
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    if (!fs::is_directory(directory, ec) || ec) {
+        if (error != nullptr) *error = "the manifest directory cannot be created";
+        return false;
+    }
+    if (!ApplyOwnerOnlyAcl(directory)) {
+        if (error != nullptr) *error = "the manifest directory ACL cannot be secured";
+        return false;
+    }
+    return true;
 }
 
 bool ReadFileBounded(const fs::path& file, std::string* content, std::string* error) {
@@ -345,63 +388,111 @@ struct LiveAgentBridge::Impl {
     }
 
     // ---- GUI marshalling (never blocks the UI thread) --------------------
+    //
+    // v1.4.4 (LIVE-R13-04 / SR-33 / RAC-102): every posted UI lambda captures
+    // ONLY (a) immutable input values by value, (b) the host pointer by value
+    // and (c) a `std::shared_ptr<HostTaskState<T>>` result carrier. No lambda may
+    // reference a stack local of the connection worker any more, so a timed-out
+    // request (or Stop()) can return and unwind its stack frame while the GUI
+    // still sits on the queued task: the late task then only touches heap state
+    // that it co-owns and, if `abandoned` was set, it is dropped without calling
+    // the host at all.
+    struct NoHostValue {};
 
-    bool RunHostTask(const std::function<bool(std::string*)>& task, std::string* error) {
-        struct State {
-            std::mutex mutex;
-            std::condition_variable cv;
-            bool done = false;
-            bool ok = false;
-            std::string error;
-        };
-        auto state = std::make_shared<State>();
+    template <typename T>
+    struct HostTaskState {
+        T value{};
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        std::atomic<bool> ok{false};
+        // Set by the waiting worker when it times out / the bridge stops, i.e.
+        // before its stack frame goes away. The UI callback checks it first.
+        std::atomic<bool> abandoned{false};
+        std::string error;  // guarded by mutex so it is read after `done`
+    };
+
+    template <typename T>
+    bool RunHostTask(const std::shared_ptr<HostTaskState<T>>& state,
+                     std::function<bool(std::string*)> task, std::string* error) {
+        if (state == nullptr) {
+            if (error != nullptr) *error = "internal host-task state is missing";
+            return false;
+        }
         try {
             host->postTask([state, task]() {
+                if (state->abandoned.load(std::memory_order_acquire)) {
+                    // The worker already timed out or the bridge already stopped:
+                    // never call the host and never touch a returned stack frame.
+                    return;
+                }
                 std::string taskError;
-                bool ok = false;
+                bool taskOk = false;
                 try {
-                    ok = task(&taskError);
+                    taskOk = task(&taskError);
                 } catch (const std::exception& exception) {
-                    ok = false;
+                    taskOk = false;
                     taskError = std::string("GUI host exception: ") + exception.what();
                 } catch (...) {
-                    ok = false;
+                    taskOk = false;
                     taskError = "GUI host exception";
                 }
-                std::lock_guard<std::mutex> lock(state->mutex);
-                state->done = true;
-                state->ok = ok;
-                state->error = std::move(taskError);
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->error = std::move(taskError);
+                }
+                state->ok.store(taskOk, std::memory_order_release);
+                state->done.store(true, std::memory_order_release);
                 state->cv.notify_all();
             });
         } catch (...) {
+            state->abandoned.store(true, std::memory_order_release);
             if (error != nullptr) *error = "cannot queue the GUI task";
             return false;
         }
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(limits::kAcpRequestTimeoutMs);
+        const std::uint32_t timeoutMs =
+            options.requestTimeoutMs == 0 ? limits::kAcpRequestTimeoutMs : options.requestTimeoutMs;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        // NOTE: exactly ONE lock of `state->mutex` per call. A second
+        // `lock_guard` on the already-held non-recursive mutex aborts the MSVC
+        // Debug CRT ("abort() has been called") - so the result is read while
+        // this unique_lock is still held and the scope ends right after.
         std::unique_lock<std::mutex> lock(state->mutex);
-        while (!state->done) {
-            if (stopping.load()) {
+        while (!state->done.load(std::memory_order_acquire)) {
+            if (stopping.load(std::memory_order_acquire)) {
+                state->abandoned.store(true, std::memory_order_release);
                 if (error != nullptr) *error = "the live-agent bridge is stopping";
                 return false;
             }
             state->cv.wait_for(lock, std::chrono::milliseconds(100));
-            if (!state->done && std::chrono::steady_clock::now() >= deadline) {
-                if (error != nullptr) *error = "the GUI did not answer within 30 s";
+            if (!state->done.load(std::memory_order_acquire) &&
+                std::chrono::steady_clock::now() >= deadline) {
+                state->abandoned.store(true, std::memory_order_release);
+                if (error != nullptr) {
+                    *error = "the GUI did not answer within " + std::to_string(timeoutMs) +
+                             " ms";
+                }
                 return false;
             }
         }
         if (error != nullptr) *error = state->error;
-        return state->ok;
+        return state->ok.load(std::memory_order_acquire);
     }
 
+    // `ide/status` returns a JSON document produced on the UI thread. The result
+    // travels through the same abandoned-guarded shared state; the former
+    // `[&produced]` reference capture is gone with it.
     bool RunHostJsonTask(const std::function<Json()>& task, Json* value, std::string* error) {
-        Json produced;
-        const bool ok = RunHostTask(
-            [&produced, task](std::string* taskError) {
+        struct JsonHostValue {
+            Json json;
+        };
+        auto state = std::make_shared<HostTaskState<JsonHostValue>>();
+        const bool ok = RunHostTask<JsonHostValue>(
+            state,
+            [state, task](std::string* taskError) {
                 try {
-                    produced = task();
+                    state->value.json = task();
                 } catch (const std::exception& exception) {
                     if (taskError != nullptr) {
                         *taskError = std::string("GUI host exception: ") + exception.what();
@@ -414,7 +505,7 @@ struct LiveAgentBridge::Impl {
                 return true;
             },
             error);
-        if (ok && value != nullptr) *value = std::move(produced);
+        if (ok && value != nullptr) *value = std::move(state->value.json);
         return ok;
     }
 
@@ -424,6 +515,13 @@ struct LiveAgentBridge::Impl {
         const std::string message = error.empty() ? std::string(fallback) : error;
         if (IsRevisionConflictError(message)) {
             return MakeError(id, kLiveAgentRevisionConflict, message);
+        }
+        // v1.4.4 (LIVE-R13-09 / host-contract coordination): the host rejects a
+        // read result that cannot fit one 4 MiB NDJSON frame with
+        // kPayloadTooLargeError; answer -32002 (limit exceeded) with the request
+        // id instead of mapping it to a generic -32603.
+        if (StartsWithIgnoreCase(message, kPayloadTooLargeError)) {
+            return MakeError(id, kLimitExceeded, message);
         }
         if (StartsWithIgnoreCase(message, kUntrustedWorkspaceError) ||
             StartsWithIgnoreCase(message, kDirtyBufferError) ||
@@ -483,7 +581,9 @@ struct LiveAgentBridge::Impl {
     Json HandleStatus(const JsonRpcId& id) {
         Json value;
         std::string hostError;
-        if (!RunHostJsonTask([this]() { return host->statusJson(); }, &value, &hostError)) {
+        // LIVE-R13-04: capture the host pointer by value (never `this`/`[&]`), so
+        // a late UI task cannot reach a returned stack frame or the Impl object.
+        if (!RunHostJsonTask([host = host]() { return host->statusJson(); }, &value, &hostError)) {
             return HostFailure(id, hostError, "cannot query the IDE status");
         }
         if (!value.is_object()) value = Json::object();
@@ -504,15 +604,21 @@ struct LiveAgentBridge::Impl {
         const bool activateWindow =
             GetBoolParam(params, "activateWindow", false) && options.allowActivateWindow;
         const std::string pathUtf8 = path::PathToUtf8(resolved);
-        std::int64_t revision = 0;
+        struct OpenHostValue {
+            std::int64_t revision = 0;
+        };
+        auto state = std::make_shared<HostTaskState<OpenHostValue>>();
         std::string hostError;
-        if (!RunHostTask(
-                [&](std::string* error) {
-                    return host->openFile(pathUtf8, focusTab, activateWindow, &revision, error);
+        if (!RunHostTask<OpenHostValue>(
+                state,
+                [host = host, pathUtf8, focusTab, activateWindow, state](std::string* error) {
+                    return host->openFile(pathUtf8, focusTab, activateWindow,
+                                          &state->value.revision, error);
                 },
                 &hostError)) {
             return HostFailure(id, hostError, "cannot open the file");
         }
+        const std::int64_t revision = state->value.revision;
         Json result = Json::object();
         result["revision"] = revision;
         result["path"] = pathUtf8;
@@ -529,16 +635,22 @@ struct LiveAgentBridge::Impl {
             return MakeError(id, kInvalidParams, "startLine/endLine must be integer line numbers");
         }
         const std::string pathUtf8 = path::PathToUtf8(resolved);
-        std::optional<std::pair<std::string, std::int64_t>> content;
+        struct ReadHostValue {
+            std::optional<std::pair<std::string, std::int64_t>> content;
+        };
+        auto state = std::make_shared<HostTaskState<ReadHostValue>>();
         std::string hostError;
-        if (!RunHostTask(
-                [&](std::string* error) {
-                    content = host->readFile(pathUtf8, error);
-                    return content.has_value();
+        if (!RunHostTask<ReadHostValue>(
+                state,
+                [host = host, pathUtf8, state](std::string* error) {
+                    state->value.content = host->readFile(pathUtf8, error);
+                    return state->value.content.has_value();
                 },
                 &hostError)) {
             return HostFailure(id, hostError, "cannot read the file");
         }
+        std::optional<std::pair<std::string, std::int64_t>> content =
+            std::move(state->value.content);
         std::int64_t startLine = -1;
         std::int64_t endLine = -1;
         GetInt64Param(params, "startLine", &startLine);
@@ -617,11 +729,20 @@ struct LiveAgentBridge::Impl {
         const std::string pathUtf8 = path::PathToUtf8(resolved);
         const std::string displayPath =
             WorkspaceRelativePath(fs::path(path::PathFromUtf8(workspaceRoot)), resolved);
-        LiveAgentApplyResult applied;
+        struct ApplyHostValue {
+            LiveAgentApplyResult applied;
+        };
+        auto state = std::make_shared<HostTaskState<ApplyHostValue>>();
         std::string hostError;
-        if (!RunHostTask(
-                [&](std::string* error) {
-                    if (!host->applyEdits(pathUtf8, edits, expectedRevision, &applied, error)) {
+        // LIVE-R13-04: `edits` is moved into the lambda's value capture and the
+        // result is written into the shared state - a timed-out UI task owns
+        // everything it touches and the worker stack frame is irrelevant.
+        if (!RunHostTask<ApplyHostValue>(
+                state,
+                [host = host, pathUtf8, displayPath, edits = std::move(edits), expectedRevision,
+                 state](std::string* error) {
+                    if (!host->applyEdits(pathUtf8, edits, expectedRevision,
+                                          &state->value.applied, error)) {
                         return false;
                     }
                     host->showStatusHint(std::string("外部 Agent 已编辑 ") +
@@ -631,6 +752,7 @@ struct LiveAgentBridge::Impl {
                 &hostError)) {
             return HostFailure(id, hostError, "cannot apply the edits");
         }
+        const LiveAgentApplyResult applied = state->value.applied;
         Json result = Json::object();
         result["path"] = pathUtf8;
         result["newRevision"] = applied.newRevision;
@@ -644,9 +766,14 @@ struct LiveAgentBridge::Impl {
         const int resolveCode = ResolvePathParam(params, &resolved, &pathError);
         if (resolveCode != 0) return MakeError(id, resolveCode, pathError);
         const std::string pathUtf8 = path::PathToUtf8(resolved);
+        auto state = std::make_shared<HostTaskState<NoHostValue>>();
         std::string hostError;
-        if (!RunHostTask([&](std::string* error) { return host->saveFile(pathUtf8, error); },
-                         &hostError)) {
+        if (!RunHostTask<NoHostValue>(
+                state,
+                [host = host, pathUtf8](std::string* error) {
+                    return host->saveFile(pathUtf8, error);
+                },
+                &hostError)) {
             return HostFailure(id, hostError, "cannot save the file");
         }
         Json result = Json::object();
@@ -663,9 +790,13 @@ struct LiveAgentBridge::Impl {
         if (resolveCode != 0) return MakeError(id, resolveCode, pathError);
         const bool force = GetBoolParam(params, "force", false);
         const std::string pathUtf8 = path::PathToUtf8(resolved);
+        auto state = std::make_shared<HostTaskState<NoHostValue>>();
         std::string hostError;
-        if (!RunHostTask(
-                [&](std::string* error) { return host->closeFile(pathUtf8, force, error); },
+        if (!RunHostTask<NoHostValue>(
+                state,
+                [host = host, pathUtf8, force](std::string* error) {
+                    return host->closeFile(pathUtf8, force, error);
+                },
                 &hostError)) {
             return HostFailure(id, hostError, "cannot close the file");
         }
@@ -684,16 +815,22 @@ struct LiveAgentBridge::Impl {
             return MakeError(id, kInvalidParams, "line/limit must be integers");
         }
         const std::string pathUtf8 = path::PathToUtf8(resolved);
-        std::optional<std::pair<std::string, std::int64_t>> content;
+        struct ReadHostValue {
+            std::optional<std::pair<std::string, std::int64_t>> content;
+        };
+        auto state = std::make_shared<HostTaskState<ReadHostValue>>();
         std::string hostError;
-        if (!RunHostTask(
-                [&](std::string* error) {
-                    content = host->readFile(pathUtf8, error);
-                    return content.has_value();
+        if (!RunHostTask<ReadHostValue>(
+                state,
+                [host = host, pathUtf8, state](std::string* error) {
+                    state->value.content = host->readFile(pathUtf8, error);
+                    return state->value.content.has_value();
                 },
                 &hostError)) {
             return HostFailure(id, hostError, "cannot read the file");
         }
+        std::optional<std::pair<std::string, std::int64_t>> content =
+            std::move(state->value.content);
         std::int64_t line = 0;
         std::int64_t limit = 0;
         GetInt64Param(params, "line", &line);
@@ -736,11 +873,18 @@ struct LiveAgentBridge::Impl {
         edit.endColumn = 0;
         edit.newText = std::move(content);
         edits.push_back(std::move(edit));
-        LiveAgentApplyResult applied;
+        struct ApplyHostValue {
+            LiveAgentApplyResult applied;
+        };
+        auto state = std::make_shared<HostTaskState<ApplyHostValue>>();
         std::string hostError;
-        if (!RunHostTask(
-                [&](std::string* error) {
-                    if (!host->applyEdits(pathUtf8, edits, -1, &applied, error)) return false;
+        if (!RunHostTask<ApplyHostValue>(
+                state,
+                [host = host, pathUtf8, displayPath, edits = std::move(edits),
+                 state](std::string* error) {
+                    if (!host->applyEdits(pathUtf8, edits, -1, &state->value.applied, error)) {
+                        return false;
+                    }
                     host->showStatusHint(std::string("外部 Agent 已写入 ") +
                                          (displayPath.empty() ? pathUtf8 : displayPath));
                     return true;
@@ -748,6 +892,7 @@ struct LiveAgentBridge::Impl {
                 &hostError)) {
             return HostFailure(id, hostError, "cannot write the file");
         }
+        const LiveAgentApplyResult applied = state->value.applied;
         Json result = Json::object();
         result["path"] = pathUtf8;
         result["revision"] = applied.newRevision;
@@ -783,10 +928,14 @@ struct LiveAgentBridge::Impl {
                              SanitizeForError(method.substr(0, kMaxMethodNameEcho)));
     }
 
-    // Parses one NDJSON line and produces at most one reply frame.
+    // Parses one NDJSON line and produces at most one reply frame. `outRequestId`
+    // receives the id of the originating request: the response-cap handler in
+    // ConnectionWorker reuses it so an over-limit response error keeps `id`
+    // (LIVE-R13-09 - it used to be emitted as `"id": null`).
     void HandleFrame(LiveAgentConnectionState* state, const std::string& line,
-                     std::string* outFrame) {
+                     std::string* outFrame, JsonRpcId* outRequestId) {
         if (outFrame == nullptr) return;
+        if (outRequestId != nullptr) *outRequestId = JsonRpcId{};
         std::string parseError;
         const std::optional<JsonRpcMessage> parsed = parseLine(line, &parseError);
         if (!parsed.has_value()) {
@@ -800,6 +949,7 @@ struct LiveAgentBridge::Impl {
             return;
         }
         if (parsed->kind != MessageKind::Request) return;  // notifications/responses ignored
+        if (outRequestId != nullptr) *outRequestId = parsed->id;
         const Json response = DispatchRequest(state, *parsed);
         if (!response.is_null()) *outFrame = encodeFrame(response);
     }
@@ -815,7 +965,7 @@ struct LiveAgentBridge::Impl {
             return;
         }
         std::vector<char> chunk(kPipeBufferBytes);
-        NdjsonFramer framer(limits::kAcpMaxLineBytes);
+        NdjsonFramer framer(kLiveAgentMaxRequestFrameBytes);
         std::vector<std::string> lines;
         LiveAgentConnectionState state;
         bool stopped = false;
@@ -832,12 +982,16 @@ struct LiveAgentBridge::Impl {
                 framer.feed(std::string_view(chunk.data(), readBytes), &lines, &frameError);
             for (const std::string& line : lines) {
                 std::string outFrame;
-                HandleFrame(&state, line, &outFrame);
+                JsonRpcId requestId;
+                HandleFrame(&state, line, &outFrame, &requestId);
                 if (outFrame.empty()) continue;
-                if (outFrame.size() > limits::kAcpMaxLineBytes) {
+                if (outFrame.size() > kLiveAgentMaxResponseBytes) {
+                    // LIVE-R13-09: the response-cap rejection still carries the
+                    // original request id, and the connection keeps serving the
+                    // remaining frames of the batch.
                     outFrame = encodeFrame(MakeError(
-                        JsonRpcId{}, kLimitExceeded,
-                        "the response exceeds the 4 MiB NDJSON frame limit"));
+                        requestId, kLimitExceeded,
+                        "the response exceeds the 4 MiB NDJSON response limit"));
                 }
                 if (!OverlappedWriteAll(pipe, event, stopEvent, outFrame.data(),
                                         outFrame.size(), &stopped)) {
@@ -890,8 +1044,15 @@ struct LiveAgentBridge::Impl {
                 ::Sleep(15);
                 continue;
             }
+            // LIVE-R13-07: the *first* instance is created with
+            // FILE_FLAG_FIRST_PIPE_INSTANCE, so a pre-created squatter pipe with
+            // our name makes Start() fail closed (ERROR_ACCESS_DENIED) instead of
+            // silently attaching our token to an attacker-owned server. Further
+            // instances of our own multi-instance pipe must omit the flag.
+            DWORD pipeOpenMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+            if (!pipeReady.load()) pipeOpenMode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
             HANDLE pipe = ::CreateNamedPipeW(
-                pipeNameWide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                pipeNameWide.c_str(), pipeOpenMode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 maxInstances, static_cast<DWORD>(kPipeBufferBytes),
                 static_cast<DWORD>(kPipeBufferBytes), 0, &attributes);
@@ -957,20 +1118,32 @@ struct LiveAgentBridge::Impl {
         ::LocalFree(descriptor);
     }
 
+    // True when `file` is a readable manifest that belongs to THIS bridge
+    // instance (same pid AND same 256-bit session token). Used before deleting
+    // anything: LIVE-R13-11 closed the TOCTOU/foreign-deletion hole where
+    // Stop() unconditionally deleted live-agent-<pid>.json.
+    bool ManifestBelongsToThisInstance(const fs::path& file) const {
+        std::string readError;
+        const std::optional<LiveAgentManifest> manifest =
+            LiveAgentBridge::ReadManifestFile(file, &readError);
+        if (!manifest.has_value()) return false;
+        return manifest->pid == pid && ConstantTimeEquals(manifest->token, token);
+    }
+
     // Removes our own manifest and (only when it still points at us) the
-    // latest-pointer live-agent.json. Files owned by a live sibling instance are
-    // never touched.
+    // latest-pointer live-agent.json. Files owned by a live sibling instance (or
+    // tampered/copied manifests) are never touched. Idempotent: the paths are
+    // cleared after the first call, so a second Stop() is a no-op.
     void RemoveOwnManifests() {
         std::error_code ec;
         if (!manifestPath.empty()) {
-            std::filesystem::remove(manifestPath, ec);
+            if (ManifestBelongsToThisInstance(manifestPath)) {
+                std::filesystem::remove(manifestPath, ec);
+            }
             manifestPath.clear();
         }
         if (!latestPath.empty()) {
-            std::string readError;
-            const std::optional<LiveAgentManifest> latest =
-                LiveAgentBridge::ReadManifestFile(latestPath, &readError);
-            if (latest.has_value() && latest->pid == pid) {
+            if (ManifestBelongsToThisInstance(latestPath)) {
                 std::filesystem::remove(latestPath, ec);
             }
             latestPath.clear();
@@ -1011,6 +1184,13 @@ bool LiveAgentBridge::Start(std::string* error) {
     if (error != nullptr) error->clear();
     Impl& impl = *impl_;
     if (impl.running.load()) return true;
+    // v1.4.4 (LIVE-R13-10 re-entrancy): never assign over a joinable
+    // `std::thread` member - that is undefined/terminating on the debug CRT. A
+    // half-finished previous attempt is fully stopped first, which makes
+    // Start()/Stop() safe to call in any order.
+    if (impl.acceptThread.joinable()) {
+        Stop();
+    }
     if (impl.host == nullptr) {
         if (error != nullptr) *error = "the live-agent host is not configured";
         return false;
@@ -1091,7 +1271,9 @@ bool LiveAgentBridge::Start(std::string* error) {
     impl.manifestPath = impl.options.manifestDirectory / ("live-agent-" +
                                                           std::to_string(impl.pid) + ".json");
     impl.latestPath = impl.options.manifestDirectory / "live-agent.json";
-    impl.acceptThread = std::thread([&impl]() { impl.AcceptLoop(); });
+    // v1.4.4 (LIVE-R13-04): capture the Impl object by pointer value - the
+    // thread only runs while this object lives (Stop()/the destructor join it).
+    impl.acceptThread = std::thread([implPtr = &impl]() { implPtr->AcceptLoop(); });
     HANDLE waits[2] = {impl.readyEvent, impl.failedEvent};
     const DWORD wait = ::WaitForMultipleObjects(2, waits, FALSE, kStartReadyTimeoutMs);
     if (wait != WAIT_OBJECT_0) {
@@ -1100,7 +1282,14 @@ bool LiveAgentBridge::Start(std::string* error) {
         return failWith(reason);
     }
     // ---- atomic discovery manifests --------------------------------------
-    EnsureOwnerOnlyDirectory(impl.options.manifestDirectory);
+    // LIVE-R13-07: the run directory must carry the protected owner-only DACL
+    // (repairing a pre-existing weak one); a DACL we cannot set is a hard
+    // Start() failure - there is no nullptr Fail-Open fallback any more.
+    std::string directoryError;
+    if (!EnsureOwnerOnlyDirectory(impl.options.manifestDirectory, &directoryError)) {
+        return failWith(directoryError.empty() ? "cannot secure the manifest directory"
+                                               : directoryError);
+    }
     (void)LiveAgentBridge::CleanupDeadManifests(impl.options.manifestDirectory);
     LiveAgentManifest manifest;
     manifest.pid = impl.pid;
@@ -1198,6 +1387,8 @@ std::string LiveAgentBridge::GenerateSessionToken(std::string* error) {
         token[index * 2] = kHexDigits[raw[index] >> 4];
         token[index * 2 + 1] = kHexDigits[raw[index] & 0x0F];
     }
+    // LIVE-R13-11: the raw CSPRNG bytes must not linger on the stack.
+    ::SecureZeroMemory(raw, sizeof(raw));
     return token;
 }
 
@@ -1269,7 +1460,18 @@ bool LiveAgentBridge::WriteManifestAtomically(const fs::path& target, const Json
     if (error != nullptr) error->clear();
     const fs::path directory =
         target.has_parent_path() ? target.parent_path() : fs::path(L".");
-    EnsureOwnerOnlyDirectory(directory);
+    // LIVE-R13-07: Fail-Open is forbidden. A directory whose protected
+    // owner-only DACL cannot be (re)applied is a hard failure, and a missing
+    // security descriptor aborts instead of creating a default-ACL file that
+    // would leak the plaintext session token to other local users.
+    std::string directoryError;
+    if (!EnsureOwnerOnlyDirectory(directory, &directoryError)) {
+        if (error != nullptr) {
+            *error = directoryError.empty() ? "the manifest directory is not secure"
+                                            : directoryError;
+        }
+        return false;
+    }
     std::error_code ec;
     if (!fs::is_directory(directory, ec) || ec) {
         if (error != nullptr) *error = "the manifest directory is not available";
@@ -1283,15 +1485,18 @@ bool LiveAgentBridge::WriteManifestAtomically(const fs::path& target, const Json
     const fs::path tempPath = directory / tempName;
     const std::string bytes = json.dump(2) + "\n";
     PSECURITY_DESCRIPTOR descriptor = MakeOwnerOnlyDescriptor();
+    if (descriptor == nullptr) {
+        if (error != nullptr) *error = "the owner-only manifest DACL cannot be created";
+        return false;
+    }
     SECURITY_ATTRIBUTES attributes{};
     attributes.nLength = sizeof(attributes);
     attributes.bInheritHandle = FALSE;
     attributes.lpSecurityDescriptor = descriptor;
-    HANDLE file = ::CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0,
-                                descriptor != nullptr ? &attributes : nullptr, CREATE_ALWAYS,
+    HANDLE file = ::CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, &attributes, CREATE_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    ::LocalFree(descriptor);
     if (file == nullptr || file == INVALID_HANDLE_VALUE) {
-        if (descriptor != nullptr) ::LocalFree(descriptor);
         if (error != nullptr) *error = "the manifest temp file cannot be created";
         return false;
     }
@@ -1300,10 +1505,16 @@ bool LiveAgentBridge::WriteManifestAtomically(const fs::path& target, const Json
         ::WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     (void)::FlushFileBuffers(file);
     ::CloseHandle(file);
-    if (descriptor != nullptr) ::LocalFree(descriptor);
     if (wrote == FALSE || written != bytes.size()) {
         (void)::DeleteFileW(tempPath.c_str());
         if (error != nullptr) *error = "the manifest cannot be written";
+        return false;
+    }
+    // Verify (not assume) that the freshly created file carries the protected
+    // owner-only DACL before it is published under the real name.
+    if (!ApplyOwnerOnlyAcl(tempPath)) {
+        (void)::DeleteFileW(tempPath.c_str());
+        if (error != nullptr) *error = "the manifest file ACL cannot be secured";
         return false;
     }
     if (::MoveFileExW(tempPath.c_str(), target.c_str(),

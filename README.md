@@ -3,15 +3,39 @@
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
 > 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.4.3`（十二次审查：ACP env 隔离、MSVC 迁移、LSP 原子同步、TOML 引号表头、Agent 面板细节、QuickJump IME 守卫；新增 EXT-AGENT-01 外部 Agent 前后台活体接口；Track B 正式 CANCELLED）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.4.4`（十三次审查：活体接口 12 项收敛——列偏移/文末哨兵、未打开与新建文件、openTabs 对象契约、栈 UAF、WorkspaceTrust/权限模式、非模态无抢焦点、D:P DACL、生命期、DoS/EOF、令牌/队列）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）· `...-012`（十三次）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [docs/SBOM.md](docs/SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
 ---
 
-## 0.0 v1.4.3 十二次审查整改要点
+## 0.0 v1.4.4 十三次审查整改要点（活体接口收敛）
+
+- **数据正确性**：修复 UTF-16 列偏移翻倍（`byte = cursor`），ASCII/中文/Emoji 从第 5 列起编辑逐位精确；
+  `kLiveAgentEndOfDocument` 映射文末，`fs/write_text_file` 整文覆盖 0 旧末行残留。
+- **未打开/新建文件**：`applyEdits`/`fs/write_text_file`/`saveFile` 自动打开未打开文件，并可在受信工作区
+  新建文件（自动递归创建子目录），保持单步 `Ctrl+Z` 事务。
+- **协议契约**：`ide/status.openTabs` 返回 `{uri,path,revision,dirty,languageId}` 对象数组，无活动标签
+  `activeTab:null`，脏关闭返回 `-32000`（`dirty buffer` 前缀）。
+- **内存安全**：`RunHostTask` 全值捕获 + `ResultState/abandoned`（30s 超时/Stop 退栈后迟到任务安全丢弃）；
+  `--acp-attach` writer 状态装箱 `shared_ptr` + 可取消读（50 轮 stdin EOF + 5 轮主窗先消失 0 UAF）。
+- **安全门禁**：未受信工作区/`readOnly` 100% 拒绝；默认 `confirmWrite=true` 时非交互通道只读、
+  `confirmWrite=false` 才可写（fail-closed，需求单语义）；管道首实例独占 + `D:P(A;;GA;;;OW)`，DACL 失败
+  即 Start 失败；令牌 size_t 比对 + 擦除 + manifest 身份校验。
+- **后台非模态**：静默原语 `openFileQuietly/saveTabQuietly/closeTabQuietly` 0 MessageBoxW、不抢焦点不切
+  标签；最小化后台编辑实测可行。
+- **生命期/DoS/收口**：切目录重建桥、关文件夹/退出先停桥；17 MiB 文件 15 ms 预检拒读；超 4 MiB 响应保留
+  原 id；EOF 纯追加触发 `notifyChange`；`queueUiTask` 不再静默丢任务。
+- **验证**：三配置 ctest 14/14、Release 752 用例/1,717,757 断言、ASan 0 告警；双包 6,417.5/6,433.5 KB
+  （余量仅 82.5/66.5 KB，已贴红线）；冷启动 8 次中位 114.4 ms（1 次 169.2 ms 环境抖动，如实披露）；
+  新增 `tools/live_agent_e2e.sh` 对打包 EXE 全链路 E2E **ALL PASS**。
+
+> 验收截图见 `docs/screenshots/v144-*.png`；整改记录见 [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) §17，
+> 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-100`–`RAC-105`）。
+
+## 0.0.1 v1.4.3 十二次审查要点（历史里程碑）
 
 - **ACP 环境变量隔离**：改程序路径（键入/粘贴/浏览/下拉切换）即清 `selectedProfile`，`Launch()` 双因子
   （索引 + `EqualI(program)`）校验，旧档案 `env` 不再注入新程序；`(program,argumentsText)` 精确匹配
@@ -34,7 +58,7 @@
 > 验收截图见 `docs/screenshots/v143-*.png`；整改记录见 [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) §16，
 > 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-93`–`RAC-99`）。
 
-## 0.0.1 v1.4.2 十一次审查要点（历史里程碑）
+## 0.0.2 v1.4.2 十一次审查要点（历史里程碑）
 
 - **ACP 对话多行截断根治**：DirectWrite 测高与绘制统一使用 `SetWordWrapping`，长绝对路径/多段回复按实测
   行高完整撑开，下一条消息不再被腰斩压盖（截图 `v142-agent-demo.png`）。
@@ -60,7 +84,7 @@
 > 验收截图见 `docs/screenshots/v142-*.png`；整改记录见 [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) §15，
 > 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-84`–`RAC-91`）。
 
-## 0.0.2 v1.4.1 十次审查要点（历史里程碑）
+## 0.0.3 v1.4.1 十次审查要点（历史里程碑）
 
 - **工具链管理器预设下拉与表单可用化**：预设下拉改为顶层覆盖绘制（永不与底部动作按钮同层竞争），
   空间不足自动向上展开，超过 8 个预设可滚轮/方向键滚动选择；二次点击关闭、点外不穿透、无双悬停；
@@ -90,7 +114,7 @@
 > 验收截图见 `docs/screenshots/v141-*.png`；整改记录见 [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) §14，
 > 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-71`–`RAC-83`）。
 
-## 0.0.3 v1.4.0 九次审查要点（历史里程碑）
+## 0.0.4 v1.4.0 九次审查要点（历史里程碑）
 
 - **折叠后滚屏白屏根治（P0）**：拆分“视觉行索引”与“文档逻辑行号”，12 处绘制/布局路径不再二次映射；
   折叠后滚屏 200+ 行零白屏（截图 `v140-fold-collapsed-scrolled.png` 经像素门禁）。同时修复右移越过折叠
@@ -119,7 +143,7 @@
 > 验收截图见 `docs/screenshots/v140-*.png`；整改记录见 [docs/REMEDIATION-REPORT.md](docs/REMEDIATION-REPORT.md) §13，
 > 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-61`–`RAC-70`）。
 
-## 0.0.4 v1.3.0 体积治理与交互重构要点（历史里程碑）
+## 0.0.5 v1.3.0 体积治理与交互重构要点（历史里程碑）
 
 - **体积回落约 71%**：程序由 `21,030 KB` 降至 **`6,165.5 KB`（standalone）/ `6,186.5 KB`（portable）**（≤ `6,500 KB` 门禁）。做法是把 17 门
   Tree-sitter 语法的大型解析表从 `.rdata` 移出为构建期压缩负载，运行期首次使用时解压进 `malloc` 堆块（不是 `.bss`），构建期用文档化 Windows Compression API（LZMS）
@@ -175,9 +199,9 @@
 | [docs/BUILD-PERF.md](docs/BUILD-PERF.md) | 零 `vcvars` 缓存直注 vs 传统基线对比实测 |
 | [docs/LSP-VERIFICATION.md](docs/LSP-VERIFICATION.md) | mock LSP 协议/熔断/进程清理端到端验证 |
 
-![深色主题与多语言语法高亮](docs/screenshots/v143-demo-cs.png)
+![深色主题与多语言语法高亮](docs/screenshots/v144-demo-cs.png)
 
-> v1.4.3 实机截图（Soft Slate Dark 主题、自绘标签/面包屑、C# 语法高亮、可折叠行号槽、状态栏）。
+> v1.4.4 实机截图（Soft Slate Dark 主题、自绘标签/面包屑、C# 语法高亮、可折叠行号槽、状态栏）。
 > 像素级校验（`tools/check_highlight_colors.py`）与全部视觉证据见 `docs/ACCEPTANCE.md` §2。
 
 ---
@@ -232,15 +256,15 @@ ctest --test-dir build/debug -C Debug --output-on-failure
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
 
-最终一轮测试结果（2026-11-26，v1.4.3）：Debug / Release / ASan-RelWithDebInfo 三配置
+最终一轮测试结果（2026-11-27，v1.4.4）：Debug / Release / ASan-RelWithDebInfo 三配置
 **14/14 测试目标 100% 通过**（含 `npide_bench`、ACP、活体接口 mock 客户端）。Release 下单元/UI/ACP 共
-**711 个用例、989,284 条断言**（PieceTable 随机一致性对照占 96.8 万条），另有 fuzz 6 用例 727,934 条
-随机断言与 bench 9 用例；合计 726 用例 / 1,717,296 断言。ASan 0 告警，Release `/W4` 零警告。
+**737 个用例、989,745 条断言**（PieceTable 随机一致性对照占 96.8 万条），另有 fuzz 6 用例 727,934 条
+随机断言与 bench 9 用例；合计 752 用例 / 1,717,757 断言。ASan 0 告警，Release `/W4` 零警告。
 详细数字见 `docs/ACCEPTANCE.md` §6（以该表为准）。
 
 > **体积门禁**：发布产物 `NotePadLiteIDE.exe` 必须 ≤ `6,500 KB`（`SIZE-R8-01`）。该门禁同时由
 > `tests/ui/ui_binary_size_test.cpp`（Release 断言）、`tools/package.ps1`（打包前后双校验）与
-> `tools/verify_all.sh` 强制执行。实测 v1.4.3：standalone `6,370.5 KB` / portable `6,386 KB`（余量 129.5/114 KB，已逼近）。
+> `tools/verify_all.sh` 强制执行。实测 v1.4.4：standalone `6,417.5 KB` / portable `6,433.5 KB`（余量仅 82.5/66.5 KB，已贴红线）。
 
 ### 2.3 双形态打包（Q-05 / `NPIDE_STANDALONE_EMBED_ONLY`）
 
@@ -386,7 +410,7 @@ ctest --test-dir build/debug -C Debug --output-on-failure   # 全量
 ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 ```
 
-验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-99`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
+验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-105`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
 
 ---
 
@@ -403,6 +427,16 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
   `SR-18`）** 详见 `docs/REMEDIATION-REPORT.md` §12。
 - `tools/capture_v130_matrix.sh` 生成 30+ 张截图，对全部代码截图执行像素色彩断言，并强制校验
   字体下拉/全部标签下拉/快捷键映射弹层/折叠前后差异/设置 4 子页互异等交互证据。
+
+## 5.1 v1.4.4 十三次审查修复要点
+
+- **数据/协议（`LIVE-R13-01/02/03`）**：列偏移翻倍与文末哨兵、自动打开/新建文件（含子目录）、`openTabs`
+  对象数组/`activeTab:null`/`dirty buffer` 错误码。
+- **内存与安全（`LIVE-R13-04/05/07/10/11`）**：`RunHostTask` 全值捕获+abandoned、`--acp-attach` 共享态、
+  WorkspaceTrust/readOnly/confirmWrite 门禁、`FILE_FLAG_FIRST_PIPE_INSTANCE`+`D:P` DACL、令牌比对/擦除、
+  manifest 身份校验。
+- **后台与生命期（`LIVE-R13-06/08/09/12`）**：quiet 原语无弹窗不抢焦点、切目录/关文件夹/退出停桥、
+  `file_size` 预检+超限保留 id+EOF `notifyChange`、队列不丢任务、8s 状态栏提示。
 
 ## 5.1 v1.4.3 十二次审查修复要点
 

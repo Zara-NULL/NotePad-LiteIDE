@@ -308,11 +308,11 @@ void MainWindow::openFolder(const std::filesystem::path& path) {
     rebuildBreadcrumbs();
     updateStatusBar();
     relayoutAndPaint();
-    // v1.4.3 (EXT-AGENT-01 / SR-32 / RAC-99): a folder opened after launch also
-    // brings up the opt-in live-agent interface (never before a real workspace).
-    if (services_ != nullptr && services_->settings.acp.externalAgentApi) {
-        startLiveAgentBridge();
-    }
+    // v1.4.4 (LIVE-R13-08 / SR-35): workspaceRoot_ and the LSP/trust policy now
+    // point at the new folder, so rebind the live-agent bridge to it. The v1.4.3
+    // direct startLiveAgentBridge() early-returned while the previous listener was
+    // still running and kept serving the old root (old run/live-agent.json).
+    restartLiveAgentBridgeForWorkspace();
 }
 
 int MainWindow::findTabForPath(const std::filesystem::path& path) const {

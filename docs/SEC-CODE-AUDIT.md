@@ -605,3 +605,31 @@ USERPROFILE 等）继续由 `SanitizeEnv` 屏蔽。回归断言：A 档案 env �
 - `dist/**` 不再残留运行期 `userdata/`（含会话/日志）；`verify_all.sh` 运行后主动清理；打包前整体清空。
 - 脚本零私人路径、CMake/版本单一来源、SBOM 打包前重生成并断言版本一致；`integration_check` 增加
   `npide_acp_obj` 并把并行度限制为 4（避免构建机过载）。
+
+## 22 v1.4.4 安全复核增补（十三次审查）
+
+### 22.1 活体接口信任门禁（`LIVE-R13-05` / `SR-34`）
+
+- 全部文档操作（read/open/applyEdits/save/close/fs-*）入口硬校验 `workspaceTrusted()`；未受信工作区
+  返回以 `kUntrustedWorkspaceError` 开头的 -32000，**传输层仍启动**以便返回结构化错误（不暴露文件内容）。
+- `trustPolicy()` 永不为 null：无缓存时按当前 workspaceRoot 构造只读快照，`extraBlockedRoots`（受限盘/
+  UNC 根）始终生效。
+- **写权限**：`permissionMode == "readOnly"` 拒绝一切写；默认 `confirmWrite=true` 时非交互活体通道按只读
+  处理（无法弹权限卡），只有用户显式设置 `confirmWrite=false`（预授权）才允许 write/apply/save。
+- 路径经 `ResolveWorkspacePath`（workspace 逃逸/junction/`.ssh`/`.gnupg`/`.aws`/`.env`/`CON` 拒绝）。
+
+### 22.2 管道与清单加固（`LIVE-R13-07` / `LIVE-R13-11` / `SR-34`）
+
+- 首实例 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防抢占；SDDL `D:P(A;;GA;;;OW)` 仅 OWNER RIGHTS 且阻断父目录
+  ACE 继承；DACL 构造/设置失败即 `Start()` 失败（移除所有 `nullptr` Fail-Open）。
+- 256-bit 令牌 CSPRNG 生成；比对使用 `std::size_t` 长度异或 + 全字节累积（防长度截断旁路）；`raw` 令牌
+  `SecureZeroMemory` 擦除；manifest 删除前读回并校验 pid+token 属于本实例（防 TOCTOU 误删）。
+- 4 MiB 出站响应上限与 4 MiB 入站帧上限分别常量化；超限响应保留原请求 id（便于客户端关联）且不影响
+  同连接后续请求。
+
+### 22.3 非模态与 DoS（`LIVE-R13-06` / `LIVE-R13-09` / `BR-110`）
+
+- 外部接口专用 quiet 原语绝不弹 `MessageBoxW`、`focusTab=false` 不切标签/不抢焦点；后台/最小化仍可编辑
+  （实测 `foreground=0,minimized=1`）。
+- `readFile` 先 `file_size` 预检（17 MiB 15 ms 拒绝），避免整盘读入内存 DoS；队列满时同步执行/不丢弃，
+  防止请求 30 s 挂死；EOF 纯追加也派发 LSP `notifyChange`，避免内存与磁盘/诊断不一致。

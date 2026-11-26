@@ -21,6 +21,16 @@
 // The UI is not involved: FakeHost implements LiveAgentHost with an in-memory
 // document map, so the whole transport + security gate is verifiable headlessly.
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+
+#ifdef _DEBUG
+#include <crtdbg.h>
+#endif
+
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 
 #include <algorithm>
 #include <atomic>
@@ -50,6 +60,49 @@ using namespace npide::acp;
 using npide::path::PathToUtf8;
 
 namespace {
+
+// ---------------------------------------------------------------- test runtime
+// v1.4.4 hardening: this test binary must never pop up a modal "Debug Error!
+// abort() has been called" dialog on a CI/agent host (it blocks the process and
+// swallows the real diagnostic). Route CRTs reports to stderr, disable the abort
+// message box, and install a terminate handler that prints the escaping
+// exception before aborting so the root cause is visible in ctest output.
+// Only this test executable links this translation unit.
+void ReportFatalTerminate() {
+    std::fputs("[npide_test_acp] std::terminate called\n", stderr);
+    try {
+        const std::exception_ptr current = std::current_exception();
+        if (current != nullptr) std::rethrow_exception(current);
+    } catch (const std::exception& exception) {
+        std::fprintf(stderr, "[npide_test_acp] escaping exception: %s\n", exception.what());
+    } catch (...) {
+        std::fputs("[npide_test_acp] escaping non-std exception\n", stderr);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+
+struct TestRuntimeHardening {
+    TestRuntimeHardening() {
+        // Diagnostics must survive an abort even when stdout/stderr is a pipe
+        // (ctest captures them): fully buffered streams would lose every message.
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+#ifdef _DEBUG
+        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+        _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+        _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+#endif
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        _set_error_mode(_OUT_TO_STDERR);
+        std::set_terminate(&ReportFatalTerminate);
+    }
+};
+
+TestRuntimeHardening g_testRuntimeHardening;
 
 // ---------------------------------------------------------------- scratch dir
 
@@ -114,9 +167,36 @@ public:
     explicit FakeHost(fs::path workspace) : workspaceRoot_(PathToUtf8(workspace)) {}
 
     void postTask(std::function<void()> task) override {
-        // The bridge worker already serialises per connection; run inline so the
-        // unit test is deterministic (no GUI thread needed).
+        // v1.4.4 (LIVE-R13-04): the default is still "run inline" so every
+        // pre-existing test stays deterministic. `setDeferTasks(true)` models a
+        // frozen UI message loop: the bridge times out, returns and unwinds its
+        // stack; the test then pumps the deferred task manually and asserts the
+        // abandoned late task never touches the host or a dead stack slot.
+        if (deferTasks_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(deferredMutex_);
+            deferredTasks_.push_back(std::move(task));
+            return;
+        }
         task();
+    }
+
+    void setDeferTasks(bool defer) { deferTasks_.store(defer, std::memory_order_release); }
+
+    // Executes every task the "frozen" UI thread is still sitting on and returns
+    // how many were pumped.
+    std::size_t runDeferredTasks() {
+        std::vector<std::function<void()>> tasks;
+        {
+            std::lock_guard<std::mutex> lock(deferredMutex_);
+            tasks.swap(deferredTasks_);
+        }
+        for (std::function<void()>& task : tasks) task();
+        return tasks.size();
+    }
+
+    std::size_t pendingDeferredTasks() {
+        std::lock_guard<std::mutex> lock(deferredMutex_);
+        return deferredTasks_.size();
     }
 
     std::string workspaceRoot() const override { return workspaceRoot_; }
@@ -126,6 +206,12 @@ public:
 
     std::optional<std::pair<std::string, std::int64_t>> readFile(const std::string& path,
                                                                  std::string* error) override {
+        // v1.4.4 (LIVE-R13-09 host-contract coordination): simulate the host
+        // refusing a >4 MiB payload before any byte reaches the wire.
+        if (failReadPayloadTooLarge_.load(std::memory_order_acquire)) {
+            if (error != nullptr) *error = std::string(kPayloadTooLargeError);
+            return std::nullopt;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         const auto found = documents_.find(path);
         if (found != documents_.end()) {
@@ -246,6 +332,7 @@ public:
 
     Json statusJson() override {
         std::lock_guard<std::mutex> lock(mutex_);
+        ++statusCalls;
         Json tabs = Json::array();
         for (const auto& entry : documents_) {
             Json tab = Json::object();
@@ -276,9 +363,11 @@ public:
     std::size_t openCalls = 0;
     std::size_t saveCalls = 0;
     std::size_t closeCalls = 0;
+    std::size_t statusCalls = 0;
     bool lastFocusTab = false;
     bool lastActivateWindow = true;
     std::vector<std::string> hints;
+    std::atomic<bool> failReadPayloadTooLarge_{false};
 
 private:
     struct FakeDocument {
@@ -318,6 +407,9 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, FakeDocument> documents_;
     std::string workspaceRoot_;
+    std::atomic<bool> deferTasks_{false};
+    std::mutex deferredMutex_;
+    std::vector<std::function<void()>> deferredTasks_;
 };
 
 // ---------------------------------------------------------------- pipe client
@@ -445,6 +537,98 @@ std::optional<Json> Initialize(PipeClient& client, const std::string& token) {
     return (*response)["result"];
 }
 
+// v1.4.4 (LIVE-R13-07): true when `path` carries a protected DACL that contains
+// no inherited ACE and no `Everyone` allow ACE (i.e. the SDDL `D:P(A;;GA;;;OW)`
+// applied by the bridge). Used to prove the pre-existing weak run/ directory was
+// repaired and that the manifest files are owner-only.
+bool AclIsProtectedOwnerOnly(const fs::path& path, std::string* detail) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    const DWORD status =
+        ::GetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+                                &descriptor);
+    if (status != ERROR_SUCCESS || descriptor == nullptr) {
+        if (detail != nullptr) *detail = "GetNamedSecurityInfoW failed (" + std::to_string(status) + ")";
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    bool ok = ::GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE &&
+              (control & SE_DACL_PROTECTED) != 0;
+    ACL_SIZE_INFORMATION sizeInfo{};
+    if (dacl == nullptr ||
+        ::GetAclInformation(dacl, &sizeInfo, sizeof(sizeInfo), AclSizeInformation) == FALSE) {
+        ::LocalFree(descriptor);
+        if (detail != nullptr) *detail = "DACL missing or unreadable";
+        return false;
+    }
+    BYTE everyone[SECURITY_MAX_SID_SIZE]{};
+    DWORD everyoneSize = static_cast<DWORD>(sizeof(everyone));
+    const bool haveEveryone =
+        ::CreateWellKnownSid(WinWorldSid, nullptr, everyone, &everyoneSize) != FALSE;
+    for (DWORD index = 0; ok && index < sizeInfo.AceCount; ++index) {
+        void* rawAce = nullptr;
+        if (::GetAce(dacl, index, &rawAce) == FALSE || rawAce == nullptr) {
+            ok = false;
+            break;
+        }
+        const auto* header = static_cast<const ACE_HEADER*>(rawAce);
+        if ((header->AceFlags & INHERITED_ACE) != 0) {
+            if (detail != nullptr) *detail = "inherited ACE present";
+            ok = false;
+            break;
+        }
+        if (haveEveryone && header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+            const auto* sid = reinterpret_cast<const SID*>(&allowed->SidStart);
+            if (::EqualSid(const_cast<SID*>(sid), everyone) != FALSE) {
+                if (detail != nullptr) *detail = "Everyone ACE present";
+                ok = false;
+            }
+        }
+    }
+    ::LocalFree(descriptor);
+    return ok;
+}
+
+// Replaces the DACL of `directory` with an inheritable Everyone-full-control ACE
+// (a realistic "weak / pre-created run dir" scenario).
+bool MakeDirectoryWeakAcl(const fs::path& directory, std::string* error) {
+    PSID everyone = nullptr;
+    SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY;
+    if (::AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0,
+                                   &everyone) == FALSE) {
+        if (error != nullptr) *error = "AllocateAndInitializeSid failed";
+        return false;
+    }
+    EXPLICIT_ACCESSW entry{};
+    entry.grfAccessPermissions = GENERIC_ALL;
+    entry.grfAccessMode = SET_ACCESS;
+    entry.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    entry.Trustee.ptstrName = static_cast<LPWSTR>(everyone);
+    PACL dacl = nullptr;
+    const DWORD entriesStatus = ::SetEntriesInAclW(1, &entry, nullptr, &dacl);
+    bool ok = false;
+    if (entriesStatus == ERROR_SUCCESS) {
+        const DWORD status = ::SetNamedSecurityInfoW(
+            const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr,
+            dacl, nullptr);
+        ok = status == ERROR_SUCCESS;
+        if (!ok && error != nullptr) {
+            *error = "SetNamedSecurityInfoW failed (" + std::to_string(status) + ")";
+        }
+    } else if (error != nullptr) {
+        *error = "SetEntriesInAclW failed (" + std::to_string(entriesStatus) + ")";
+    }
+    if (dacl != nullptr) ::LocalFree(dacl);
+    ::FreeSid(everyone);
+    return ok;
+}
+
 // ---------------------------------------------------------------- fixture
 
 class BridgeFixture {
@@ -466,7 +650,6 @@ public:
         options_.workspaceRoot = PathToUtf8(workspace_);
         options_.pipeName = UniquePipeStem();
         pipeFullName_ = L"\\\\.\\pipe\\" + npide::Utf8ToWide(options_.pipeName);
-        bridge_ = std::make_unique<LiveAgentBridge>(*host_, options_);
     }
 
     ~BridgeFixture() {
@@ -475,9 +658,15 @@ public:
         fs::remove_all(base_, ec);
     }
 
+    // The bridge is constructed on first use so a test can still inject options
+    // (e.g. the short LIVE-R13-04 timeout) before Start(); changing them after
+    // bridge() has been called has no effect.
+    LiveAgentBridgeOptions& options() { return options_; }
+    LiveAgentBridgeOptions& optionsMutable() { return options_; }
+
     bool start(std::string* error = nullptr) {
         std::string reason;
-        const bool ok = bridge_->Start(&reason);
+        const bool ok = bridge().Start(&reason);
         if (error != nullptr) *error = reason;
         if (!ok) WARN("bridge start failed: " << reason);
         return ok;
@@ -486,8 +675,10 @@ public:
     PipeClient connect() { return PipeClient(pipeFullName_); }
 
     FakeHost& host() { return *host_; }
-    LiveAgentBridge& bridge() { return *bridge_; }
-    const LiveAgentBridgeOptions& options() const { return options_; }
+    LiveAgentBridge& bridge() {
+        if (bridge_ == nullptr) bridge_ = std::make_unique<LiveAgentBridge>(*host_, options_);
+        return *bridge_;
+    }
     const fs::path& workspace() const { return workspace_; }
     const fs::path& runDir() const { return runDir_; }
     const fs::path& base() const { return base_; }
@@ -638,6 +829,20 @@ bool SpawnChild(const fs::path& executable, const std::wstring& arguments, Child
     child->stdoutRead = stdoutRead;
     child->stderrRead = stderrRead;
     return true;
+}
+
+// v1.4.4 (LIVE-R13-10): waits for a spawned `--acp-attach` child. On timeout the
+// child is terminated first, so a failing run can never leave a hung GUI process
+// (nor a modal window) behind, and its stderr is surfaced for diagnosis.
+bool WaitForAttachChildExit(ChildProcess& child, DWORD timeoutMs) {
+    const DWORD wait = ::WaitForSingleObject(child.process, timeoutMs);
+    if (wait == WAIT_OBJECT_0) return true;
+    const std::string stderrText = child.readStderrAvailable();
+    ::TerminateProcess(child.process, 1);
+    ::WaitForSingleObject(child.process, 5000);
+    INFO("--acp-attach child did not exit within " << timeoutMs
+         << " ms (wait=" << wait << "); stderr: " << stderrText);
+    return false;
 }
 
 // ---------------------------------------------------------------- pure helpers
@@ -1269,6 +1474,323 @@ TEST_CASE("NotePadLiteIDE --acp-attach bridges stdio into the live pipe",
     CHECK(bridge.IsRunning());
     bridge.Stop();
     CHECK_FALSE(fs::exists(runDir / ("live-agent-" + std::to_string(targetPid) + ".json")));
+    fs::remove_all(base, ec);
+}
+
+// ---------------------------------------------------------------- v1.4.4 r13
+// (十三次审查 LIVE-R13-04/07/09/10/11; SR-33/34/35; RAC-102/103/104)
+
+TEST_CASE("live-agent r13 limits keep the 30 s production default", "[acp][live][r13]") {
+    CHECK(LiveAgentBridgeOptions{}.requestTimeoutMs == npide::limits::kAcpRequestTimeoutMs);
+    CHECK(LiveAgentBridgeOptions{}.requestTimeoutMs == 30'000u);
+    // The request-frame cap and the response cap are independent constants.
+    CHECK(kLiveAgentMaxRequestFrameBytes == npide::limits::kAcpMaxLineBytes);
+    CHECK(kLiveAgentMaxResponseBytes == npide::limits::kAcpMaxLineBytes);
+    CHECK(kLiveAgentMaxRequestFrameBytes == 4u * 1024u * 1024u);
+}
+
+TEST_CASE("live-agent timed-out GUI task is abandoned and the late task is dropped",
+          "[acp][live][r13]") {
+    BridgeFixture fixture;
+    fixture.optionsMutable().requestTimeoutMs = 250;  // inject a short timeout
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    INFO("start error: " << error);
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    // Freeze the "UI thread": the bridge task is queued but never runs.
+    fixture.host().setDeferTasks(true);
+    const auto started = std::chrono::steady_clock::now();
+    Json response =
+        SendExpectResponse(client, Request(700, "editor/open", Json{{"path", "src/main.cpp"}}));
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    CHECK(ErrorCodeOf(response) == kInternalError);  // -32603 "GUI did not answer"
+    CHECK(response["error"]["message"].get<std::string>().find("did not answer") !=
+          std::string::npos);
+    CHECK(elapsed < std::chrono::seconds(10));  // the injected 250 ms, not the 30 s default
+    CHECK(fixture.host().openCalls == 0);
+    CHECK(fixture.host().pendingDeferredTasks() == 1);
+
+    // The worker stack frame is long gone; now the frozen UI finally pumps the
+    // queued task. It must observe `abandoned` and drop the call - no crash, no
+    // host call, no access to freed stack memory.
+    CHECK(fixture.host().runDeferredTasks() == 1);
+    CHECK(fixture.host().openCalls == 0);
+    CHECK(fixture.host().hints.empty());
+
+    // The connection survived the abandoned request.
+    fixture.host().setDeferTasks(false);
+    response = SendExpectResponse(client, Request(701, "ide/status"));
+    CHECK(response.contains("result"));
+}
+
+TEST_CASE("live-agent timed-out status JSON task owns its result on the heap", "[acp][live][r13]") {
+    BridgeFixture fixture;
+    fixture.optionsMutable().requestTimeoutMs = 250;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    fixture.host().setDeferTasks(true);
+    const Json response = SendExpectResponse(client, Request(702, "ide/status"));
+    CHECK(ErrorCodeOf(response) == kInternalError);
+    // RunHostJsonTask used to write the result through `[&produced]`; the late
+    // task must now discard it via the shared abandoned flag.
+    CHECK(fixture.host().runDeferredTasks() == 1);
+    CHECK(fixture.host().statusCalls == 0);
+
+    fixture.host().setDeferTasks(false);
+    const Json after = SendExpectResponse(client, Request(703, "ide/status"));
+    CHECK(after.contains("result"));
+    CHECK(fixture.host().statusCalls == 1);
+}
+
+TEST_CASE("live-agent Stop abandons queued GUI tasks before the worker exits",
+          "[acp][live][r13]") {
+    BridgeFixture fixture;
+    fixture.optionsMutable().requestTimeoutMs = 30'000;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    fixture.host().setDeferTasks(true);
+    REQUIRE(client.send(Request(710, "editor/open", Json{{"path", "src/main.cpp"}})));
+    // Give the connection worker time to post the GUI task and start waiting.
+    ::Sleep(150);
+    fixture.bridge().Stop();  // joins the worker; the queued task is abandoned
+    CHECK_FALSE(fixture.bridge().IsRunning());
+    CHECK(fixture.host().pendingDeferredTasks() == 1);
+    CHECK(fixture.host().runDeferredTasks() == 1);
+    CHECK(fixture.host().openCalls == 0);
+
+    // Stop() is idempotent and never touches the host or a freed frame.
+    fixture.bridge().Stop();
+    CHECK_FALSE(fixture.bridge().IsRunning());
+}
+
+TEST_CASE("live-agent over-limit response keeps the originating request id", "[acp][live][r13]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    // A valid (small) request whose *response* is bigger than the 4 MiB cap: the
+    // 5 MiB live-buffer read still fits the 8 MiB payload limit.
+    const std::string big(5u * 1024u * 1024u, 'a');
+    WriteTextFile(fixture.workspace() / "big.txt", big);
+    const Json response =
+        SendExpectResponse(client, Request(720, "editor/read", Json{{"path", "big.txt"}}));
+    CHECK(ErrorCodeOf(response) == kLimitExceeded);  // -32002
+    REQUIRE(response.contains("id"));
+    REQUIRE(response["id"].is_number_integer());
+    CHECK(response["id"].get<std::int64_t>() == 720);  // never `id: null`
+
+    // The same connection keeps answering the rest of the batch.
+    const Json after = SendExpectResponse(client, Request(721, "ide/status"));
+    CHECK(after.contains("result"));
+}
+
+TEST_CASE("live-agent host payload-too-large error maps to -32002 with the request id",
+          "[acp][live][r13]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    // host-contract's LiveAgentHostWiring now rejects a >4 MiB read itself and
+    // returns kPayloadTooLargeError; the bridge must answer -32002 (not -32603).
+    fixture.host().failReadPayloadTooLarge_.store(true);
+    Json response =
+        SendExpectResponse(client, Request(722, "editor/read", Json{{"path", "src/main.cpp"}}));
+    CHECK(ErrorCodeOf(response) == kLimitExceeded);
+    REQUIRE(response.contains("id"));
+    CHECK(response["id"].get<std::int64_t>() == 722);
+    CHECK(response["error"]["message"].get<std::string>().find("4 MiB") != std::string::npos);
+
+    fixture.host().failReadPayloadTooLarge_.store(false);
+    response = SendExpectResponse(client, Request(723, "editor/read", Json{{"path", "src/main.cpp"}}));
+    CHECK(response.contains("result"));
+}
+
+TEST_CASE("live-agent token comparison covers the whole size_t length width",
+          "[acp][live][r13]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+
+    // 64 vs 320 bytes: the old 8-bit length XOR truncated to 0 and, with the
+    // correct 64-byte token followed by 256 NULs, was accepted as equal.
+    std::string padded = fixture.bridge().SessionToken();
+    padded.append(256, '\0');
+    REQUIRE(padded.size() == 320);
+    Json response = SendExpectResponse(client, Request(730, "initialize", Json{{"token", padded}}));
+    CHECK(ErrorCodeOf(response) == kWorkspaceViolation);  // rejected
+
+    // A plain wrong 64-byte token is rejected too, and the real token still works.
+    response = SendExpectResponse(
+        client, Request(731, "initialize", Json{{"token", std::string(64, '0')}}));
+    CHECK(ErrorCodeOf(response) == kWorkspaceViolation);
+    CHECK(Initialize(client, fixture.bridge().SessionToken()).has_value());
+}
+
+TEST_CASE("live-agent first pipe instance cannot be squatted", "[acp][live][r13]") {
+    BridgeFixture fixture;
+    // An attacker (or a stale process) already owns the exact pipe name.
+    HANDLE squatter = ::CreateNamedPipeW(
+        fixture.pipeFullName().c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+    REQUIRE(squatter != INVALID_HANDLE_VALUE);
+    REQUIRE(squatter != nullptr);
+    std::string error;
+    // FILE_FLAG_FIRST_PIPE_INSTANCE makes Start() fail closed instead of
+    // attaching our token/manifest to the squatter's server.
+    CHECK_FALSE(fixture.start(&error));
+    CHECK_FALSE(fixture.bridge().IsRunning());
+    CHECK_FALSE(fs::exists(fixture.manifestPath()));
+    ::CloseHandle(squatter);
+
+    // Once the squatter is gone the bridge starts normally.
+    CHECK(fixture.start(&error));
+    CHECK(fixture.bridge().IsRunning());
+}
+
+TEST_CASE("live-agent repairs a weak run directory and keeps manifests owner-only",
+          "[acp][live][r13]") {
+    BridgeFixture fixture;
+    std::string aclError;
+    REQUIRE(MakeDirectoryWeakAcl(fixture.runDir(), &aclError));
+    INFO("weak ACL error: " << aclError);
+    std::string detail;
+    CHECK_FALSE(AclIsProtectedOwnerOnly(fixture.runDir(), &detail));
+
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    INFO("start error: " << error);
+    // The pre-existing inheritable `Everyone` ACL was repaired in place.
+    CHECK(AclIsProtectedOwnerOnly(fixture.runDir(), &detail));
+    CHECK(AclIsProtectedOwnerOnly(fixture.manifestPath(), &detail));
+    CHECK(AclIsProtectedOwnerOnly(fixture.latestManifestPath(), &detail));
+}
+
+TEST_CASE("live-agent Stop deletes only its own manifests and is idempotent",
+          "[acp][live][r13]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    const std::optional<LiveAgentManifest> own =
+        LiveAgentBridge::ReadManifestFile(fixture.manifestPath(), &error);
+    REQUIRE(own.has_value());
+
+    // Tamper with our own manifest (same pid, foreign token) and point the
+    // latest pointer at a foreign pid: Stop() must not delete either file because
+    // LIVE-R13-11 requires a pid + token identity check before removal.
+    LiveAgentManifest tampered = *own;
+    tampered.token = LiveAgentBridge::GenerateSessionToken();
+    REQUIRE(LiveAgentBridge::WriteManifestAtomically(
+        fixture.manifestPath(), LiveAgentBridge::ManifestToJson(tampered), &error));
+    LiveAgentManifest foreign;
+    foreign.pid = 0xFFFFFFF0u;
+    foreign.pipeName = "\\\\.\\pipe\\foreign";
+    foreign.token = LiveAgentBridge::GenerateSessionToken();
+    foreign.workspaceRoot = PathToUtf8(fixture.workspace());
+    REQUIRE(LiveAgentBridge::WriteManifestAtomically(
+        fixture.latestManifestPath(), LiveAgentBridge::ManifestToJson(foreign), &error));
+
+    fixture.bridge().Stop();
+    CHECK(fs::exists(fixture.manifestPath()));
+    CHECK(fs::exists(fixture.latestManifestPath()));
+    fixture.bridge().Stop();  // idempotent: no crash, still no foreign deletion
+    CHECK(fs::exists(fixture.manifestPath()));
+    CHECK(fs::exists(fixture.latestManifestPath()));
+}
+
+// LIVE-R13-10 / RAC-102: real `--acp-attach` child exits. Every round spawns the
+// GUI exe in headless attach mode against this process's live bridge and closes
+// its stdin; the child must terminate cleanly (the detached writer race used to
+// fire exactly on this exit path).
+TEST_CASE("--acp-attach child exits cleanly across repeated rounds", "[acp][live][attach][r13]") {
+    const fs::path guiExe = FindGuiExecutable();
+    if (guiExe.empty()) {
+        SKIP("NotePadLiteIDE.exe has not been built (no GUI exe found near npide_test_acp.exe)");
+    }
+    // The E2E exercises App.cpp's exit path: a stale NotePadLiteIDE.exe built
+    // before the LIVE-R13-10 reader/writer cancellation change reproduces the old
+    // EOF hang, so make the used binary obvious in the failure output.
+    INFO("GUI exe: " << PathToUtf8(guiExe));
+    std::string fallbackReason;
+    const npide::AppPaths childPaths =
+        npide::AppPaths::resolveWithFallback(guiExe.parent_path(), &fallbackReason, true);
+    const fs::path runDir = childPaths.baseDir / L"run";
+    std::error_code ec;
+    fs::create_directories(runDir, ec);
+
+    const fs::path base = ScratchRoot("npide-live-attach-loop");
+    fs::create_directories(base / "workspace", ec);
+    FakeHost host(base / "workspace");
+    LiveAgentBridgeOptions options;
+    options.manifestDirectory = runDir;
+    options.workspaceRoot = PathToUtf8(base / "workspace");
+    options.pipeName = UniquePipeStem();
+    LiveAgentBridge bridge(host, options);
+    std::string error;
+    REQUIRE(bridge.Start(&error));
+    INFO("bridge start error: " << error);
+    const std::wstring arguments = L"--acp-attach --portable --pid " +
+                                   std::to_wstring(static_cast<unsigned long>(
+                                       ::GetCurrentProcessId()));
+
+    // 50 rounds of spawn + immediate stdin EOF (the external agent is done).
+    constexpr int kEofRounds = 50;
+    for (int round = 0; round < kEofRounds; ++round) {
+        ChildProcess child;
+        std::string spawnError;
+        INFO("EOF round " << round);
+        REQUIRE(SpawnChild(guiExe, arguments, &child, &spawnError));
+        INFO("spawn error: " << spawnError);
+        ::CloseHandle(child.stdinWrite);
+        child.stdinWrite = nullptr;
+        REQUIRE(WaitForAttachChildExit(child, 20000));
+        DWORD exitCode = 1;
+        (void)::GetExitCodeProcess(child.process, &exitCode);
+        INFO("round " << round << " exit=" << exitCode
+                      << " stderr: " << child.readStderrAvailable());
+        CHECK(exitCode == 0);
+    }
+
+    // 5 rounds of "the main window vanishes first" (reader EOF races the still
+    // open stdin writer): the exit path must cancel the writer, not detach it
+    // into a dead stack frame. The EOF phase is stopped first so every round is
+    // an explicit Stop() -> Start() pair (never a double Start()).
+    bridge.Stop();
+    constexpr int kMainWindowGoneRounds = 5;
+    for (int round = 0; round < kMainWindowGoneRounds; ++round) {
+        REQUIRE(bridge.Start(&error));
+        ChildProcess child;
+        std::string spawnError;
+        INFO("window-gone round " << round);
+        REQUIRE(SpawnChild(guiExe, arguments, &child, &spawnError));
+        ::Sleep(700);  // let the child connect to the pipe and block on stdin
+        bridge.Stop();  // the live IDE disappears with the child's stdin still open
+        REQUIRE(WaitForAttachChildExit(child, 20000));
+        DWORD exitCode = 1;
+        (void)::GetExitCodeProcess(child.process, &exitCode);
+        CHECK(exitCode == 0);
+    }
+
+    CHECK_FALSE(bridge.IsRunning());
     fs::remove_all(base, ec);
 }
 

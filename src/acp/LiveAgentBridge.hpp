@@ -5,9 +5,11 @@
 //
 // Design (47/48/49/50 十二次审查, §6 of CR-NPIDE-011):
 //   * transport: Windows overlapped Named Pipe `\\.\pipe\NotePadLiteIDE-Agent-v1-<pid>`,
-//     FILE_FLAG_OVERLAPPED, PIPE_REJECT_REMOTE_CLIENTS, DACL `D:(A;;GA;;;OW)`
-//     (current user / object owner only). No TCP, HTTP, WebSocket or WinHTTP
-//     import exists anywhere in this module (RED-11 zero network DLLs).
+//     FILE_FLAG_OVERLAPPED + FILE_FLAG_FIRST_PIPE_INSTANCE (v1.4.4: a squatted
+//     name fails Start() closed), PIPE_REJECT_REMOTE_CLIENTS, protected DACL
+//     `D:P(A;;GA;;;OW)` (current user / object owner only, no inherited ACE).
+//     No TCP, HTTP, WebSocket or WinHTTP import exists anywhere in this module
+//     (RED-11 zero network DLLs).
 //   * wire: NDJSON JSON-RPC 2.0, one compact UTF-8 object per line, 4 MiB hard
 //     frame cap (security/Limits.hpp kAcpMaxLineBytes). An over-limit line is
 //     answered with -32002 and discarded up to the next newline.
@@ -55,6 +57,12 @@ inline constexpr std::size_t kLiveAgentTokenBytes = 32;
 inline constexpr std::size_t kLiveAgentTokenHexChars = kLiveAgentTokenBytes * 2;
 // Hard cap on simultaneously served connections (overlapped instances).
 inline constexpr std::size_t kLiveAgentMaxConnections = 8;
+// v1.4.4 (LIVE-R13-09 / SR-35 / RAC-104): the inbound NDJSON request-frame cap
+// and the outbound response cap are two distinct, independently testable
+// constants (both 4 MiB today). A response above the cap is replaced by a
+// -32002 error frame that MUST keep the originating request id (never `null`).
+inline constexpr std::size_t kLiveAgentMaxRequestFrameBytes = 4u * 1024u * 1024u;
+inline constexpr std::size_t kLiveAgentMaxResponseBytes = 4u * 1024u * 1024u;
 // Highest JSON-RPC application error used by this bridge (-32010, "revision
 // conflict"); the -32000..-32099 range is implementation-defined.
 inline constexpr int kLiveAgentRevisionConflict = -32010;
@@ -94,6 +102,11 @@ struct LiveAgentBridgeOptions {
     // focus stealing; the spec default is "never take the foreground".
     bool allowActivateWindow = false;
     std::size_t maxConnections = kLiveAgentMaxConnections;
+    // v1.4.4 (LIVE-R13-04 / SR-33 / RAC-102): how long one GUI-marshalled host
+    // task may run before the bridge abandons it and answers "unavailable".
+    // Production default is limits::kAcpRequestTimeoutMs (30 s); tests inject a
+    // short value to exercise the timeout/late-task path quickly.
+    std::uint32_t requestTimeoutMs = 30'000;
 };
 
 // ---------------------------------------------------------------- bridge

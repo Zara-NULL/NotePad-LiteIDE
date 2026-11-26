@@ -541,3 +541,41 @@ MSVC 14.51、三配置 Debug / Release / ASan-RelWithDebInfo）。
 3. `editor/open` 的 `activateWindow=true` 受策略限制未做端到端放开测试（默认 false 且从不抢焦点）。
 4. ASan 下活体接口只跑既有 ctest 全量（0 告警），未额外做 8 并发 × 长时间压力测试。
 5. IME 预编辑串不显示实时拼音预览（设计取舍）。
+
+## 17 v1.4.4 十三次审查整改（活体接口 12 项收敛 / `RAC-100`–`RAC-105`）
+
+依据：`VULN-NPIDE-012`（51 报告单）· `ADV-NPIDE-012`（52 意见书）· `RTASK-NPIDE-012`（53 任务表）·
+`CR-NPIDE-012`（54 需求单）。全部问题集中在 `EXT-AGENT-01` 活体接口；Track B 维持 `CANCELLED`。
+
+### 17.1 问题闭环
+
+| 编号 | 审查项（级别） | 整改措施 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `LIVE-R13-01` / `BR-108` | `applyEdits`/`fs/write_text_file`/`saveFile` 拒绝未打开/新建文件，接口无法建新文件（P0） | `openFile` 支持 `createIfMissing`（绑定受信工作区内新路径的空文档，不落盘）；`applyEdits`/fs-write 自动 open/create；`saveFile` 走静默保存；`TextDocument::save/saveAs` 递归创建受信工作区内缺失父目录（幂等、失败不改状态） | `acp_live_host_test` 新建多级（含中文）目录用例；打包 E2E `[PASS] new-file`（`agent-probe/sub/new.md` 新子目录落盘） | ✅ |
+| `LIVE-R13-02` / `BR-109` | `openTabs` 返回字符串数组、无活动标签缺 `activeTab`、脏关闭错误码错映 -32603（P0） | `openTabs` 改为 `{uri,path,revision,dirty,languageId}` 对象数组；无活动路径标签显式 `activeTab:null`；脏关闭错误以 `kDirtyBufferError`（"dirty buffer"）开头 → -32000 | python 校验 2 个 status 采样 5 键齐全；打包 E2E `[PASS] dirty-close -32000` | ✅ |
+| `LIVE-R13-03` / `BR-108` | `Utf16ColumnToByteColumn` 偏移翻倍；`kLiveAgentEndOfDocument` 未特判致 fs 整文覆盖残留旧末行（P0，数据损坏） | `byte += cursor` → `byte = cursor`（`DecodeUtf8CodePoint` 返回新绝对位置）；`LiveAgentPosition` 对 `kLiveAgentEndOfDocument` 映射文末（末行尾列） | 列编辑 ASCII+中文+Emoji、列≥5 逐位一致；单行/多行/CRLF/空文件整文覆盖 0 残留（11 用例/158 断言 + 打包 E2E） | ✅ |
+| `LIVE-R13-04` / `SR-33` | `RunHostTask`/`RunHostJsonTask` 与 8 个 handler 以 `[&]` 捕获栈变量，30s 超时或 Stop 退栈后 Stack UAR（P0） | 引入 `HostTaskState<T>`（done/ok/abandoned + mutex/cv）与 `std::shared_ptr` 结果载体，全部**全值捕获**；超时/Stop 置 abandoned，迟到 UI 任务检查后安全丢弃；`requestTimeoutMs` 可注入（默认 30000） | `[r13]` "timed-out GUI task is abandoned"、"Stop abandons queued tasks" 用例；ASan 全量 0 UAF | ✅ |
+| `LIVE-R13-05` / `SR-34` | 从未校验 `workspaceTrusted()`；`acpTrustPolicy_` 为 null 时跳过黑名单；`permissionMode`/`confirmWrite` 未落地（P0 安全） | 宿主全入口硬校验 `workspaceTrusted()`（非受信返回 `kUntrustedWorkspaceError`→-32000）；`trustPolicy()` 始终返回有效只读快照（无策略时按工作区构造）；`permissionMode=readOnly` 拒写；`confirmWrite=true`（默认）时非交互通道只读、`confirmWrite=false` 才允许写 | 打包 E2E 未受信 `-32000`、readOnly 负例；设置页/配置语义写入 SEC §22 与 ACCEPTANCE §8 | ✅ |
+| `LIVE-R13-06` / `BR-110` | 后台调用 `MainWindow::openFile/saveTab/closeTab` 会弹 `MessageBoxW` 阻塞并切标签/`SetFocus`（P0） | 新增静默原语 `openFileQuietly/saveTabQuietly/closeTabQuietly`（0 MessageBoxW；`focusTab=false` 不改 `activeTab_`、不 `::SetFocus`）；host 全部改走 quiet 路径 | 最小化后台编辑 E2E `foreground=0,minimized=1` 完成且 0 弹窗；`[PASS] background/minimised edit` | ✅ |
+| `LIVE-R13-07` / `SR-34` | 首建管道缺 `FILE_FLAG_FIRST_PIPE_INSTANCE`；SDDL 缺 `P` 保护位；DACL 失败 Fail-Open `nullptr`（P1） | 首实例加 `FILE_FLAG_FIRST_PIPE_INSTANCE`；SDDL `D:P(A;;GA;;;OW)`；目录/manifest DACL 失败即 `Start()` 失败（无 Fail-Open），弱 ACL 目录就地修复并校验 | 抢占管道/弱 ACL 目录用例；manifest/run ACL 仅 OWNER RIGHTS（打包 E2E icacls 采样） | ✅ |
+| `LIVE-R13-08` / `SR-35` | `openFolder` 切目录不重建桥仍锁旧根；`CloseFolder` 不停桥；`shutdown` 先拆 `tabs_` 后停桥（P1） | `restartLiveAgentBridgeForWorkspace()`（stop→start）；`openFolder` 末段调用；`CloseFolder` 清根后停桥；`shutdown()` **首行**停桥、`~MainWindow` 兜底；Start/Stop 幂等可重入 | 生命周期/队列 4 用例 + GUI E2E 退出清 manifest（`[PASS] run/ cleaned after clean exit`） | ✅ |
+| `LIVE-R13-09` / `SR-35` | `readFile` 先整盘读入再判 16 MiB；超 4 MiB 响应丢 `id`；EOF 纯追加漏发 `notifyChange`（P1） | `readFile` 先 `file_size` 预检（17 MiB 15 ms 拒绝）；桥接超限响应保留原 `JsonRpcId`；`TextDocument::applyEdits` 用 `appliedAny` 保证 EOF 追加也派发 `notifyChange` | `[PASS] over-limit read fast reject`；`[r13]` over-limit id 用例；editor 40 用例全绿 | ✅ |
+| `LIVE-R13-10` / `SR-33` | `--acp-attach` 的 detached writer 引用栈变量，退出 UAF（P1） | 共享状态装箱 `shared_ptr<AttachBridgeState>`，`CancelSynchronousIo` + 有界等待 + join；修复 "CancelIoEx 早于 reader 首次 ReadFile" 竞态（stopEvent + 可中断 overlapped read） | `[attach]` 50 轮 stdin EOF + 5 轮主窗先消失全部 exit 0（192 断言）；打包 E2E attach 两条链路 | ✅ |
+| `LIVE-R13-11` / `SR-35` | `ConstantTimeEquals` size_t 长度异或截断成 8 位；raw 令牌未擦除；manifest 删除 TOCTOU（P2） | `std::size_t difference = left.size() ^ right.size()` 全字节累积；`SecureZeroMemory` 擦 raw；`RemoveOwnManifests` 删除前读回校验 pid+token 属于本实例 | 64B vs 320B（尾随 NUL）为 false 用例；Stop 只删自身 manifest 用例 | ✅ |
+| `LIVE-R13-12` / `SR-35` | `queueUiTask` >512 静默丢最旧任务致 30s 挂死；`Ctrl+Z` 提示被立即覆盖；dist 残留 userdata（P2） | 队列改为上限 4096、满时锁外同步执行、绝不静默丢弃；新增 `setAgentStatusHint`（8s 独立 timer，`updateStatusBar` 不清除）；清理并持续校验 `dist/**` 零 `userdata/` | 队列 1/513/600/4096/8192 全执行用例；提示 8s 生命周期/不被 save transient 清除用例；打包洁净 PASS | ✅ |
+
+### 17.2 发版与证据
+
+- 版本 `v1.4.4`；三配置 `ctest` 14/14、`npide_bench` 三配置 PASS、ASan 0 告警；Release 752 用例 /
+  1,717,757 断言。
+- 打包：standalone **6,417.5 KB**（`9588b8d3…`）/ portable **6,433.5 KB**（`82deb731…`），PE/体积/洁净
+  PASS，VERSIONINFO 1.4.4.0；余量仅 82.5/66.5 KB（已贴红线）。
+- 新增永久 E2E 工具 `tools/live_agent_e2e.sh`：对**打包 EXE** 跑未受信/新建/覆盖/列编辑/超限/dirty/
+  activeTab/openTabs/最小化/attach/退出清理/网络导入，**ALL PASS**（`docs/evidence/v144-live-agent-e2e.log`）。
+
+### 17.3 未验证项（如实）
+
+1. 冷启动 8 次中 1 次 169.2 ms 越线（环境抖动），中位 114.4 ms；体积余量 <83 KB。
+2. `confirmWrite=true`（默认）下外部接口只读，需 `confirmWrite=false` 才可写；是否需要产品默认放权待裁决。
+3. 真实外部 LLM Agent 未安装；`activateWindow=true` 受策略限制未放开验证。
+4. ASan 首轮高负载下 intel 补全计时 flake（250ms>240ms），冷却后 14/14；非内存错误。

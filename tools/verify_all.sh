@@ -201,7 +201,7 @@ fi
 log ""
 log "=== Visual evidence v${PROJECT_VERSION} (DPI-aware PrintWindow matrix, pixel gates) ==="
 if [ -f "$DEBUG_EXE" ]; then
-    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v143_matrix.sh 2>&1 |
+    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v144_matrix.sh 2>&1 |
         tee -a "$SUMMARY" | grep -E "CAPTURED|FAIL|MATRIX ASSERTIONS|fold:|font dropdown:" | tail -40
     capture_rc=${PIPESTATUS[0]}
     log "capture matrix exit=$capture_rc"
@@ -266,7 +266,13 @@ if [ -f "$STANDALONE_EXE" ]; then
         --file "$ROOT/samples/demo.cs" --smoke-ms 6000 --delay-ms 2000 2>&1 | tail -2 | tee -a "$SUMMARY"
     if "$PYTHON" tools/check_highlight_colors.py "_logs/e2e-standalone/packaged-demo-cs.png"; then
         log "packaged demo.cs pixel gate: PASS"
-        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v143-packaged-demo-cs.png
+        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v144-packaged-demo-cs.png
+    # v1.4.4 (RAC-100..105): packaged live-agent E2E (untrusted/new-file/override/
+    # column/dirty/over-limit/minimized/attach/clean-exit/network).
+    if [ -f tools/live_agent_e2e.sh ]; then
+        log "[e2e] live-agent gate (tools/live_agent_e2e.sh)"
+        NPIDE_PYTHON="$PYTHON" bash tools/live_agent_e2e.sh 2>&1 | tee -a _logs/verification-summary.txt | tail -3
+    fi
     else
         log "packaged demo.cs pixel gate: FAIL"; FAILED=1
     fi

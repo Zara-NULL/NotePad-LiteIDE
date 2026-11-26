@@ -635,10 +635,13 @@ bool AttachWriteAll(HANDLE target, const char* data, std::size_t size) {
     return true;
 }
 
-// Overlapped helpers so the main thread can CancelIoEx() the pipe when stdin
+// Overlapped helpers so the exit path can CancelIoEx() the pipe when stdin
 // reaches EOF (the external agent is done) without joining a blocked read.
-bool AttachPipeRead(HANDLE pipe, HANDLE event, char* buffer, DWORD capacity,
-                    DWORD* readBytes) {
+// v1.4.4 (LIVE-R13-10): the read is also interruptible by `stopEvent`, which
+// closes the "CancelIoEx() arrived before the reader issued its first ReadFile"
+// race that could leave the reader blocked forever in the --acp-attach E2E.
+bool AttachPipeRead(HANDLE pipe, HANDLE event, HANDLE stopEvent, char* buffer,
+                    DWORD capacity, DWORD* readBytes) {
     if (readBytes != nullptr) *readBytes = 0;
     ::ResetEvent(event);
     OVERLAPPED overlapped{};
@@ -647,7 +650,16 @@ bool AttachPipeRead(HANDLE pipe, HANDLE event, char* buffer, DWORD capacity,
     const BOOL ok = ::ReadFile(pipe, buffer, capacity, &bytes, &overlapped);
     if (ok == FALSE) {
         if (::GetLastError() != ERROR_IO_PENDING) return false;
-        if (::WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) return false;
+        HANDLE waits[2] = {event, stopEvent};
+        const DWORD wait = ::WaitForMultipleObjects(stopEvent != nullptr ? 2 : 1, waits, FALSE,
+                                                    INFINITE);
+        if (wait == WAIT_OBJECT_0 + 1) {
+            ::CancelIoEx(pipe, &overlapped);
+            DWORD ignored = 0;
+            (void)::GetOverlappedResult(pipe, &overlapped, &ignored, FALSE);
+            return false;
+        }
+        if (wait != WAIT_OBJECT_0) return false;
         if (::GetOverlappedResult(pipe, &overlapped, &bytes, FALSE) == FALSE) return false;
     }
     if (readBytes != nullptr) *readBytes = bytes;
@@ -675,6 +687,37 @@ bool AttachPipeWriteAll(HANDLE pipe, HANDLE event, const char* data, std::size_t
     }
     return true;
 }
+
+// v1.4.4 (LIVE-R13-10 / SR-33 / RAC-102): every byte the detached-able I/O
+// threads touch lives in this heap-owned state. It outlives RunAcpAttachMode's
+// stack frame (std::shared_ptr ownership by both threads), so the old
+// `writer.detach()` stack Use-After-Return is structurally impossible: the
+// writer can never observe a destroyed stack slot, only this shared block.
+struct AttachBridgeState {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE readEvent = nullptr;
+    HANDLE writeEvent = nullptr;
+    // Signalled by the exit path to interrupt BOTH the pipe reader and the
+    // stdin writer deterministically (no "cancel before the read started" race).
+    HANDLE stopEvent = nullptr;
+    std::atomic<bool> stopRequested{false};
+    std::atomic<bool> writerExited{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool finished = false;
+    int exitCode = 0;
+
+    void Finish(int code) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!finished) {
+                finished = true;
+                exitCode = code;
+            }
+        }
+        cv.notify_all();
+    }
+};
 
 int RunAcpAttachMode(const std::filesystem::path& exeDir,
                      const npide::app::CommandLineOptions& options) {
@@ -746,30 +789,25 @@ int RunAcpAttachMode(const std::filesystem::path& exeDir,
     // ---- bidirectional NDJSON pump ---------------------------------------
     HANDLE readEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE writeEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (readEvent == nullptr || writeEvent == nullptr) {
+    HANDLE stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (readEvent == nullptr || writeEvent == nullptr || stopEvent == nullptr) {
         if (readEvent != nullptr) ::CloseHandle(readEvent);
         if (writeEvent != nullptr) ::CloseHandle(writeEvent);
+        if (stopEvent != nullptr) ::CloseHandle(stopEvent);
         ::CloseHandle(pipe);
         ReportAcpError("--acp-attach 无法创建 I/O 事件");
         return 1;
     }
-    std::atomic<bool> stopRequested{false};
-    std::atomic<bool> writerExited{false};
-    std::mutex waitMutex;
-    std::condition_variable waitCv;
-    bool finished = false;
-    int exitCode = 0;
-    const auto finish = [&](int code) {
-        {
-            std::lock_guard<std::mutex> lock(waitMutex);
-            if (!finished) {
-                finished = true;
-                exitCode = code;
-            }
-        }
-        waitCv.notify_all();
-    };
-    std::thread writer([&]() {
+    // v1.4.4 (LIVE-R13-10): the pump state + both I/O threads share one
+    // heap-owned `AttachBridgeState`. Neither thread lambda references a local of
+    // this function any more, and the exit path cancels + joins them instead of
+    // detaching a thread that still points into the returning stack frame.
+    auto state = std::make_shared<AttachBridgeState>();
+    state->pipe = pipe;
+    state->readEvent = readEvent;
+    state->writeEvent = writeEvent;
+    state->stopEvent = stopEvent;
+    std::thread writer([state]() {
         int code = 0;
         HANDLE input = ::GetStdHandle(STD_INPUT_HANDLE);
         std::vector<char> buffer(16u * 1024u);
@@ -777,40 +815,44 @@ int RunAcpAttachMode(const std::filesystem::path& exeDir,
             code = 1;
         } else {
             for (;;) {
+                if (state->stopRequested.load()) break;
                 DWORD read = 0;
                 if (::ReadFile(input, buffer.data(), static_cast<DWORD>(buffer.size()), &read,
                                nullptr) == FALSE) {
                     const DWORD readError = ::GetLastError();
                     // The external agent closed its stdin: that is the documented
                     // clean end of an --acp-attach bridge (anonymous-pipe reads
-                    // report ERROR_BROKEN_PIPE rather than a zero-byte read).
+                    // report ERROR_BROKEN_PIPE rather than a zero-byte read). A
+                    // CancelSynchronousIo() from the exit path reports
+                    // ERROR_OPERATION_ABORTED / ERROR_INVALID_HANDLE instead.
                     if (readError == ERROR_BROKEN_PIPE || readError == ERROR_HANDLE_EOF ||
                         readError == ERROR_PIPE_NOT_CONNECTED) {
                         break;
                     }
-                    code = 1;
+                    code = state->stopRequested.load() ? 0 : 1;
                     break;
                 }
                 if (read == 0) break;  // stdin EOF -> the external agent is done
-                if (!AttachPipeWriteAll(pipe, writeEvent, buffer.data(), read)) {
-                    code = stopRequested.load() ? 0 : 1;
+                if (!AttachPipeWriteAll(state->pipe, state->writeEvent, buffer.data(), read)) {
+                    code = state->stopRequested.load() ? 0 : 1;
                     break;
                 }
             }
         }
-        writerExited.store(true);
-        finish(code);
+        state->writerExited.store(true);
+        state->Finish(code);
     });
-    std::thread reader([&]() {
+    std::thread reader([state]() {
         int code = 0;
         HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
         std::vector<char> buffer(16u * 1024u);
         for (;;) {
+            if (state->stopRequested.load()) break;
             DWORD read = 0;
-            if (!AttachPipeRead(pipe, readEvent, buffer.data(),
+            if (!AttachPipeRead(state->pipe, state->readEvent, state->stopEvent, buffer.data(),
                                 static_cast<DWORD>(buffer.size()), &read)) {
-                // Cancelled by our own stdin EOF or broken because the main
-                // window exited: both are a clean end of the bridge.
+                // Interrupted by the stop event, cancelled by our own stdin EOF or
+                // broken because the main window exited: all are a clean end.
                 break;
             }
             if (read == 0) break;
@@ -820,33 +862,59 @@ int RunAcpAttachMode(const std::filesystem::path& exeDir,
                 break;
             }
         }
-        finish(code);
+        state->Finish(code);
     });
     {
-        std::unique_lock<std::mutex> lock(waitMutex);
-        waitCv.wait(lock, [&]() { return finished; });
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait(lock, [state]() { return state->finished; });
     }
-    stopRequested.store(true);
-    ::CancelIoEx(pipe, nullptr);
+    state->stopRequested.store(true);
+    if (state->stopEvent != nullptr) ::SetEvent(state->stopEvent);
+    ::CancelIoEx(state->pipe, nullptr);
+    bool writerJoined = false;
     if (writer.joinable()) {
-        if (writerExited.load()) {
+        // Cancel the writer's blocking stdin ReadFile *before* joining it: with
+        // the state on the heap and the read cancelled, the thread cannot touch
+        // this stack frame, and the join is bounded by the cancellation.
+        (void)::CancelSynchronousIo(writer.native_handle());
+        if (::WaitForSingleObject(writer.native_handle(), 5'000) == WAIT_OBJECT_0) {
             writer.join();
+            writerJoined = true;
         } else {
-            // The main window vanished while stdin is still open: no way to
-            // interrupt a blocking console read, so let the process exit take
-            // the (already idle) thread down with it.
+            // Console stdin cannot be cancelled synchronously. The thread now
+            // only owns the shared_ptr state (never the stack), so detaching it
+            // is memory-safe; the process exits right after this function and
+            // reclaims the still-open handles, which we intentionally do not
+            // close under the detached writer.
             writer.detach();
         }
+    } else {
+        writerJoined = true;
     }
     if (reader.joinable()) reader.join();
-    ::CloseHandle(readEvent);
-    ::CloseHandle(writeEvent);
-    ::CloseHandle(pipe);
+    if (state->stopEvent != nullptr) {
+        ::CloseHandle(state->stopEvent);
+        state->stopEvent = nullptr;
+    }
+    if (writerJoined) {
+        if (state->readEvent != nullptr) {
+            ::CloseHandle(state->readEvent);
+            state->readEvent = nullptr;
+        }
+        if (state->writeEvent != nullptr) {
+            ::CloseHandle(state->writeEvent);
+            state->writeEvent = nullptr;
+        }
+        if (state->pipe != INVALID_HANDLE_VALUE && state->pipe != nullptr) {
+            ::CloseHandle(state->pipe);
+            state->pipe = INVALID_HANDLE_VALUE;
+        }
+    }
     HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
     if (output != nullptr && output != INVALID_HANDLE_VALUE) {
         (void)::FlushFileBuffers(output);
     }
-    return exitCode;
+    return state->exitCode;
 }
 
 }  // namespace

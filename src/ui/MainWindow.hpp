@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -121,6 +122,36 @@ public:
     // Settings-tab preset callback so the choice survives a restart.
     static void PersistBuildPreset(ConfigStore& config, const BuildPresetState& state);
     static BuildPresetState LoadBuildPreset(const ConfigStore& config);
+
+    // ---- v1.4.4 (LIVE-R13-12 / SR-35): status-hint + UI-task-queue policy ----
+    // Lifetime of the live-agent "外部 Agent 已编辑 …（可 Ctrl+Z 单步撤销）" hint.
+    // The v1.4.3 code reused the 4 s ordinary transient, so the save/close status
+    // update that follows applyEdits() replaced it almost immediately; the hint
+    // now owns the status line for its full lifetime instead.
+    static constexpr std::uint64_t kAgentStatusHintLifetimeMs = 8000;
+    // True while the live-agent hint owns the transient status slot. Pure so the
+    // npide_test_ui target can assert the lifetime boundary without an HWND.
+    static bool AgentStatusHintActive(std::uint64_t expiresAtTick, std::uint64_t nowTick) {
+        return expiresAtTick != 0 && nowTick < expiresAtTick;
+    }
+    // An ordinary transient message may only replace the status text when no
+    // live-agent hint is active; updateStatusBar() re-asserts the hint otherwise.
+    static bool TransientMessageMayOverride(std::uint64_t agentHintExpiresAtTick,
+                                            std::uint64_t nowTick) {
+        return !AgentStatusHintActive(agentHintExpiresAtTick, nowTick);
+    }
+    // Upper bound of tasks waiting for the UI thread. At/above the cap the task is
+    // never dropped: the producer executes it synchronously outside the queue lock
+    // instead of evicting the oldest task (v1.4.3 LIVE-R13-12 defect).
+    static constexpr std::size_t kMaxPendingUiTasks = 4096;
+    static bool ShouldInlineUiTask(std::size_t pendingSize) {
+        return pendingSize >= kMaxPendingUiTasks;
+    }
+    // Test-only hooks: exercise the production paths above without an HWND. The
+    // UI task queue must not silently lose tasks, and updateStatusBar() must not
+    // clear the live-agent hint.
+    std::size_t UiTaskQueueSelfTest(std::size_t count);
+    bool AgentHintSurvivesStatusUpdateForTest(const std::string& message);
 
 private:
     struct TabState {
@@ -244,6 +275,19 @@ private:
 
     // ---- session / drafts ------------------------------------------------
     void restoreSession();
+    // v1.4.4 (LIVE-R13-01/06 / BR-108/BR-110): non-interactive document
+    // primitives used by the live-agent host. They never show a message box,
+    // never steal focus, and report failures through `error` only.
+    // `openFileQuietly` returns the tab index (or -1). `createIfMissing` binds a
+    // brand-new empty document to a trusted in-workspace path (no disk write
+    // until save). Implemented in MainWindowLiveWiring.cpp.
+    int openFileQuietly(const std::filesystem::path& path, bool focusTab, bool createIfMissing,
+                        std::string* error);
+    bool saveTabQuietly(int index, std::string* error);
+    bool closeTabQuietly(int index, bool force, std::string* error);
+    // v1.4.4 (LIVE-R13-08 / SR-35): restart the live-agent bridge after the
+    // workspace root changed (openFolder) or stop it (CloseFolder/shutdown).
+    void restartLiveAgentBridgeForWorkspace();
     // v1.4.3 (EXT-AGENT-01): lifecycle of the opt-in live-agent interface.
     void startLiveAgentBridge();
     void stopLiveAgentBridge();
@@ -286,6 +330,9 @@ private:
     void updateStatusBar();
     void onStatusRegionClick(int region);
     void setTransientMessage(std::string message);
+    // v1.4.4 (LIVE-R13-12 / SR-35): dedicated 8 s live-agent edit hint that
+    // ordinary save/close status updates and updateStatusBar() must not clear.
+    void setAgentStatusHint(std::string message);
     void refreshFileTree();
 
     // ---- workspace trust -----------------------------------------------------
@@ -602,6 +649,10 @@ private:
     UINT_PTR breadcrumbTimer_ = 0;
     UINT_PTR smokeTimer_ = 0;
     UINT_PTR messageTimer_ = 0;
+    // v1.4.4 (LIVE-R13-12): dedicated agent-edit hint; expiry tick 0 => inactive.
+    std::string agentStatusHint_;
+    std::uint64_t agentStatusHintExpiresTick_ = 0;
+    UINT_PTR agentHintTimer_ = 0;
     bool draftPending_ = false;
     bool breadcrumbPending_ = false;
     UINT_PTR idleTrimTimer_ = 0;
