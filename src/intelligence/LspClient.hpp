@@ -18,6 +18,64 @@
 
 namespace npide {
 
+namespace lsp {
+
+// T2.1 / LSP-R11-01 / SR-28 / RAC-88: monotonic generation guard shared by the
+// synchronous session API (`start()` / `stop()`) and the asynchronous
+// ProcessRunner callbacks.
+//
+// The v1.4.1 client cleared `stopping` first and only bumped the generation 35
+// lines later, so a late exit delivered by a child that had already been
+// replaced could still pass the generation check and be counted as a crash of
+// the *new* session (Failed state + inflated circuit-breaker counters). This
+// guard makes the ordering explicit and unit-testable:
+//   * `begin()` bumps the generation BEFORE the new child may deliver an exit;
+//   * `retire()` bumps it again while a stop is in flight;
+//   * `classifyExit()` drops every exit whose generation is not current, and a
+//     deliberately cancelled child is never classified as a crash.
+class ProcessGeneration {
+public:
+    enum class ExitDisposition {
+        Stale,    // delivered by an older child generation: ignore completely
+        Stopped,  // current child, but stopped / cancelled on purpose
+        Crashed,  // current child exited unexpectedly: counts toward the breaker
+    };
+
+    // Called by start(): the generation is bumped before `stopping` is cleared,
+    // so the re-armed session can never accept an exit from the retired child.
+    std::uint64_t begin() {
+        const std::uint64_t next = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        stopping_.store(false, std::memory_order_release);
+        return next;
+    }
+
+    // Called by stop(): retire the child before it is killed/joined so queued
+    // exits are already stale when they reach the pool callback.
+    void retire() {
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        stopping_.store(true, std::memory_order_release);
+    }
+
+    std::uint64_t current() const { return generation_.load(std::memory_order_acquire); }
+    bool stopping() const { return stopping_.load(std::memory_order_acquire); }
+
+    ExitDisposition classifyExit(std::uint64_t callbackGeneration, bool cancelled) const {
+        if (callbackGeneration != generation_.load(std::memory_order_acquire)) {
+            return ExitDisposition::Stale;
+        }
+        if (cancelled || stopping_.load(std::memory_order_acquire)) {
+            return ExitDisposition::Stopped;
+        }
+        return ExitDisposition::Crashed;
+    }
+
+private:
+    std::atomic<std::uint64_t> generation_{0};
+    std::atomic<bool> stopping_{false};
+};
+
+}  // namespace lsp
+
 struct LspServerConfig {
     std::string languageToken;                // "cpp", "lua", ...
     std::filesystem::path executable;         // absolute, must be L1/L2

@@ -141,6 +141,20 @@ CommandLineOptions CommandLine::parse(int argc, const wchar_t* const* argv) {
             options.openToolchainPresets = true;
             continue;
         }
+        if (argument == "--open-toolchain-field-menu") {
+            // v1.4.2 (RAC-87): open the toolchain manager with one enum field
+            // dropdown expanded (real field menu, not a blind cycle).
+            options.openToolchain = true;
+            options.openToolchainFieldMenu = true;
+            continue;
+        }
+        if (argument == "--agent-demo-messages") {
+            // v1.4.2 (RAC-84/RAC-85): seed the agent panel with a multi-line
+            // launch path and an exit-code/stderr failure example.
+            options.openAgentPanel = true;
+            options.agentDemoMessages = true;
+            continue;
+        }
         if (argument == "--open-quickjump") {
             // v1.4.1 (RAC-83): screenshot aid - show the quick-jump popup with
             // demo candidates that reproduce the long-path two-column case.

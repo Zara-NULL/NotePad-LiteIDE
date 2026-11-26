@@ -515,13 +515,22 @@ bool LooksLikeIniSection(std::string_view line) {
 // True for a single-line TOML table header (`[a.b]`, `["quoted key"]`,
 // `[[array-of-table]]`). Unlike the INI check this accepts dotted and quoted
 // keys while still rejecting JSON-ish arrays (`[1, 2]`).
+//
+// TOML-R11-01 / BR-99 / RAC-89 (v1.4.2): v1.4.1 only required a leading `[` and
+// a trailing `]`, so the *unbalanced* `[[abc]` slipped through: it stripped two
+// leading and one trailing bracket and validated the bare key `ab`. An
+// array-of-tables header now needs the mirrored closing `]]`, and the body may
+// not be a quoted, comma-separated list - that shape is a JSON 2-D string array
+// (`[["a", "b"]]`), never a TOML dotted key.
 bool LooksLikeTomlTableHeader(std::string_view line) {
     if (line.size() <= 2 || line.front() != '[' || line.back() != ']') return false;
     const bool arrayTable = line.size() >= 4 && line[1] == '[';
+    if (arrayTable && line[line.size() - 2] != ']') return false;  // `[[abc]` rejected
     const std::size_t open = arrayTable ? 2 : 1;
     const std::size_t close = line.size() - (arrayTable ? 2 : 1);
     if (open >= close) return false;
     const std::string_view body = line.substr(open, close - open);
+    if (arrayTable && body.find(',') != std::string_view::npos) return false;  // JSON 2-D array
     std::size_t segmentStart = 0;
     while (segmentStart <= body.size()) {
         const std::size_t dot = body.find('.', segmentStart);

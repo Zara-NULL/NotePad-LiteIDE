@@ -369,3 +369,32 @@ v1.4.0 的 `LspClient` 以 `std::unique_ptr<Impl>` 持有状态，却把裸 `Imp
 - 本机仍未安装 clangd/pyright/gopls/csharp-ls/tsserver/bash-language-server，**真实 LSP 长会话未验证**；
   `LspPanel` 的真实鼠标交互仍为手工走查项。`manager` 熔断把 `ProcessRunner::start` 失败也计为一次崩溃
   （3 次/120 s 锁存，可手动重置），如需“仅进程异常退出计数”可后续微调。
+
+## 13 v1.4.2 十一次审查 LSP 复核（`LSP-R11-01` / `SR-28` / `BR-98`）
+
+### 13.1 重启动窗竞态
+
+v1.4.1 的 `LspClient::start()` 先 `stopping.store(false)`，35 行之后才 `generation.fetch_add(1)`；
+`stop()` 只置 `stopping` 不递增代次；`onExit` 也不检查 `result.cancelled`。因此"停止→立即重启"窗口内
+旧进程的滞后 `onExit` 可能被当成新会话崩溃处理（把新客户端标成 `Failed`、虚增熔断计数，甚至让状态机
+进入 `CircuitOpen`）。v1.4.2 引入纯逻辑 `npide::lsp::ProcessGeneration`：
+
+- `begin()`：**先**递增代次，再清 `stopping`，消除窗口；
+- `retire()`：`stop()` 也递增代次，旧回调立刻失效；
+- `classifyExit(result, callbackGeneration, currentGeneration, stopping)`：返回
+  `Stale`（丢弃）/`Stopped`（主动停止）/`Crashed`（同代异常退出，才计入熔断）；`result.cancelled`
+  永远不进崩溃计数。
+
+回归：`intel_lsp_transport` 新增 500 轮 stop/start + 注入滞后 `onExit` 用例（6002 断言），断言
+`crashCount == 0`、`!circuitOpen`、新会话文档集合不被旧回调清空。
+
+### 13.2 与共享垫片解析器的关系
+
+`.cmd/.bat → node.exe` 的静态解析仍由 `src/platform/BatchShimResolver.{hpp,cpp}` 单一实现提供（v1.4.1
+从 LspManager 抽出），本次未改动；`intel_lsp_shim` 既有 8 用例/104 断言保持全绿。
+
+### 13.3 未覆盖项
+
+- ASan 下 500 轮 stop/start 压测未单独跑（本包为纯逻辑单测，三配置 ASan 全量 `ctest` 由 T3.3 覆盖，
+  结果 13/13 PASS、0 告警）。
+- 真实 clangd/pyright/gopls 仍未安装，真实长会话未验证（mock 端到端覆盖）。

@@ -375,3 +375,83 @@ TEST_CASE("Replacement edits route through the snippet offset mapper",
     std::error_code ec;
     std::filesystem::remove(file, ec);
 }
+
+// ===========================================================================
+// T3.1 / EDIT-R11-01 / BR-100 / RAC-90: a snippet whose placeholders have no
+// default text inserts only its plain text, so every slot is the legal empty
+// range [pos, pos). The v1.4.1 Tab handler treated "no slot with width" as a
+// stale session and ended it on the very first Tab, so $2/$0 were unreachable
+// for `foo($1, $2)$0`.
+// ===========================================================================
+TEST_CASE("Empty placeholders in foo($1, $2)$0 advance on every Tab",
+          "[ui][snippet][r11]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-empty-r11.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("foo($1, $2)$0");
+    REQUIRE(viewport.snippetSessionActive());
+    REQUIRE(viewport.document()->buffer().text().find("foo(, )") != std::string::npos);
+    REQUIRE(viewport.snippetSlotCount() == 2);
+    // Both placeholders are legal but empty [pos, pos) ranges.
+    CHECK(viewport.snippetSlotStart(0) == 4);
+    CHECK(viewport.snippetSlotEnd(0) == 4);
+    CHECK(viewport.snippetSlotStart(1) == 6);
+    CHECK(viewport.snippetSlotEnd(1) == 6);
+    CHECK(viewport.snippetFinalCaret() == 7);
+    CHECK(viewport.caretOffset() == 4);       // $1 is focused first
+    CHECK(viewport.selectedText().empty());
+
+    // Tab #1 must reach the second empty placeholder instead of ending the
+    // session (the reported "first Tab aborts" defect).
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.snippetNextSlot() == 2);
+    CHECK(viewport.caretOffset() == 6);
+
+    // Typing into the empty slot keeps the session alive and makes it live.
+    CHECK(viewport.handleChar(L'x'));
+    CHECK(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("foo(, x)") != std::string::npos);
+    CHECK(viewport.snippetSlotStart(1) == 6);
+    CHECK(viewport.snippetSlotEnd(1) == 7);
+    CHECK(viewport.snippetFinalCaret() == 8);
+
+    // Tab #2 -> $0: the session ends exactly at the final caret.
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.caretOffset() == 8);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}
+
+// The stale-session guard still closes a snippet whose whole insertion was
+// undone (all slots collapsed AND the inserted block is gone), so undoing does
+// not leave a ghost session that hijacks the following Tab.
+TEST_CASE("Undoing foo($1, $2)$0 closes the session before the next Tab",
+          "[ui][snippet][r11][undo]") {
+    const std::filesystem::path file = MakeFixture("npide-snippet-empty-undo-r11.cpp", "\n");
+    auto document = LoadDocument(file);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setCaretOffset(0, false);
+
+    viewport.insertCompletion("foo($1, $2)$0");
+    REQUIRE(viewport.snippetSessionActive());
+    // The next Tab reaches $2 (empty placeholder) - the session survives.
+    CHECK(viewport.handleKeyDown(kVkTab, 0));
+    CHECK(viewport.snippetSessionActive());
+    // Undo the whole insertion: every slot collapses and the inserted block is
+    // gone, so the session must close instead of jumping into a ghost slot.
+    viewport.undo();
+    CHECK_FALSE(viewport.snippetSessionActive());
+    CHECK(viewport.document()->buffer().text().find("foo(, )") == std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+}

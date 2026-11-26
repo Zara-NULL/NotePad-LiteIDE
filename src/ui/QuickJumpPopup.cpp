@@ -110,6 +110,7 @@ void QuickJumpPopup::show(Mode mode, std::vector<PopupItem> items, PointF anchor
     scroll_ = 0;
     hoverRow_ = -1;
     hoverPill_ = -1;
+    pendingHighSurrogate_ = 0;
     draggingThumb_ = false;
     visible_ = true;
     // refilter() ends with reflow(), and reflow() sizes the popup from
@@ -122,6 +123,7 @@ void QuickJumpPopup::hide() {
     items_.clear();
     filtered_.clear();
     filter_.clear();
+    pendingHighSurrogate_ = 0;
     draggingThumb_ = false;
 }
 
@@ -544,6 +546,7 @@ bool QuickJumpPopup::handleKeyDown(WPARAM wParam) {
 bool QuickJumpPopup::handleChar(wchar_t character) {
     if (!visible_) return false;
     if (character == 0x08) {
+        pendingHighSurrogate_ = 0;
         if (!filter_.empty()) {
             // UI-R10-02: drop one whole code point (UTF-8), not one byte.
             filter_ = EraseLastCodePoint(filter_);
@@ -551,14 +554,44 @@ bool QuickJumpPopup::handleChar(wchar_t character) {
         }
         return true;
     }
-    if (character < 0x20) return false;
+    // T3.1 / UI-R11-01 / BR-100: a wchar_t is one UTF-16 unit. Previously a
+    // surrogate pair was encoded unit-by-unit, so an emoji / CJK Extension-B
+    // glyph became two invalid UTF-8 sequences (U+D83D/U+DE00 as 3-byte
+    // "surrogate" bytes) and the filter never matched a real candidate.
+    const std::uint32_t unit = static_cast<std::uint32_t>(character);
+    char32_t code = static_cast<char32_t>(character);
+    if (unit >= 0xD800u && unit <= 0xDBFFu) {
+        pendingHighSurrogate_ = character;
+        return true;  // wait for the low half
+    }
+    if (unit >= 0xDC00u && unit <= 0xDFFFu) {
+        if (pendingHighSurrogate_ == 0) return true;  // stray low half: drop it
+        const std::uint32_t high = static_cast<std::uint32_t>(pendingHighSurrogate_);
+        pendingHighSurrogate_ = 0;
+        code = static_cast<char32_t>(0x10000u + ((high - 0xD800u) << 10) + (unit - 0xDC00u));
+    } else {
+        pendingHighSurrogate_ = 0;  // a BMP scalar abandons an unfinished pair
+    }
+    if (code < 0x20 || code == 0x7F) return false;
     std::string utf8;
-    AppendUtf8(utf8, static_cast<char32_t>(character));
+    AppendUtf8(utf8, code);
     filter_ += utf8;
     selected_ = 0;
     scroll_ = 0;
     refilter();
     return true;
+}
+
+bool QuickJumpPopup::handleImeText(std::wstring_view text) {
+    if (!visible_ || text.empty()) return false;
+    bool handled = false;
+    for (const wchar_t unit : text) {
+        // handleChar() buffers a high surrogate and combines it with the next
+        // low surrogate, so a composed emoji / CJK Ext-B glyph is committed as
+        // one valid UTF-8 scalar.
+        handled = handleChar(unit) || handled;
+    }
+    return handled;
 }
 
 bool QuickJumpPopup::handleMouseDown(PointF point) {

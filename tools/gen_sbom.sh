@@ -78,10 +78,10 @@ license_of() { # $1 = directory
   echo
   echo "| 依赖 | 用途 | 许可证/来源 | 是否随包分发 |"
   echo "|---|---|---|---|"
-  echo "| Python 3（≥3.8，仅标准库） | v1.4.0 构建期生成解析表压缩负载与指针补丁源码（\`tools/gen_grammar_dump.py\` / \`tools/gen_grammar_tables.py\`） | PSF-2.0（构建机自带） | 否 |"
+  echo "| Python 3（≥3.8，仅标准库） | v${SBOM_VERSION} 构建期生成解析表压缩负载与指针补丁源码（\`tools/gen_grammar_dump.py\` / \`tools/gen_grammar_tables.py\`） | PSF-2.0（构建机自带） | 否 |"
   echo "| Windows Compression API（\`Cabinet.dll\`，LZMS） | 运行期首次使用某语法时解压内嵌解析表；文档化系统 API（Windows 10 1809+） | Windows 系统组件 | 否（系统 DLL，非随包文件） |"
   echo
-  echo "> v1.4.0 未 vendor 任何压缩/解压实现：构建期 dumper 仅用同一系统 API，且写盘前解压回读校验。"
+  echo "> v${SBOM_VERSION} 未 vendor 任何压缩/解压实现：构建期 dumper 仅用同一系统 API，且写盘前解压回读校验。"
   echo
   echo "## 3 拒绝清单说明"
   echo

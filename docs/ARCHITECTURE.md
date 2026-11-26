@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ARCH-NPIDE-001` |
-| 版本 / 日期 | `v1.4.1` · 2026-11-26（§16 十次审查结构增补） |
+| 版本 / 日期 | `v1.4.2` · 2026-11-26（§17 十一次审查结构增补） |
 | 对应基线 | `REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001` |
 | 代码规模（审计时） | `src/` 81 个 `.cpp` + 公共头；`third_party/` 全离线 vendor（tree-sitter 0.25.10 + 8 grammars、nlohmann/json、Catch2、PCRE2） |
 | 配套文档 | `docs/SEC-CODE-AUDIT.md`（安全红线静态审计）、`docs/LSP-VERIFICATION.md`（LSP mock 端到端验证）、`docs/SBOM.md`（依赖与许可证）、`docs/ACCEPTANCE.md`（验收矩阵）、`cmake/Dependencies.lock` |
@@ -734,3 +734,69 @@ v1.4.1 引入显式焦点所有权：
 - 体积工程：UI/ACP/toolchain/security/platform 在 Release 使用 `/O1 /Os /Gy`（editor/core/intel 仍
   `/O2` 以守护 `npide_bench` 与 perf 断言），结合既有 `/GL /LTCG /OPT:REF,ICF,LBR` 与 LZMS 语法制表
   压缩负载，把双包稳定压回 6,500 KB 门禁内并留出后续余量。
+
+## 17 v1.4.2 结构增补（十一次审查 Track A，2026-11-26）
+
+### 17.1 DirectWrite 测高契约（`AGENT-R11-01`）
+
+v1.4.1 的文本测高只把最大宽度传给 `CreateTextLayout`，却继承了缓存的 `IDWriteTextFormat` 上的
+`DWRITE_WORD_WRAPPING_NO_WRAP`；`IDWriteTextLayout::GetMetrics().height` 因此恒为单行高，而绘制路径
+`D2DContext::drawText(..., wrap=true)` 真实折行，导致 Agent 对话/长路径从第 2 行起被裁进一行高矩形。
+v1.4.2 起，`FontManager::measureHeight()` 与 `D2DContext::measureText()` 必须显式调用
+`layout->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP)`，让测高与
+绘制使用同一折行模式；`AgentPanel::ComposeMessageHeight()` 统一"角色标签 + 上距 + 实测折行高 + 4 DIP
+下距"的合成高度，长空格外路径的紧急折行也由同一 layout 决定，二者不再可能漂移。
+
+### 17.2 ACP 诊断面与信任所有权（`ACP-R11-01`）
+
+- **失败可诊断**：`AcpClient` 维护线程安全的有界 `stderrTail_`（≤2 KiB、`SanitizedLogger` 脱敏）与
+  `lastExitCode_`；任何在客户端未运行时的请求错误都会附带 `(exit code N); stderr: <首因>`；
+  `AgentPanel::FailLaunch` 不再用"1 行通用错误"覆盖 `onExit` 写入的退出码，而是在聊天区保留完整
+  `exitCode + stderr 首因`。stderr 尾部只保留诊断用途，不落盘、不写 stdout（ACP NDJSON 通道纯净）。
+- **信任策略所有权**：`AcpClientOptions::trustPolicy` 与 `AgentPanelHost::trustPolicy` 从裸指针改为
+  `std::shared_ptr<const ToolchainTrustPolicy>` 按值持有，后台 `connectThread` 持有同一所有权副本；
+  工作区切换后主机重建策略、旧连接持有旧快照，二者生命周期分离，不存在悬空指针。
+- **档案级环境变量**：`AcpProfileSettings.env` 只允许追加/覆盖受控变量（拒绝 PATH/SystemRoot/COMSPEC/
+  PATHEXT/OS/USERPROFILE 等核心变量；≤16 对、键 ≤64 B、值 ≤1024 B），经 `ProcessOptions::environment`
+  注入，仍继承父进程环境、仍零 Shell。允许 `ELECTRON_RUN_AS_NODE=1` 这类 npm CLI 常用变量。
+
+### 17.3 顶层浮层的事件仲裁（`TOOLCHAIN-R11-01/02`）
+
+`ToolchainDialog` 的枚举字段下拉延用预设下拉的"顶层 overlay + popup-first 仲裁"模型：
+
+- 几何与选项目录抽成纯函数（`BuildEnumFieldMenuOptions`/`BuildToolchainFieldMenuOptions`/
+  `FieldMenuRect/Rows/MaxScroll`），可脱离 D2D 单测；绘制固定在 `paint()` 最末，永远压过表单与底栏；
+- 空间不足自动上翻并水平/垂直钳位，>8 项内部滚动；打开时 `WM_MOUSEWHEEL` 由菜单独占，避免滚动穿透；
+- 点击仲裁：命中项→写回并关闭、命中锚点→只关闭、点外部→关闭并消费；hover 在菜单打开时遮蔽底层；
+- 键盘：Tab 把枚举与 ToolchainId 纳入焦点序，Space/Enter/Alt+Down 展开，Up/Down 游走，Esc 逐级收起；
+  空 `toolchainId` 显示 `"跟随活动工具链  ▼"`（不再落到 `（未设置）`）。
+
+### 17.4 代理对与 IME 统一模型（`UI-R11-01` / `SR-29`）
+
+v1.4.2 把所有手写单行输入（ToolchainDialog 重命名/字段、QuickJumpPopup 过滤器）统一到"UTF-16 单元
+缓冲 + 高低代理合成 UTF-8"模型：`WM_CHAR`/`handleChar` 先缓存高代理，低代理到达时一次性合成 4 字节
+UTF-8；孤立低代理丢弃；IME 的 `GCS_RESULTSTR`（提交串）才写入，`GCS_COMPSTR`（预编辑）只消费不提交，
+避免拼音翻页被重复追加。`MainWindow::onImeComposition()` 的路由优先级为
+**AgentPanel（聚焦） > QuickJumpPopup（可见） > 查找条/编辑器**。
+
+### 17.5 进程代次与退出分类（`LSP-R11-01`）
+
+`LspClient` 引入纯逻辑 `lsp::ProcessGeneration`：`begin()` 在启动时**先**递增代次再清 `stopping`；
+`retire()` 在 `stop()` 时递增；`classifyExit(result, generation, current, stopping)` 把退出分为
+`Stale`（旧进程滞后回调，直接忽略）/ `Stopped`（主动停止）/ `Crashed`（同代异常退出，才计入熔断）。
+这样"停止→立即重启"窗口内旧进程的 `onExit` 不会把新会话标成 Failed，也不会虚增崩溃计数。
+
+### 17.6 构建与依赖边界的渐进收敛
+
+- `Settings::AppendLegacyFlag()` 只对 `/link` 精确等值忽略（大小写不敏感），`/LIBPATH:` 正确归入
+  `libraryDirs`，`/lInK` 不再误存；`core_build_preset_test` 固化迁移语义。
+- 版本与包名由 CMakeLists 单一来源：`package.ps1` 自动读取 `VERSION`（无参数时），SBOM 由
+  `gen_sbom.sh` 从 CMakeLists 派生版本，打包前重新生成并断言无 `MISSING`/版本匹配；`verify_all.sh` 与
+  `integration_check.sh` 不再硬编码个人 VS 安装路径（`CMAKE_BIN_DIR`/`command -v cmake`/候选路径）。
+
+### 17.7 Track B（Rust + gpui）边界说明
+
+Track B 位于**独立仓库** `D:\DSh workspace\NotePad-LiteIDE-rs`（独立 Git、Cargo workspace、9 层 crate），
+与本仓库的 C++ 源码物理隔离、零文件改动。Track A 的 C++ 代码仍是 `v1.4.2` 交付基线；Track B 的
+`v2.0.0` 在 T4.1 因 gpui 单 EXE 体积（7,146 KB > 6,500 KB 红线）**停闸**，待项目方裁决，详见
+`NotePad-LiteIDE-rs/docs/evidence/` 与 `docs/ACCEPTANCE.md` §9。

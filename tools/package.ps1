@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Release packaging for NotePad-LiteIDE v1.4.1 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
+# Release packaging for NotePad-LiteIDE v1.4.2 (Q-05 / BR-07 / RAC-10 / RAC-51 / RAC-60).
 #
 # Produces two genuinely different products:
 #   * release-standalone : single .exe with embedded themes (NPIDE_STANDALONE_EMBED_ONLY=ON)
@@ -12,13 +12,23 @@
 # Tool locations (CMake, dumpbin, VS generator) are discovered through the
 # official vswhere.exe instead of hard-coded Visual Studio paths (NFR-10).
 param(
-    [string]$Version = "1.4.1",
+    [string]$Version = "",
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
+
+# v1.4.2 (CLEAN-R11-01): derive the version from CMakeLists.txt unless the caller
+# pinned one explicitly, so the package names, SBOM gate and VERSIONINFO can never
+# drift apart again.
+if (-not $Version) {
+    $Version = (Select-String -Path (Join-Path $Root "CMakeLists.txt") -Pattern '^    VERSION ([0-9][0-9.]*)$' |
+        Select-Object -First 1).Matches[0].Groups[1].Value
+    if (-not $Version) { throw "cannot detect project version from CMakeLists.txt" }
+    Write-Host "[package] version detected from CMakeLists.txt: $Version"
+}
 
 # ---------------------------------------------------------------- toolchain
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -70,9 +80,9 @@ if (-not $SkipBuild) {
         & $Cmake --preset $preset -G $Generator "-DNPIDE_PYTHON=$Python" -DNPIDE_GRAMMAR_COMPRESS=ON
         if ($LASTEXITCODE -ne 0) { throw "configure failed for $preset" }
     }
-    & $Cmake --build $StandaloneDir --config Release --parallel
+    & $Cmake --build $StandaloneDir --config Release --parallel 4
     if ($LASTEXITCODE -ne 0) { throw "build failed: standalone" }
-    & $Cmake --build $PortableDir --config Release --parallel
+    & $Cmake --build $PortableDir --config Release --parallel 4
     if ($LASTEXITCODE -ne 0) { throw "build failed: portable" }
 }
 

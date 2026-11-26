@@ -845,7 +845,12 @@ void MainWindow::initializeSubsystems() {
         queueUiTask([this]() { commands_.execute(Command::OpenSettings); });
     }
     if (options_.openAgentPanel) {
-        queueUiTask([this]() { toggleAgentPanel(); });
+        queueUiTask([this]() {
+            toggleAgentPanel();
+            // v1.4.2 (RAC-84/RAC-85): seed the conversation with a multi-line
+            // launch path and an exit-code/stderr failure example.
+            if (options_.agentDemoMessages && agentPanel_) agentPanel_->showCaptureDemoMessages();
+        });
     }
     if (options_.openLspPanel) {
         queueUiTask([this]() { openLspStatusPanel(); });
@@ -892,6 +897,11 @@ void MainWindow::initializeSubsystems() {
             // v1.4.1 (RAC-72): screenshot aid that expands the preset dropdown so
             // the overlay z-order (menu above the bottom action row) is captured.
             if (options_.openToolchainPresets) toolchainDialog_.openPresetMenuForCapture();
+            // v1.4.2 (RAC-87): screenshot aid that expands one enum field menu,
+            // proving the seven "▼" fields really open a top-level list.
+            if (options_.openToolchainFieldMenu) {
+                toolchainDialog_.openFieldMenuForCapture(static_cast<int>(2));  // Optimization
+            }
         });
     }
     if (options_.openFind) {
@@ -1421,6 +1431,26 @@ void MainWindow::onImeComposition(WPARAM wParam, LPARAM lParam) {
                 ::ImmGetCompositionStringW(context, GCS_COMPSTR, text.data(), bytes);
             }
             agentPanel_->onImeComposition(text, false);
+        }
+        ::ImmReleaseContext(hwnd_, context);
+        invalidateAll();
+        return;
+    }
+    // v1.4.2 (T3.1 / UI-R11-01 / BR-100 / RAC-90): while the quick-jump popup is
+    // visible it owns the keyboard, so an IME-composed CJK/emoji string must reach
+    // its filter instead of the editor. GCS_RESULTSTR is the committed text; the
+    // in-flight preedit (GCS_COMPSTR) is consumed without committing so pinyin
+    // pages never leak into the document.
+    if (quickJump_.visible()) {
+        const HIMC context = ::ImmGetContext(hwnd_);
+        if (context == nullptr) return;
+        if ((lParam & GCS_RESULTSTR) != 0) {
+            const LONG bytes = ::ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
+            if (bytes > 0) {
+                std::wstring text(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
+                ::ImmGetCompositionStringW(context, GCS_RESULTSTR, text.data(), bytes);
+                quickJump_.handleImeText(text);
+            }
         }
         ::ImmReleaseContext(hwnd_, context);
         invalidateAll();

@@ -30,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -50,8 +51,11 @@ struct AcpClientOptions {
     // Workspace root used to isolate every reverse fs/terminal request.
     // When empty the working directory is used.
     std::string workspaceRoot;
+    // v1.4.2 (ACP-R11-01 / SR-27): the policy is now held by shared ownership so
+    // a background connectThread can never observe a dangling
+    // ToolchainTrustPolicy* after the MainWindow rebuilt/switched workspaces.
     // Required: classifies `program`. The client refuses to start without one.
-    const npide::ToolchainTrustPolicy* trustPolicy = nullptr;
+    std::shared_ptr<const npide::ToolchainTrustPolicy> trustPolicy;
     // L3 escape hatch: the user explicitly picked this executable in the UI.
     bool manuallyApproved = false;
     // v1.4.1 (ACP-R10-02 / T2.3): quick-setting permission policy.
@@ -59,6 +63,14 @@ struct AcpClientOptions {
     //   "readOnly" - fs/write_text_file and terminal/create are refused here
     //   "allow"    - writes still require the host callback (no silent writes)
     std::string permissionMode = "ask";
+    // v1.4.2 (ACP-R11-01 / BR-94): per-profile child environment overrides
+    // ("KEY=VALUE" pairs) applied over the inherited parent block through
+    // ProcessOptions::environment (no shell). AcpProfileSettings::SanitizeEnv()
+    // is re-applied in start(); forbidden keys are dropped, never forwarded.
+    std::vector<std::pair<std::string, std::string>> environment;
+    // v1.4.2 (ACP-R11-02 / BR-99): session/update bound. 0 keeps the
+    // security/Limits default; a positive value truncates the stream earlier.
+    std::size_t maxSessionUpdates = 0;
     std::uint32_t initializeTimeoutMs = limits::kAcpInitializeTimeoutMs;
     std::uint32_t requestTimeoutMs = limits::kAcpRequestTimeoutMs;
     std::uint32_t promptTimeoutMs = limits::kAcpPromptTimeoutMs;
@@ -164,6 +176,20 @@ public:
 
     // Sanitized protocol errors observed so far (diagnostics/tests).
     std::vector<std::string> recentProtocolErrors() const;
+
+    // v1.4.2 (ACP-R11-01 / SR-27): bounded, sanitized tail (<= 2 KiB) of the
+    // agent's stderr plus the final child exit code. Both are captured even when
+    // the process dies before replying, so the UI can show the real cause
+    // (e.g. "Error: EPERM: ... cordis.yml") instead of a generic message.
+    std::string recentStderr() const;
+    std::optional<int> lastExitCode() const;
+
+    // v1.4.2 (ACP-R11-02 / BR-99): the session/new result is retained verbatim
+    // so a future model/thinking-level switcher can read agentInfo (name/version)
+    // and configOptions (model menu) without re-issuing session/new.
+    // Empty string when session/new did not return that field.
+    std::string agentInfoJson() const;
+    std::string configOptionsJson() const;
 
     // v1.4.1 (ACP-R10-03 / T2.4): abnormal exits observed inside the
     // kAcpCrashCircuitWindowMs window. start() refuses a new launch once

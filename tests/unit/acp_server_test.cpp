@@ -429,9 +429,13 @@ TEST_CASE("ACP server keeps a JSON null id null and recovers from oversized line
     CHECK(response.contains("result"));
 
     // runAcpServerLoop: an oversized NDJSON line is answered with a limit error
-    // and the following valid request is still served (no stuck transport).
+    // and the following valid requests are still served (no stuck transport).
+    // v1.4.2 (SR-28 / BR-99): fs/read_text_file now requires a completed
+    // initialize handshake, so the loop input negotiates one first.
     std::istringstream input(std::string(static_cast<std::size_t>(maxLineBytes()) + 16, 'x') +
                              "\n" +
+                             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\","
+                             "\"params\":{}}\n" +
                              "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"fs/read_text_file\","
                              "\"params\":{\"path\":\"src/main.cpp\"}}\n");
     std::ostringstream output;
@@ -442,14 +446,54 @@ TEST_CASE("ACP server keeps a JSON null id null and recovers from oversized line
     while (std::getline(reader, line)) {
         if (!line.empty()) lines.push_back(line);
     }
-    REQUIRE(lines.size() == 2);
+    REQUIRE(lines.size() == 3);
     const auto first = parseLine(lines[0], nullptr);
     REQUIRE(first.has_value());
     CHECK(first->kind == MessageKind::ErrorResponse);
     CHECK(first->errorCode == kLimitExceeded);
-    const auto second = parseLine(lines[1], nullptr);
+    const auto initialized = parseLine(lines[1], nullptr);
+    REQUIRE(initialized.has_value());
+    CHECK(initialized->kind == MessageKind::Response);
+    const auto second = parseLine(lines[2], nullptr);
     REQUIRE(second.has_value());
     CHECK(second->kind == MessageKind::Response);
     CHECK(second->result["content"].get<std::string>().find("int main") !=
           std::string::npos);
+}
+
+TEST_CASE("ACP server rejects capability requests before initialize",
+          "[acp][server][protocol][v142]") {
+    ServerFixture fixture;
+    AcpServer server(fixture.Options(/*trusted=*/true));
+    // SR-28 / BR-99: no workspace/reverse capability may be reached before the
+    // JSON-RPC phase negotiation completed.
+    const std::vector<std::pair<std::string, Json>> preflight = {
+        {"session/new", Json{{"cwd", "."}}},
+        {"session/prompt", Json{{"sessionId", "npide-session-1"}}},
+        {"fs/read_text_file", Json{{"path", "notes.txt"}}},
+        {"fs/write_text_file", Json{{"path", "notes.txt"}, {"content", "pwn"}}},
+        {"workspace/diagnostics", Json{{"path", "."}}},
+    };
+    long long id = 1;
+    for (const auto& [method, params] : preflight) {
+        INFO("pre-initialize method: " << method);
+        const Json response = Call(server, method, params, id++);
+        REQUIRE(response.contains("error"));
+        CHECK(ErrorCode(response) == kInvalidRequest);
+        CHECK(response["error"]["message"].get<std::string>().find("initialize") !=
+              std::string::npos);
+    }
+    // The write was refused before touching the filesystem.
+    CHECK(ReadTextFile(fixture.root / "notes.txt") == "workspace note\n");
+    CHECK(server.sessionCount() == 0);
+
+    // After initialize the same requests are served again.
+    const Json initialized = Call(server, "initialize", Json::object(), 20);
+    REQUIRE(initialized.contains("result"));
+    const Json session = Call(server, "session/new", Json{{"cwd", "."}}, 21);
+    REQUIRE(session.contains("result"));
+    CHECK(server.sessionCount() == 1);
+    const Json read = Call(server, "fs/read_text_file", Json{{"path", "notes.txt"}}, 22);
+    REQUIRE(read.contains("result"));
+    CHECK(read["result"]["content"].get<std::string>() == "workspace note\n");
 }

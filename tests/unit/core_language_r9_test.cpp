@@ -132,3 +132,35 @@ TEST_CASE("a section-less key = value line never hijacks Dockerfile/Make/Shell (
     };
     CHECK_CASES(makefileCases);
 }
+
+// ---------------------------------------------------------------------------
+// TOML-R11-01 / BR-99 / RAC-89: an array-of-tables header needs the mirrored
+// closing `]]`, and a JSON 2-D string array (`[["a", "b"]]`) is data, not TOML.
+// v1.4.1 accepted both because it only stripped one trailing bracket.
+// ---------------------------------------------------------------------------
+TEST_CASE("array-of-table headers need symmetric ]] and JSON arrays are not TOML (BR-99)",
+          "[core][language][content][toml][r11]") {
+    // Legal array-of-tables headers keep classifying as TOML.
+    const ContentCase tomlCases[] = {
+        {"[[features]]\n", LanguageId::Toml},
+        {"[[dependencies]]\nname = \"serde\"\n", LanguageId::Toml},
+        {"[[tool.poetry]]\n", LanguageId::Toml},
+        {"[[features]]\nname = \"highlighting\"\n", LanguageId::Toml},
+        {"[package]\n[[dependencies]]\n", LanguageId::Toml},
+    };
+    CHECK_CASES(tomlCases);
+
+    // Unbalanced `[[...]` must never be TOML. (The legacy INI heuristic still
+    // reads it as an INI section, so only the TOML exclusion is asserted here.)
+    CHECK(LanguageFromContent("[[abc]\n") != LanguageId::Toml);
+    CHECK(LanguageFromContent("[[abc]") != LanguageId::Toml);
+    CHECK(LanguageFromContent("[[abc]\nname = \"x\"\n") != LanguageId::Toml);
+
+    // Quoted + comma separated lists are JSON 2-D arrays, not TOML headers.
+    const ContentCase plainCases[] = {
+        {"[[\"a\", \"b\"]]\n", LanguageId::PlainText},
+        {"[[\"a\",\"b\"]]\n", LanguageId::PlainText},
+        {"[[\"a\", \"b\"]]", LanguageId::PlainText},
+    };
+    CHECK_CASES(plainCases);
+}

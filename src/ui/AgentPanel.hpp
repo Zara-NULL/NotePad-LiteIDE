@@ -16,18 +16,26 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "acp/AcpDiscovery.hpp"
+#include "security/Limits.hpp"
 #include "ui/ThemeManager.hpp"
 #include "ui/UiTypes.hpp"
+
+namespace npide {
+class ToolchainTrustPolicy;
+}  // namespace npide
 
 namespace npide::acp {
 struct AcpClientOptions;
@@ -80,6 +88,51 @@ struct AgentProfileChoice {
     std::string trustLevel;  // "L1" / "L2" / "L3"
     std::string source;      // human-readable origin
     bool saved = false;      // persisted in config.json "acp.savedProfiles"
+    // v1.4.2 (BR-94): controlled environment of a persisted profile.
+    std::vector<std::string> env;
+};
+
+// v1.4.2 (AGENT-R11-02 / BR-95): non-overlapping columns of one Profile
+// drop-down row. Extracted as a pure function so the "文字/徽章/来源互不压盖"
+// acceptance (RAC-86) is unit-tested without rendering.
+struct AgentProfileRowColumns {
+    RectF name{};
+    RectF badge{};
+    RectF source{};
+};
+
+// v1.4.2 (AGENT-R11-02 / BR-95): panel-owned ACP crash circuit keyed by the
+// agent program. The old per-AcpClient vector was reset whenever Launch()
+// created a fresh client, so kAcpCrashCircuitThreshold could never be reached.
+// The circuit is persistent for the panel lifetime and can be reset manually
+// from the quick-settings popover ("重置熔断").
+class AgentCrashCircuit {
+public:
+    explicit AgentCrashCircuit(
+        std::size_t threshold = static_cast<std::size_t>(npide::limits::kAcpCrashCircuitThreshold),
+        std::uint32_t windowMs = npide::limits::kAcpCrashCircuitWindowMs)
+        : threshold_(threshold == 0 ? 1 : threshold), windowMs_(windowMs) {}
+
+    // Prunes the sliding window, then reports whether the circuit is open.
+    bool ShouldBlock(std::string_view program) const;
+    // Records one abnormal exit for `program` (pruning first).
+    void Record(std::string_view program);
+    // Manual "cool down" reset: one program / every program.
+    void Reset(std::string_view program);
+    void ResetAll();
+    std::size_t CrashCount(std::string_view program) const;
+    std::size_t threshold() const { return threshold_; }
+    std::uint32_t windowMs() const { return windowMs_; }
+
+private:
+    void PruneLocked(std::vector<std::chrono::steady_clock::time_point>* times) const;
+    std::size_t threshold_;
+    std::uint32_t windowMs_;
+    mutable std::mutex mutex_;
+    // Mutable: the const queries prune the sliding window before answering.
+    mutable std::unordered_map<std::string,
+                               std::vector<std::chrono::steady_clock::time_point>>
+        times_;
 };
 
 // v1.4.1 (BR-87): geometry of the dock. Pure so the "no overlap" acceptance
@@ -102,6 +155,8 @@ struct AgentPanelLayout {
     RectF allowTerminal{};
     RectF clearChat{};
     RectF autoDiscover{};
+    // v1.4.2 (BR-95): manual "重置熔断" action for the panel crash circuit.
+    RectF crashReset{};
     // Row 2: launch fields (not connected) or connected capsule + actions.
     RectF program{};
     RectF browse{};
@@ -183,8 +238,10 @@ struct AgentPanelHost {
                        const std::vector<std::string>& arguments, const std::string& cwd,
                        std::string* output, int* exitCode, std::string* error)>
         runTerminal;
-    // Live ToolchainTrustPolicy* (returned as void* to keep this header UI-only).
-    std::function<void*()> trustPolicy;
+    // Live trust policy. v1.4.2 (ACP-R11-01 / SR-27): shared ownership so the
+    // asynchronous connectThread keeps the policy alive even when the host
+    // rebuilds it after a workspace switch (previously a dangling raw pointer).
+    std::function<std::shared_ptr<const npide::ToolchainTrustPolicy>()> trustPolicy;
     std::function<std::string()> workspaceRoot;
     // Optional native "choose agent executable" picker.
     std::function<std::string()> pickExecutable;
@@ -253,6 +310,16 @@ public:
     // Current prompt text as UTF-8 (host integration + regression tests).
     std::string promptTextUtf8() const;
 
+    // v1.4.2 (RAC-84 / RAC-85 evidence): injects two demo System messages used
+    // by the `--agent-demo-messages` CLI switch for screenshot evidence:
+    //   1) a long absolute agent launch path (multi-line wrapped bubble),
+    //   2) an abnormal-exit diagnosis carrying exitCode + the sanitized stderr
+    //      first cause (EPERM ... cordis.yml).
+    // The panel is shown first so the injected entries are visible immediately.
+    void showCaptureDemoMessages();
+    // Test/evidence accessor: a snapshot of the rendered conversation model.
+    std::vector<AgentMessageModel> conversationMessages() const;
+
     // ---- pure, UI-free model helpers (unit-testable) -------------------
     // Line diff for the permission card: common prefix/suffix trimmed, the
     // removed lines are red and the added lines green (bounded to maxLines).
@@ -268,9 +335,13 @@ public:
     static AgentPermissionMode NextPermissionMode(AgentPermissionMode mode);
     // Saved profiles first (trusted, user-approved), then discovered profiles
     // that do not duplicate a saved one (same program + arguments).
+    // v1.4.2 (BR-95): the saved profile badge is no longer hard-coded "L2"; when
+    // `policy` is supplied every program is classified for real
+    // (L1/L2/L3), otherwise the conservative "L3" fallback is used.
     static std::vector<AgentProfileChoice> BuildProfileChoices(
         const npide::AcpSettings& settings,
-        const std::vector<npide::acp::AcpAgentProfile>& discovered);
+        const std::vector<npide::acp::AcpAgentProfile>& discovered,
+        const npide::ToolchainTrustPolicy* policy = nullptr);
     // Upserts the current program/arguments/permission into savedProfiles and
     // marks it active. Returns the stable profile id (never empty).
     static std::string SaveCurrentProfile(npide::AcpSettings* settings,
@@ -285,6 +356,23 @@ public:
     // Pure dock geometry; `quickSettingsExpanded` includes the inline popover.
     static AgentPanelLayout ComputeLayout(const RectF& bounds, bool connected,
                                           bool quickSettingsExpanded);
+    // v1.4.2 (AGENT-R11-01 / BR-93): composed bubble height from the measured
+    // text height (role label + 6 DIP top gap + text + 4 DIP bottom padding, so
+    // the next system label never overlaps the wrapped text).
+    static float ComposeMessageHeight(float measuredTextHeight);
+    // v1.4.2 (AGENT-R11-02 / BR-95): exactly the horizontal scroll DrawField()
+    // paints with; PlaceCaret() adds it back so a click on a long path lands on
+    // the intended character (<= 1 px drift).
+    static float FieldScrollOffset(float caretX, float areaWidth);
+    // Maps a click position expressed in text-run coordinates (already
+    // scroll-corrected) to the nearest UTF-16 caret index. `measurePrefixWidth`
+    // returns the rendered width of a text prefix (DirectWrite in production).
+    static std::size_t CaretIndexForRunX(
+        std::wstring_view text, float runX,
+        const std::function<float(std::wstring_view)>& measurePrefixWidth);
+    // v1.4.2 (AGENT-R11-02 / BR-95): dropdown row columns (name / 30 DIP badge
+    // / source) that provably never overlap.
+    static AgentProfileRowColumns ProfileRowColumns(const RectF& row);
     // v1.4.1 (RAC-75): bounds a captured terminal output to the tail of at most
     // `limit` bytes, never leaving a truncated UTF-8 lead byte / continuation
     // half at the front. `limit == 0` uses the 256 KB default.

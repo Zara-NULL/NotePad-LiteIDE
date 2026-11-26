@@ -4,7 +4,17 @@
 # then runs all tests. Prints a per-module PASS/FAIL matrix used by the lead.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CMAKE_DIR="/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"
+if [ -z "${CMAKE_BIN_DIR:-}" ]; then
+    if command -v cmake >/dev/null 2>&1; then
+        CMAKE_BIN_DIR="$(dirname "$(command -v cmake)")"
+    else
+        for candidate in             "/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"             "/c/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"; do
+            [ -x "$candidate/cmake.exe" ] && CMAKE_BIN_DIR="$candidate" && break
+        done
+    fi
+fi
+if [ -z "${CMAKE_BIN_DIR:-}" ]; then echo "FAIL: cmake not found (set CMAKE_BIN_DIR=...)" >&2; exit 2; fi
+CMAKE_DIR="$CMAKE_BIN_DIR"
 export PATH="$CMAKE_DIR:$PATH"
 cd "$ROOT"
 

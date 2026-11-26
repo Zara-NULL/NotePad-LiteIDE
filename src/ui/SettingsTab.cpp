@@ -181,6 +181,48 @@ int SettingsTab::activePresetIndex() const {
     return -1;
 }
 
+std::vector<std::string> SettingsTab::BuildPresetSummaryLines(const BuildPreset& preset) {
+    // v1.4.2 (TOOLCHAIN-R11-02 / BR-97 / RAC-87): v1.4.1 omitted the toolchain,
+    // extra compile flags, extra link flags and run working directory, so the
+    // Settings page could not show the four fields the ToolchainDialog edits.
+    const auto orPlaceholder = [](const std::string& value, const char* fallback) {
+        return value.empty() ? std::string(fallback) : value;
+    };
+    std::vector<std::string> lines;
+    lines.reserve(8);
+    lines.push_back("C/C++ 标准: " + preset.cStandard + " / " + preset.cppStandard +
+                    "    优化: " + preset.optimization + "    警告: " + preset.warningLevel +
+                    "    调试符号: " + (preset.debugSymbols ? "有" : "无"));
+    lines.push_back("宏: " + JoinFlagText(preset.defines) + "    头目录: " +
+                    JoinFlagText(preset.includeDirs));
+    lines.push_back("库目录: " + JoinFlagText(preset.libraryDirs) + "    链接库: " +
+                    JoinFlagText(preset.libraries));
+    lines.push_back("输出: " +
+                    orPlaceholder(preset.outputDirectory, "构建缓存") + "/" +
+                    orPlaceholder(preset.outputName, "自动命名"));
+    lines.push_back("工具链: " + orPlaceholder(preset.toolchainId, "跟随活动工具链"));
+    lines.push_back("额外编译参数: " + orPlaceholder(JoinFlagText(preset.extraCompileFlags),
+                                                    "（无）") +
+                    "    额外链接参数: " +
+                    orPlaceholder(JoinFlagText(preset.extraLinkFlags), "（无）"));
+    lines.push_back("运行工作目录: " +
+                    orPlaceholder(preset.runWorkingDir, "可执行文件目录"));
+    lines.push_back("运行参数: " + JoinFlagText(preset.runArguments) + "    环境: " +
+                    JoinFlagText(preset.runEnvVars) + "    子系统: " + preset.subsystem);
+    return lines;
+}
+
+std::string SettingsTab::presetSummaryTextForTest() const {
+    const BuildPreset* active = settings_.activePreset();
+    if (active == nullptr) return {};
+    std::string text;
+    for (const std::string& line : BuildPresetSummaryLines(*active)) {
+        if (!text.empty()) text.push_back('\n');
+        text += line;
+    }
+    return text;
+}
+
 void SettingsTab::switchActivePreset(const std::string& presetId) {
     const BuildPreset* preset = settings_.findPreset(presetId);
     if (preset == nullptr) return;
@@ -793,20 +835,9 @@ void SettingsTab::drawToolchain(D2DContext& context, const RectF& content) {
                     recordContentRow(row);
                     cursor.advance(20.0f);
                 };
-                infoRow("C/C++ 标准: " + active->cStandard + " / " + active->cppStandard +
-                        "    优化: " + active->optimization + "    警告: " + active->warningLevel +
-                        "    调试符号: " + (active->debugSymbols ? "有" : "无"));
-                infoRow("宏: " + JoinFlagText(active->defines) + "    头目录: " +
-                        JoinFlagText(active->includeDirs));
-                infoRow("库目录: " + JoinFlagText(active->libraryDirs) + "    链接库: " +
-                        JoinFlagText(active->libraries));
-                infoRow("输出: " +
-                        (active->outputDirectory.empty() ? std::string("构建缓存") :
-                                                           active->outputDirectory) +
-                        "/" + (active->outputName.empty() ? std::string("自动命名") :
-                                                            active->outputName));
-                infoRow("运行参数: " + JoinFlagText(active->runArguments) + "    环境: " +
-                        JoinFlagText(active->runEnvVars) + "    子系统: " + active->subsystem);
+                for (const std::string& line : BuildPresetSummaryLines(*active)) {
+                    infoRow(line);
+                }
                 cursor.advance(6.0f);
             }
         }

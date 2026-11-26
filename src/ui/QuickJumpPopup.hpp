@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,11 @@ public:
     void paint(D2DContext& context);
     bool handleKeyDown(WPARAM wParam);
     bool handleChar(wchar_t character);
+    // T3.1 / UI-R11-01 / BR-100 / RAC-90: IME result strings arrive as UTF-16 and
+    // may contain surrogate pairs (emoji, CJK Extension B). This feeds every
+    // unit through the same buffering as handleChar(), so the filter always
+    // receives valid UTF-8 code points (never half of a surrogate pair).
+    bool handleImeText(std::wstring_view text);
     bool handleMouseDown(PointF point);
     bool handleMouseMove(PointF point);
     bool handleMouseWheel(PointF point, float delta);
@@ -130,6 +136,9 @@ private:
     std::vector<PopupItem> items_;
     std::vector<std::size_t> filtered_;
     std::string filter_;
+    // High half of a surrogate pair typed through WM_CHAR / WM_IME_COMPOSITION.
+    // 0 means "no unfinished pair".
+    wchar_t pendingHighSurrogate_ = 0;
     PointF anchor_{};
     RectF windowBounds_{};
     RectF bounds_{};

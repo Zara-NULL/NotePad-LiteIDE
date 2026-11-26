@@ -504,7 +504,7 @@ HRESULT D2DContext::createTextLayout(std::wstring_view text, IDWriteTextFormat* 
 TextMeasure D2DContext::measureText(std::wstring_view text, IDWriteTextFormat* format,
                                     float maxWidth, bool wrap) {
     TextMeasure measure;
-    if (!format) return measure;
+    if (!dwrite_ || !format) return measure;
     ::Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
     const std::wstring owned(text);
     const float layoutWidth = wrap ? std::max(1.0f, maxWidth) : 1.0e6f;
@@ -512,6 +512,11 @@ TextMeasure D2DContext::measureText(std::wstring_view text, IDWriteTextFormat* f
                                          layoutWidth, 1.0e6f, layout.GetAddressOf()))) {
         return measure;
     }
+    // v1.4.2 (AGENT-R11-01 / BR-93): formats are created NO_WRAP, so the layout
+    // inherits single-line behaviour unless the wrapping mode is set explicitly.
+    // Mirror drawText() exactly (WRAP for wrap=true) or every caller of
+    // measureText() underestimates multi-line heights.
+    layout->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     DWRITE_TEXT_METRICS metrics{};
     if (SUCCEEDED(layout->GetMetrics(&metrics))) {
         measure.width = metrics.widthIncludingTrailingWhitespace;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# End-to-end verification for v1.4.1 (ninth-review remediation: fold/scroll heal,
+# End-to-end verification for v1.4.2 (ninth-review remediation: fold/scroll heal,
 # TOML 1.0, LSP end-to-end, structured build presets, dual-mode ACP).
 #
 # Runs Debug + Release + ASan CTest, the CLI contracts, the packaged-product E2E
@@ -12,8 +12,20 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p _logs docs/screenshots
 
-CMAKE_DIR="/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"
-if [ -d "$CMAKE_DIR" ]; then export PATH="$CMAKE_DIR:$PATH"; fi
+# v1.4.2 (CLEAN-R11-01): never hard-code a personal Visual Studio path.
+if [ -z "${CMAKE_BIN_DIR:-}" ]; then
+    if command -v cmake >/dev/null 2>&1; then
+        CMAKE_BIN_DIR="$(dirname "$(command -v cmake)")"
+    else
+        for candidate in             "/d/VS2026/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"             "/c/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"; do
+            [ -x "$candidate/cmake.exe" ] && CMAKE_BIN_DIR="$candidate" && break
+        done
+    fi
+fi
+if [ -z "${CMAKE_BIN_DIR:-}" ]; then echo "FAIL: cmake not found (set CMAKE_BIN_DIR=...)" >&2; exit 2; fi
+export PATH="$CMAKE_BIN_DIR:$PATH"
+PROJECT_VERSION="$(awk '/^    VERSION /{print $2; exit}' CMakeLists.txt)"
+echo "== version   : ${PROJECT_VERSION:-unknown}"
 export NPIDE_CMAKE_GENERATOR="${NPIDE_CMAKE_GENERATOR:-Visual Studio 18 2026}"
 VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
 
@@ -82,7 +94,7 @@ run_config() { # name preset config builddir
     return $rc
 }
 
-log "=== v1.4.1 verification ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
+log "=== v1.4.2 verification ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
 run_config debug windows-x64-debug Debug build/debug
 run_config release release-tests Release build/release
 run_config asan windows-x64-asan RelWithDebInfo build/asan
@@ -102,7 +114,7 @@ log ""
 log "=== CLI contract (DOC-R4-01 / BR-69) ==="
 if [ -f "$RELEASE_EXE" ]; then
     log "--print-version: $("$RELEASE_EXE" --print-version 2>&1 | head -1)"
-    log "--print-help contains '1.4.0': $("$RELEASE_EXE" --print-help 2>&1 | grep -c '1\.4\.0')"
+    log "--print-help contains '${PROJECT_VERSION}': $("$RELEASE_EXE" --print-help 2>&1 | grep -c "${PROJECT_VERSION//./\.}")"
     log "--print-help contains '--open-shortcuts': $("$RELEASE_EXE" --print-help 2>&1 | grep -c 'open-shortcuts')"
 fi
 
@@ -177,9 +189,9 @@ else
 fi
 
 log ""
-log "=== Visual evidence v1.4.1 (DPI-aware PrintWindow matrix, pixel gates) ==="
+log "=== Visual evidence v1.4.2 (DPI-aware PrintWindow matrix, pixel gates) ==="
 if [ -f "$DEBUG_EXE" ]; then
-    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v141_matrix.sh 2>&1 |
+    NPIDE_UI_EXE="$DEBUG_EXE" NPIDE_PYTHON="$PYTHON" bash tools/capture_v142_matrix.sh 2>&1 |
         tee -a "$SUMMARY" | grep -E "CAPTURED|FAIL|MATRIX ASSERTIONS|fold:|font dropdown:" | tail -40
     capture_rc=${PIPESTATUS[0]}
     log "capture matrix exit=$capture_rc"
@@ -212,7 +224,7 @@ fi
 
 log ""
 log "=== Packaged product E2E (RAC-51 / RAC-60 / RAC-19) ==="
-STANDALONE_EXE="dist/NotePad-LiteIDE-1.4.1-standalone/NotePadLiteIDE.exe"
+STANDALONE_EXE="dist/NotePad-LiteIDE-1.4.2-standalone/NotePadLiteIDE.exe"
 if [ -f "$STANDALONE_EXE" ]; then
     E2E_DIR="_logs/e2e-standalone"
     rm -rf "$E2E_DIR"
@@ -244,7 +256,7 @@ if [ -f "$STANDALONE_EXE" ]; then
         --file "$ROOT/samples/demo.cs" --smoke-ms 6000 --delay-ms 2000 2>&1 | tail -2 | tee -a "$SUMMARY"
     if "$PYTHON" tools/check_highlight_colors.py "_logs/e2e-standalone/packaged-demo-cs.png"; then
         log "packaged demo.cs pixel gate: PASS"
-        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v141-packaged-demo-cs.png
+        cp "_logs/e2e-standalone/packaged-demo-cs.png" docs/screenshots/v142-packaged-demo-cs.png
     else
         log "packaged demo.cs pixel gate: FAIL"; FAILED=1
     fi

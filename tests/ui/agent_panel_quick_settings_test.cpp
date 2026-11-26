@@ -84,7 +84,9 @@ TEST_CASE("AgentPanel profile choices merge saved presets and discovered agents"
     CHECK(choices[0].id == "saved-1");
     CHECK(choices[0].name == "My Claude");
     CHECK(choices[0].source == "已保存预设");
-    CHECK(choices[0].trustLevel == "L2");
+    // v1.4.2 (BR-95): no trust policy supplied here -> conservative L3 fallback
+    // instead of the old unconditional "L2" (which disguised real L3 paths).
+    CHECK(choices[0].trustLevel == "L3");
     CHECK_FALSE(choices[1].saved);
     CHECK(choices[1].id == "disc-local");
     CHECK(choices[1].trustLevel == "L3");

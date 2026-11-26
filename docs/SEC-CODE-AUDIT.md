@@ -526,3 +526,46 @@ Compression API；v1.4.0 起语法表负载使用 LZMS 算法）。安全结论�
   Guard CF）、静态 CRT、零网络导入审计保持 PASS。
 - 发布卫生：`package.ps1` 打包前整体清空 `dist/`、重新生成 SBOM 并断言无 `MISSING`、打包后校验
   `dist/**` 零 `userdata/`/日志残留；`audit_security.ps1`/`ui_smoke.ps1` 不再硬编码个人 VS 路径。
+
+## 20 v1.4.2 安全复核增补（十一次审查 Track A）
+
+### 20.1 ACP 诊断通道不泄露敏感信息（`ACP-R11-01` / `BR-94`）
+
+- `stderrTail_` 有界（≤2 KiB）且每行进 `SanitizedLogger` 脱敏（token/password/proxy credentials、
+  绝对用户目录替换为 `<home>`）；只用于错误消息与聊天区首因展示，不写语言服务 NDJSON stdout、不落盘。
+- `lastExitCode` 只暴露退出码（数值），不暴露命令行；failure 消息中的路径经脱敏。
+- `AcpProfileSettings.env` 白名单式注入：核心安全变量（PATH/SystemRoot/COMSPEC/PATHEXT/OS/USERPROFILE
+  等）不可被档案覆盖；键值长度、数量有界，避免通过环境块注入超长/半截变量；注入仍经
+  `ProcessOptions::environment` 与继承父环境，不经 `cmd.exe`（RED-05 不变）。
+
+### 20.2 信任策略所有权与工作区切换（`ACP-R11-01` / `BR-94`）
+
+- `std::shared_ptr<const ToolchainTrustPolicy>` 按值跨线程持有：ACP 传输线程持快照，UI 线程在切换
+  工作区时重建新快照；旧连接不会读到被释放的策略，也不会在切换后错误地使用新工作区信任（快照与连接
+  一一对应，最小权限）。
+- 面板级崩溃熔断（`AgentCrashCircuit`，按程序路径 120 s/3 次）只影响"自动启动"，用户仍可在 ⚙ 中手动
+  重置并显式重试；不改变 `ToolchainTrustPolicy` 的 L1/L2/L3 执行判定。
+
+### 20.3 LSP 进程代次隔离（`LSP-R11-01` / `BR-98`）
+
+`lsp::ProcessGeneration` 保证"停止→重启"窗口内旧进程的滞后 `onExit` 被分类为 `Stale` 直接丢弃：既不把
+新会话误标 `Failed`，也不虚增熔断计数（避免安全熔断被误导性退出放大或意外清零）。`cancelled` 退出
+永远不进崩溃计数。
+
+### 20.4 构建/发布脚本的注入面（`CLEAN-R11-01` / `BR-101`）
+
+- `verify_all.sh`/`integration_check.sh` 不再信任硬编码路径；`CMAKE_BIN_DIR` 只接受显式环境变量或
+  `command -v cmake` 结果，并通过 `-x` 校验可执行位；候选路径失败时 fail-closed（退出码 2），不会
+  静默使用未知二进制。
+- `package.ps1` 从 `CMakeLists.txt` 单一来源派生版本，SBOM 在打包前由 `gen_sbom.sh` 重新生成并断言
+  "无 MISSING 且版本匹配"，避免旧 SBOM 被静默打进发布包；打包前整体清空 `dist/`、打包后在临时副本
+  目录做 E2E 并断言 `dist/**` 零 `userdata/`/日志残留。
+- 文档与脚本中 0 处私人盘符路径（`D:\VS2026` 等仅作为环境不可用时的显式回退候选，且需真实存在）。
+
+### 20.5 Track B 的安全事实（停闸状态，`BR-102` / `RAC-92`）
+
+- 独立仓库 `NotePad-LiteIDE-rs` 的 gpui PoC `dumpbin /dependents` 实测导入表**无网络 DLL**
+  （无 WS2_32/WINSOCK/WININET/WINHTTP/URLMON），符合 RED-11；静态 CRT、Windows 子系统、`Cargo.lock`
+  锁定全部依赖版本。
+- 但单 EXE 7,146 KB 超过 6,500 KB 红线，按审查要求**停闸**，未进入 T4.2–T4.5；在得到项目方对"裁剪
+  gpui 或放宽 v2.0.0 体积红线"的裁决前，Track B 不产生可发布产物，也不改变 Track A 的安全基线。

@@ -1,0 +1,42 @@
+NotePad-LiteIDE v1.4.2 — 十一次审查 Track A 验证摘要（2026-11-26）
+======================================================================
+
+[范围] VULN/ADV/RTASK/CR-NPIDE-010：Track A 12 项问题 / T0.1–T3.3 / RAC-84–RAC-91
+       Track B（Rust+gpui v2.0.0）：T4.1 完成 PoC 验票但因体积红线停闸（详见 §5）
+[方式] 3 个并行工作包（agent-acp / toolchain-menu / core-editor）+ lead 预置与集成
+       （DirectWrite 测高、MainWindow IME 路由、CLI 截图开关、脚本/版本单一来源、验证与签发）
+
+[1] 三配置 CTest（真实执行，日志 docs/evidence/v142_ctest_*.log）
+    Debug / Release / ASan-RelWithDebInfo：13/13 目标 100% PASS，ASan 0 告警。
+[2] npide_bench（宿主自适应门禁沿用）
+    Release saved_ms=1942.5 floor=1500（vcvars_reference 2151.0）PASS
+    ASan    saved_ms=1928.0 floor=1500（vcvars_reference 2067.2）PASS
+[3] 性能（docs/evidence/v142-app-benchmark.log）
+    启动首帧 124.8 / 128.3 / 136.0 ms（NFR-01 <150 ms，余量 14 ms，如实披露）
+    空闲工作集 18.0–18.6 MB；私有内存 26.2–28.9 MB；最慢语法表首解压 13.2 ms（预算 30）
+[4] 截图矩阵（tools/capture_v142_matrix.sh，v142-screenshot-matrix.log）
+    55 张截图全像素门禁 PASS、failed=0；新增：
+      v142-agent-demo.png（长路径两行完整 + code 1/EPERM 诊断，RAC-84/85）
+      v142-toolchain-fieldmenu-popup.png（优化等级真下拉 O0..Oz + ✓，RAC-87）
+      既有：预设下拉/Agent 快捷设置/QuickJump 双栏/TOML 边界/折叠滚屏等
+[5] Track B（独立仓库 D:\DSh workspace\NotePad-LiteIDE-rs）
+    Rust stable 1.100.0（本地 CARGO_HOME；crates.io 可达，禁用 git 依赖）
+    gpui 0.2.2 + tree-sitter 0.25/0.25-cpp Windows Release 构建成功；PoC 窗口可启动、
+    tree-sitter 解析 C++、--smoke 1500 exit 0、--print-version 输出 2.0.0；
+    dumpbin /dependents 实测 0 网络 DLL（RED-11 PASS）；
+    体积 7,318,528 B（上限 6,650,000，+10.05%）、冷启动 521.7/532.5/591.9 ms（红线 150）、
+    空闲工作集 57.75–59.63 MB（红线 30）/私有 119.4–120.1 MB —— 三项超红线 →
+    **按审查要求 T4.1 停闸**，已生成 cargo-bloat 符号归因与 gate-report（放宽/裁剪两方案）；
+    T4.2–T4.5 仅完成最小纵向切片（自评 15%/20%/8%/0%），未虚报 1:1 完成。
+    原 C++ 仓 0 字节改动（zero-touch 清单在 rs 仓库 docs/evidence/）。
+[6] 打包（dist/，日志 _logs_package.log + PACKAGING-SUMMARY.txt）
+    standalone 6,280.5 KB sha256 ecd258638f499a0ca29b41da6a2c9982ec98665039a28159a4784ff22c1221da
+    portable   6,296.0 KB sha256 c7795153b2ac74956df91dec90c8ba72e957b96e38fdf0e006f33cbeb5c6fd1f
+    VERSIONINFO 1.4.2.0；PE 加固/体积/洁净 PASS；SBOM 21 组件 0 MISSING 同源一致
+    打包后 E2E：--print-version=1.4.2、--smoke 3000 --portable exit 0、demo.cs 像素 PASS（1062 runs/4 桶）
+[7] 未验证项（如实）
+    - ACP 并发切换工作区 ASan 压测、面板级“真实 3 连崩”GUI 路径未跑（CPU 预算约束）
+    - 真实 clangd/pyright/gopls 与 Claude Code/Gemini/Codex 未安装（mock 覆盖）
+    - QuickJump 预编辑串（GCS_COMPSTR）不显示拼音预览（只提交 result 串，避免重复）
+    - 冷启动首帧余量 14 ms；后续应懒初始化 ACP 发现/面板模型
+    - Track B 体积门禁失败停闸，等待用户裁决（裁剪 gpui 或放宽 v2.0.0 红线）

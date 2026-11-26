@@ -187,13 +187,14 @@ struct LspClient::Impl {
     mutable std::mutex statusMutex;
     std::string status = "未启动";
 
-    std::atomic<bool> stopping{false};
+    // T2.1 / LSP-R11-01 / SR-28 / RAC-88: one guard owns both the child
+    // generation (bumped by start() and stop()) and the `stopping` flag, so the
+    // bump happens before the new session starts accepting exits. Async
+    // ProcessRunner callbacks carry the generation they were created for; a late
+    // exit/output from a previous child is then classified as stale and can
+    // never mis-report a crash or inflate the breaker of the new session.
+    lsp::ProcessGeneration generations;
     std::atomic<bool> circuitOpen{false};
-    // LSP-R10-01 / T0.2: bumped on every `start()`. Async ProcessRunner
-    // callbacks carry the generation they were created for; a late exit/output
-    // from a previous child can then never clear or corrupt the documents of the
-    // session started afterwards.
-    std::atomic<std::uint64_t> generation{0};
     mutable std::mutex crashMutex;
     std::vector<Clock::time_point> crashTimes;
 
@@ -541,8 +542,13 @@ struct LspClient::Impl {
         }
     }
 
-    void onExit(const ProcessResult& result) {
-        if (stopping.load()) {
+    void onExit(const ProcessResult& result, bool deliberateStop) {
+        // T2.1 / LSP-R11-01: a deliberately cancelled child is never a crash.
+        // The generation check in the pool callback already dropped stale exits;
+        // this guard makes sure a cancellation that races the restart (or an
+        // exit that arrives after `stopping` was optimistically cleared) still
+        // publishes Stopped instead of Failed / CircuitOpen.
+        if (deliberateStop || result.cancelled || generations.stopping()) {
             setState(LspServerState::Stopped, "已停止");
             failPending();
             {
@@ -613,7 +619,11 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
         return false;
     }
     impl_->config = config;
-    impl_->stopping.store(false);
+    // T2.1 / LSP-R11-01 / SR-28: bump the generation BEFORE re-arming the
+    // session. The v1.4.1 order (clear `stopping` here, bump ~35 lines later)
+    // left a window in which a late exit from the previous child passed the
+    // generation check and was counted as a crash of this new session.
+    const std::uint64_t generation = impl_->generations.begin();
     impl_->decoder.reset();
     {
         // A fresh child process has no open documents: never replay the previous
@@ -644,28 +654,30 @@ bool LspClient::start(const LspServerConfig& config, std::string* error) {
         config.memoryLimitMb == 0 ? limits::kLspMemorySoftLimitMb : static_cast<std::uint32_t>(config.memoryLimitMb);
 
     impl_->setState(LspServerState::Starting, "启动中：" + config.languageToken);
-    // LSP-R10-01 / T0.2: every child gets its own generation. The callbacks
-    // below capture a weak_ptr + this generation instead of a raw Impl*, so
-    // (a) destroying the client is never a use-after-free and (b) an exit that
-    // arrives after a restart can never clear the new session's documents.
-    const std::uint64_t generation =
-        impl_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // LSP-R10-01 / T0.2 + T2.1 / LSP-R11-01: the callbacks below capture a
+    // weak_ptr + the generation `begin()` allocated above instead of a raw
+    // Impl*, so (a) destroying the client is never a use-after-free and (b) an
+    // exit that arrives after a restart is classified as stale.
     const std::weak_ptr<Impl> weakImpl = impl_;
     impl_->job = ProcessRunner::start(
         options,
         [weakImpl, generation](std::string_view chunk, bool isStderr) {
             const std::shared_ptr<Impl> impl = weakImpl.lock();
             if (!impl) return;
-            if (impl->generation.load(std::memory_order_acquire) != generation) return;
+            if (impl->generations.current() != generation) return;
             impl->onOutput(chunk, isStderr);
         },
         [weakImpl, generation](const ProcessResult& result) {
             const std::shared_ptr<Impl> impl = weakImpl.lock();
             if (!impl) return;
-            // Late exit from a previous generation: must not touch the current
-            // session's documents, pending requests or breaker state.
-            if (impl->generation.load(std::memory_order_acquire) != generation) return;
-            impl->onExit(result);
+            // T2.1 / SR-28: a late exit from a previous generation must not
+            // touch the current session's documents, pending requests or
+            // breaker state; a cancelled current child is a deliberate stop.
+            const auto disposition =
+                impl->generations.classifyExit(generation, result.cancelled);
+            if (disposition == lsp::ProcessGeneration::ExitDisposition::Stale) return;
+            impl->onExit(result,
+                         disposition == lsp::ProcessGeneration::ExitDisposition::Stopped);
         },
         impl_->pool);
     if (!impl_->job || !impl_->job->valid()) {
@@ -764,7 +776,11 @@ std::string LspClient::makeInitializeParamsJson(const LspServerConfig& config) {
 }
 
 void LspClient::stop() {
-    impl_->stopping.store(true);
+    // T2.1 / LSP-R11-01 / SR-28 / RAC-88: retire the generation before the child
+    // is killed/joined. Any exit callback still queued on the pool is then
+    // classified as stale instead of marking the session Failed (the state is
+    // published below by stop() itself).
+    impl_->generations.retire();
     if (impl_->job) {
         // Ask the server to exit on stdin EOF, then immediately terminate the
         // whole Job Object tree. Never wait for a natural exit (LuaLS spawns a

@@ -2,6 +2,7 @@
 // User-facing settings, persisted through ConfigStore.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -117,6 +118,25 @@ struct AcpProfileSettings {
     std::string program;                 // absolute path (or bare discovered command)
     std::vector<std::string> arguments;  // forwarded CLI arguments
     std::string permissionMode = "ask";  // "ask" | "readOnly"
+    // v1.4.2 (ACP-R11-01 / SR-27 / BR-94): controlled per-profile child-process
+    // environment entries ("KEY=VALUE"). They are applied *over* the inherited
+    // parent block by ProcessRunner (no shell), which is what Electron-as-Node
+    // agents need (ELECTRON_RUN_AS_NODE=1) without a native launcher shim.
+    // SanitizeEnv() is the only writer-safe path: it bounds the list/lengths and
+    // refuses every security-critical override (PATH, SystemRoot, COMSPEC...).
+    std::vector<std::string> env;
+
+    // Bounded, conservative environment policy (pure / unit-tested).
+    //   * at most kMaxAcpEnvEntries entries, key <= 64 ASCII bytes,
+    //     value <= 1024 bytes, no NUL/newline, "KEY=VALUE" only
+    //   * security-critical names (case-insensitive) are dropped:
+    //     PATH, PATHEXT, SystemRoot, SystemDrive, windir, COMSPEC, OS,
+    //     USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA, LOCALAPPDATA, TEMP, TMP,
+    //     PROGRAMFILES*, COMMONPROGRAMFILES*, ALLUSERSPROFILE, NODE_OPTIONS,
+    //     ELECTRON_RUN_AS_NODE is explicitly allowed (functional switch).
+    static constexpr std::size_t kMaxAcpEnvEntries = 16;
+    static bool IsForbiddenEnvKey(std::string_view key);
+    static std::vector<std::string> SanitizeEnv(const std::vector<std::string>& entries);
 };
 
 struct AcpSettings {

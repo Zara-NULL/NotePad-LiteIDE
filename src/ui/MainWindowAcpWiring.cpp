@@ -252,11 +252,15 @@ void MainWindow::toggleAgentPanel() {
         // v1.4.1 (ACP-R10-02 / RAC-75): rebuild the trust policy from the *current*
         // workspace root on every launch/query. The old code built it once when
         // the panel was created, so switching folders kept a stale policy.
-        host.trustPolicy = [this]() -> void* {
+        // v1.4.2 (ACP-R11-01 / SR-27): return shared ownership instead of a raw
+        // get(). AgentPanel copies the shared_ptr into AcpClientOptions, which the
+        // async connectThread captures by value, so the policy can never dangle
+        // when the workspace is switched (and rebuilt) mid-handshake.
+        host.trustPolicy = [this]() -> std::shared_ptr<const npide::ToolchainTrustPolicy> {
             acpTrustPolicy_ = std::make_shared<npide::ToolchainTrustPolicy>(
                 npide::ToolchainTrustPolicy::buildContext(
                     services_->paths, {npide::path::PathToUtf8(workspaceRoot_)}));
-            return static_cast<void*>(acpTrustPolicy_.get());
+            return acpTrustPolicy_;
         };
         host.workspaceRoot = [this]() {
             return npide::path::PathToUtf8(workspaceRoot_);

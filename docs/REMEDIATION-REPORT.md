@@ -420,3 +420,61 @@ MSVC 14.51、三配置 Debug / Release / ASan-RelWithDebInfo）。
 5. >8 MiB 文档的 Undo/Redo 折叠补偿仍走旧的 opaque 路径（不崩溃，`DocumentChange` 精确区间对更大文档
    未启用，需 PieceTable 暴露 undo group 后 O(1) 化）。
 6. 体积余量随功能继续增长会再次逼近 6,500 KB；本轮已通过 `/O1` 腾出余量，后续新增需继续做共享化/裁剪。
+
+## 15 v1.4.2 十一次审查整改（Track A：12 项问题 / T0.1–T3.3 / `RAC-84`–`RAC-91`）
+
+依据：`VULN-NPIDE-010`（43 漏洞报告单）· `ADV-NPIDE-010`（44 修改意见）· `RTASK-NPIDE-010`（45 修改任务表）·
+`CR-NPIDE-010`（46 修改需求单）。目标版本 `v1.4.2`（Track A）；Track B（Rust + gpui `v2.0.0`）状态见 §15.5。
+宿主与验证口径同 §13/§14。
+
+### 15.1 Track A 问题闭环
+
+| 编号 | 审查项（级别） | 整改措施与代码位置 | 回归证据 | 状态 |
+|---|---|---|---|---|
+| `AGENT-R11-01` / `SR-27` / `BR-93` | ACP 对话多行文字被腰斩、压盖下一条（P0） | `FontManager::measureHeight()` 与 `D2DContext::measureText()` 在 `CreateTextLayout` 后补 `layout->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP)`（v1.4.1 只传宽度、继承格式的 `NO_WRAP`，`metrics.height` 永远单行高，而实绘 `drawText(wrap=true)` 真折行 → 第 2 行起被裁进一行高矩形）；`AgentPanel::ComposeMessageHeight()` = 角色标签 16 + 上距 6 + 实测折行高 + 底部 4 DIP，与实绘同 format/同宽 | `agent_panel_text_measure_test.cpp`（长路径 measureHeight ≥2 行、气泡高度 > 单行 2.5×、长回复多段）；截图 `v142-agent-demo.png` 实测 `启动 Agent: D:\...\dsh-acp-launcher.exe` 完整折成两行且不压盖下一条 | ✅ |
+| `ACP-R11-01` / `SR-27` / `BR-94` | L3 Agent 启动失败诊断失明、stderr 丢失、TrustPolicy 悬空指针、不支持档案级 env（P0） | `AcpClient` 新增线程安全 ≤2 KiB 脱敏 `stderrTail_` + `lastExitCode()` + `recentStderr()`；`SendRequest` 未运行时把 `(exit code N); stderr: 首因` 拼进 error；`FailLaunch` 保留 `onExit` 退出码并在聊天区单条系统消息展示 `exitCode + stderr 首因`；`AcpClientOptions::trustPolicy` 与 `AgentPanelHost::trustPolicy` 改 `std::shared_ptr<const ToolchainTrustPolicy>` 按值传递（connectThread 持有），删除 `MainWindowAcpWiring` 的裸 `get()`；`AcpProfileSettings.env` 受控注入（拒绝 PATH/SystemRoot/COMSPEC/PATHEXT/OS/USERPROFILE…，≤16 对/键 64 B/值 1024 B，允许 `ELECTRON_RUN_AS_NODE=1`，config 读写与 AcpClient 双重 SanitizeEnv，仍继承父环境、零 Shell）；空工作区启动前给中文「请先通过 文件→打开文件夹…」引导 | `tests/unit/acp_env_policy_test.cpp` + `acp_client_test` 扩展（env 注入与 PATH 屏蔽、shared_ptr 生命周期、空工作区提示）；截图 `v142-agent-demo.png` 实测 EPERM/code 1 完整展示 | ✅ |
+| `TOOLCHAIN-R11-01` / `BR-96` | 工具链管理器 7 个带 `▼` 控件无法下拉、只能盲点循环，Tab 跳过枚举（P0） | `ToolchainDialog` 新增纯函数模型/几何（`IsSelectPresetField`、`BuildEnumFieldMenuOptions`、`BuildToolchainFieldMenuOptions`、`FieldMenuRect/Rows/MaxScroll`）+ `fieldMenu*` 状态，在 `paint()` 最末以顶层 overlay 绘制（投影、✓ 当前项、hover、键盘游标、>8 项滚动条、自动上翻/水平垂直钳位）；`clickPresetForm` 改为弹菜单，`clickFieldMenu` popup-first（选中写回并通知宿主、外部点击关闭且消费、锚点二次点击关闭）；hover 全遮蔽；`WM_KEYDOWN` 统一导航：Tab 纳入枚举/ToolchainId 逐格遍历、Space/Enter/Alt+Down 展开、Up/Down 选择、Esc 逐级收起 | 新增 8 个 UI 用例（7 字段点击弹层+选中写回、几何上翻/钳位/>8 滚动、滚轮独占、键盘、hover 遮蔽+外部点击仲裁）239 断言；截图 `v142-toolchain-fieldmenu-popup.png` 实测「优化等级」列出 O0/Od/O1/O2/O3/Os/Oz 并 ✓ 当前项 | ✅ |
+| `TOOLCHAIN-R11-02` / `BR-97` | 空 ToolchainId 显示「（未设置）」丢失语义/箭头、弹窗滚轮穿透到底层（P1） | `presetFieldShownText` 单一来源：空 ToolchainId 恒为 `"跟随活动工具链  ▼"`；`handleMouseWheel` 单仲裁：任一下拉打开即吞滚轮且只滚当前菜单；`SettingsTab::BuildPresetSummaryLines` 纯函数补齐 `工具链 / 额外编译参数 / 额外链接参数 / 运行工作目录` 四项 | `[summary]`/`[fieldmenu]` 用例（空值展示、滚轮独占、4 字段可见）；截图中空字段仍显示箭头 | ✅ |
+| `AGENT-R11-02` / `BR-95` | 下拉行徽章重叠、档案硬编码 `[L2]`、`PlaceCaret` 忽略横向 scroll、`permissionAsk` 文案截断、面板熔断不持久（P1） | `ProfileRowColumns()` 纯函数三列无重叠（主名 / 30 DIP 信任徽章 / source 文本，去掉重复 `[Lx] ` 前缀）；savedProfiles 用真实 `trustPolicy->classify()` 定级、无策略 L3 兜底；`PlaceCaret()` 用 `FieldScrollOffset()`+`CaretIndexForRunX()` 加回横向 scroll；`permissionAsk` 46→64 DIP；崩溃熔断上提 `AgentPanel::Impl::AgentCrashCircuit`（按 program、120 s 窗口、阈值 3、拦截启动 + ⚙「重置熔断」） | `[profilecolumns]/[trustbadge]/[caret]/[crashcircuit]` 用例；`npide_test_ui` 191 用例/8,131 断言 PASS | ✅ |
+| `LSP-R11-01` / `SR-28` / `BR-98` | `LspClient` start 清 stopping 与 generation 递增之间存在 35 行窗口，滞后 onExit 被当新代崩溃；`stop()` 不递增；`onExit` 忽略 cancelled（P1） | 新增纯逻辑 `npide::lsp::ProcessGeneration`（`begin` 先递增再清 stopping；`retire` stop 时递增；`classifyExit` 判 Stale/Stopped/Crashed，含 `result.cancelled` 与代次校验），start/stop/回调/onExit 全部接入 | `intel_lsp_transport` 新增 500 轮 stop/start + 滞后 onExit 注入（6002 断言），`crashCount==0`/未熔断 | ✅ |
+| `BUILD-R11-01` / `BR-99` | `/LIBPATH:` 被当作链接参数提前拦截、`libraryDirs` 死代码、`/lInK` 混合大小写误存（P1） | `Settings::AppendLegacyFlag()` 删除 `/libpath:` 提前拦截 → `libraryDirs`；`/link` 改大小写不敏感严格等值忽略（`/lInK` 不再误存、不再重复发射） | `core_build_preset_test.cpp` 新增 `/LIBPATH:"D:\a b"` 引号迁移、`/lInK` 忽略、不重复断言 | ✅ |
+| `ACP-R11-02` / `BR-99` | `maxSessionUpdates` 未生效、`newSession` 未保存 agentInfo/configOptions、`AcpServer` 未 initialize 即受理业务请求（P2） | `AcpSettings::maxSessionUpdates` 注入 AcpClientOptions 并真实截断 session/update；`newSession` 保存并暴露 `agentInfoJson()/configOptionsJson()`（胶囊显示 Agent 名）；`AcpServer` 除 initialize/authenticate 外全部业务请求强制先 initialize（否则 `kInvalidRequest`） | `npide_test_acp` 47 用例/657 断言，`[v142]` 9 用例/93 断言 | ✅ |
+| `TOML-R11-01` / `BR-99` | `[[abc]` 不闭合被当表头、JSON 二维数组 `[["a","b"]]` 误判 TOML（P2） | `LanguageId::LooksLikeTomlTableHeader()` 要求 `[[...]]` 镜像收尾、arrayTable body 含逗号即拒；合法 `[[table]]`/`[[tool.features]]` 不变 | `core_language_r9_test.cpp` 新增 `[[abc]`、`[["a","b"]]`、合法 `[[table]]` 用例 | ✅ |
+| `EDIT-R11-01` / `BR-100` | 纯插入 Undo 折叠首行第 0 列错锚；空占位符 Snippet 首个 Tab 即结束（P2） | `EditorViewport::compensateFoldsForChange()` exactRestore 纯插入（removedLength==0 && lineDelta>0）按列号修正：列 0 且 `oldStart>=editLine` 整体下移、行中首行不动；`VK_TAB` 允许 `[pos,pos)` 空占位符逐位跳转，仅全部坍塌/无下一槽时结束（ghost 仍由 `endSnippetIfInsertionReverted()` 关闭） | `ui_fold_model_test`（列 0 纯插 undo/redo 折叠保持）、`ui_snippet_session_test`（`foo($1, $2)$0` 三槽 Tab 序列 + 撤销 ghost 关闭） | ✅ |
+| `UI-R11-01` / `SR-29` / `BR-100` | QuickJumpPopup 代理对逐半编码成非法 UTF-8；QuickJump 无 IME 路由（P2） | `QuickJumpPopup::handleChar` 增加 UTF-16 高低代理缓冲、新增 `handleImeText(std::wstring_view)`（逐单元复用同一缓冲，提交合法 UTF-8）、show/hide/Backspace 清理 pending；`MainWindow::onImeComposition()` 在 AgentPanel 分支后加 `quickJump_.visible()` 路由（GCS_RESULTSTR → `handleImeText`，GCS_COMPSTR 仅消费不提交） | `quickjump_layout_test` 新增 emoji U+1F600、CJK Ext-B U+20000、孤低半、Backspace 整码点、IME 中文、中文 label/detail 过滤（`[ui-r11-01]` 38 断言） | ✅ |
+| `CLEAN-R11-01` / `BR-101` | `dist/**/userdata` 残留、`ACCEPTANCE` 字面 `{sa_kb}/{pa_kb}` 占位、`verify_all.sh`/`integration_check.sh` 硬编码 VS 路径与过期版本（P2） | 删除 `dist/NotePad-LiteIDE-1.4.1-standalone/userdata`；`ACCEPTANCE.md` RAC-82 占位符改真值；`verify_all.sh`/`integration_check.sh` 的 CMake 路径改为 `CMAKE_BIN_DIR`/`command -v cmake`/候选路径自动解析，版本号从 CMakeLists 动态读取；`package.ps1` 从 CMakeLists 自动派生版本（包名/SBOM 校验/VERSIONINFO 不再漂移），SBOM 打包前重生成并断言；`gen_sbom.sh` 构建期工具描述用 `v${SBOM_VERSION}` 动态生成 | 三配置 `ctest` 全绿；打包 `SIZE-AND-CLEANLINESS-REPORT` PASS；`docs/SBOM.md` 与 `dist/SBOM.md` 同源 v1.4.2、0 `MISSING`；仓根仅工程目录 | ✅ |
+
+### 15.2 集成与发版（`T3.3`）
+
+- 版本统一升到 `v1.4.2`（CMakeLists 派生 VERSIONINFO、SBOM、包目录名、`--print-version`）。
+- `tools/capture_v142_matrix.sh` 由 v1.4.1 矩阵升级，新增 `--open-toolchain-field-menu`（枚举字段真下拉）与
+  `--agent-demo-messages`（多行路径 + exit-code/stderr 示例）两条证据，55 张截图全部通过像素门禁。
+- 三配置构建（Debug / Release / ASan-RelWithDebInfo）全绿；`npide_bench` 三配置 PASS；ASan 0 告警。
+- 测试规模：Release 单元/UI/ACP **696 用例 / 1,716,540 断言**（含 fuzz 727,934）。
+- 打包：`dist/NotePad-LiteIDE-1.4.2-standalone` **6,280.5 KB**（sha256 `ecd25863…`）/ `-portable`
+  **6,296 KB**（`c7795153…`），PE 加固/体积/洁净 PASS，VERSIONINFO **1.4.2.0**，打包后 `--smoke --portable`
+  exit 0 + C# 像素门禁 PASS（1062 runs/4 桶）。
+
+### 15.3 Track A 未验证项（如实）
+
+1. **ASan 并发切换工作区 ACP 压测**未跑（CPU 预算约束）：UAF 由 shared_ptr 按值捕获 + 生命周期单测覆盖。
+2. **面板级熔断真实 3 连崩 GUI 路径**未跑（需 HWND/模态确认）：`AgentCrashCircuit` 纯模型 + `onExit` 接线
+   已覆盖；`AcpClient` 自身客户端级熔断保留（双保险）。
+3. 真实 clangd/pyright/gopls 与真实 Claude Code/Gemini/Codex 仍未安装：LSP/ACP 以 mock 端到端覆盖。
+4. `ToolchainDialog` 字段下拉的真实鼠标点击证据由截图矩阵覆盖；键盘 Tab/Space 导航由纯模型用例覆盖。
+
+### 15.4 Track B（Rust + `gpui` v2.0.0）—— **T4.1 停闸**（详见 `NotePad-LiteIDE-rs/docs/evidence/`）
+
+- 已在平行目录 `D:\DSh workspace\NotePad-LiteIDE-rs` 建立独立 Git 仓库与 Cargo workspace（9 层 crate），
+  Rust stable 1.100.0 工具链（crates.io 可达）成功完成 `gpui 0.2.2` + `tree-sitter` 的 Windows Release 构建；
+  PoC 可启动 gpui 窗口、tree-sitter 解析 C++、`--smoke` 退出 0；导入表 **0 网络 DLL**（无 WS2_32/WININET/
+  WINHTTP/URLMON），符合 RED-11。
+- **T4.1 三项出口红线均未通过**：Release 单 EXE **7,318,528 B**（上限 6,650,000 B，**+10.05%**）；
+  冷启动首帧 **521.7 / 532.5 / 591.9 ms**（红线 150 ms）；空闲工作集 **57.75–59.63 MB**（红线 30 MB）、
+  私有 **119.4–120.1 MB**。按审查要求 **T4.1 停闸**：已生成 cargo-bloat 符号归因（.rdata 4.23 MB 中
+  tree-sitter-cpp C 对象 3.64 MB、ICU 数据 ~2 MB 等）、`T4.1-size.txt`/`T4.1-perf.txt` 与
+  `T4.1-gate-report.md`（含"放宽红线（建议 8,000,000 B / 800 ms / 96 MB）"与"裁剪架构"两方案）。
+  T4.2–T4.5 只完成最小纵向切片（core 行索引+undo、security L1/L2/L3、acp NDJSON client/server +
+  `--acp-server` 真实子进程 E2E、toolchain vswhere+BuildPreset、intel tree-sitter 高亮/符号、ui gpui
+  窗口/标签栏/AgentPanel 折行/deferred 下拉），自评 T4.2≈15%/T4.3≈20%/T4.4≈8%/T4.5 0%，剩余约 21d，
+  等待项目方对"裁剪 gpui 或放宽 v2.0.0 红线"裁决。原 C++ 仓库 0 字节改动（zero-touch 哈希清单）。

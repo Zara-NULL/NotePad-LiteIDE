@@ -73,6 +73,8 @@ enum HoverKind : int {
     kHoverTerminal,
     kHoverAutoDiscover,
     kHoverClearChat,
+    // v1.4.2 (BR-95): manual reset of the panel crash circuit.
+    kHoverCrashReset,
     kHoverLaunch,
     kHoverBrowse,
     kHoverDisconnect,
@@ -204,6 +206,24 @@ std::string JoinArguments(const std::vector<std::string>& arguments) {
         if (needsQuotes) text.push_back('"');
     }
     return text;
+}
+
+// v1.4.2 (ACP-R11-02 / BR-99): human label out of the session/new agentInfo
+// JSON ({"name": "..."} / {"title": "..."}) for the connected capsule. Never
+// throws: malformed agent output simply yields an empty label.
+std::string AgentLabelFromJson(std::string_view agentInfoJson) {
+    if (agentInfoJson.empty()) return {};
+    const nlohmann::json parsed =
+        nlohmann::json::parse(agentInfoJson.begin(), agentInfoJson.end(), nullptr, false);
+    if (!parsed.is_object()) return {};
+    for (const char* key : {"name", "title", "agentName"}) {
+        const auto it = parsed.find(key);
+        if (it != parsed.end() && it->is_string()) {
+            const std::string label = TrimAscii(it->get<std::string>());
+            if (!label.empty()) return label;
+        }
+    }
+    return {};
 }
 
 std::vector<std::string> SplitLines(std::string_view text) {
@@ -537,8 +557,18 @@ AgentPermissionMode AgentPanel::NextPermissionMode(AgentPermissionMode mode) {
 
 std::vector<AgentProfileChoice> AgentPanel::BuildProfileChoices(
     const npide::AcpSettings& settings,
-    const std::vector<npide::acp::AcpAgentProfile>& discovered) {
+    const std::vector<npide::acp::AcpAgentProfile>& discovered,
+    const npide::ToolchainTrustPolicy* policy) {
     std::vector<AgentProfileChoice> choices;
+    // v1.4.2 (AGENT-R11-02 / BR-95): the saved-profile badge used to be a
+    // hard-coded "L2" even for an L3 path that then popped the high-risk
+    // confirmation on launch. Classify for real; no policy -> conservative L3.
+    const auto classifyLevel = [policy](const std::string& program) -> std::string {
+        if (policy == nullptr || program.empty()) return "L3";
+        const npide::TrustVerdict verdict =
+            policy->classify(npide::path::PathFromUtf8(program));
+        return npide::ToString(verdict.level);
+    };
     const auto sameLaunch = [](std::string_view leftProgram, std::string_view leftArgs,
                                std::string_view rightProgram, std::string_view rightArgs) {
         return npide::path::EqualI(leftProgram, rightProgram) && leftArgs == rightArgs;
@@ -559,9 +589,10 @@ std::vector<AgentProfileChoice> AgentPanel::BuildProfileChoices(
         choice.name = saved.name.empty() ? npide::path::FileName(saved.program) : saved.name;
         choice.program = saved.program;
         choice.argumentsText = args;
-        choice.trustLevel = "L2";  // user-saved path: known local install
+        choice.trustLevel = classifyLevel(saved.program);
         choice.source = "已保存预设";
         choice.saved = true;
+        choice.env = npide::AcpProfileSettings::SanitizeEnv(saved.env);
         choices.push_back(std::move(choice));
     }
     for (const npide::acp::AcpAgentProfile& profile : discovered) {
@@ -580,12 +611,114 @@ std::vector<AgentProfileChoice> AgentPanel::BuildProfileChoices(
         choice.name = profile.name.empty() ? npide::path::FileName(profile.program) : profile.name;
         choice.program = profile.program;
         choice.argumentsText = args;
-        choice.trustLevel = profile.trustLevel.empty() ? "L2" : profile.trustLevel;
+        choice.trustLevel = profile.trustLevel.empty() ? classifyLevel(profile.program)
+                                                       : profile.trustLevel;
         choice.source = profile.source;
         choice.saved = false;
         choices.push_back(std::move(choice));
     }
     return choices;
+}
+
+// v1.4.2 (AGENT-R11-02 / BR-95): panel-owned crash circuit.
+
+void AgentCrashCircuit::PruneLocked(
+    std::vector<std::chrono::steady_clock::time_point>* times) const {
+    if (times == nullptr) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto window = std::chrono::milliseconds(windowMs_);
+    times->erase(std::remove_if(times->begin(), times->end(),
+                                [&now, window](const std::chrono::steady_clock::time_point& t) {
+                                    return now - t > window;
+                                }),
+                 times->end());
+}
+
+bool AgentCrashCircuit::ShouldBlock(std::string_view program) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = times_.find(std::string(program));
+    if (found == times_.end()) return false;
+    PruneLocked(&found->second);
+    return found->second.size() >= threshold_;
+}
+
+void AgentCrashCircuit::Record(std::string_view program) {
+    if (program.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::chrono::steady_clock::time_point>& times = times_[std::string(program)];
+    PruneLocked(&times);
+    times.push_back(std::chrono::steady_clock::now());
+}
+
+void AgentCrashCircuit::Reset(std::string_view program) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    times_.erase(std::string(program));
+}
+
+void AgentCrashCircuit::ResetAll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    times_.clear();
+}
+
+std::size_t AgentCrashCircuit::CrashCount(std::string_view program) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = times_.find(std::string(program));
+    if (found == times_.end()) return 0;
+    PruneLocked(&found->second);
+    return found->second.size();
+}
+
+// v1.4.2 (AGENT-R11-01 / BR-93): single source of truth for the bubble height.
+float AgentPanel::ComposeMessageHeight(float measuredTextHeight) {
+    const float textHeight = measuredTextHeight > 0.0f ? measuredTextHeight : kLineHeight;
+    // Role label + 6 DIP gap above the text + measured wrapped text height +
+    // 4 DIP bottom padding (RAC-84: the next role label never overlaps).
+    return kRoleLabelHeight + 6.0f + textHeight + 4.0f;
+}
+
+// v1.4.2 (AGENT-R11-02 / BR-95): the horizontal scroll DrawField() paints with.
+float AgentPanel::FieldScrollOffset(float caretX, float areaWidth) {
+    const float limit = std::max(10.0f, areaWidth - 2.0f);
+    return caretX > limit ? caretX - limit : 0.0f;
+}
+
+std::size_t AgentPanel::CaretIndexForRunX(
+    std::wstring_view text, float runX,
+    const std::function<float(std::wstring_view)>& measurePrefixWidth) {
+    if (!measurePrefixWidth) return 0;
+    const float target = std::max(0.0f, runX);
+    std::size_t low = 0;
+    std::size_t high = text.size();
+    while (low < high) {
+        const std::size_t middle = (low + high + 1) / 2;
+        const float width = measurePrefixWidth(text.substr(0, middle));
+        if (width <= target) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    return low;
+}
+
+// v1.4.2 (AGENT-R11-02 / BR-95): non-overlapping name / 30 DIP badge / source.
+AgentProfileRowColumns AgentPanel::ProfileRowColumns(const RectF& row) {
+    constexpr float kTextInset = 6.0f;
+    constexpr float kBadgeWidth = 30.0f;
+    constexpr float kColumnGap = 4.0f;
+    constexpr float kSourceWidth = 76.0f;
+    AgentProfileRowColumns columns;
+    if (row.empty()) return columns;
+    columns.badge = RectF::FromXYWH(row.right - kTextInset - kSourceWidth - kColumnGap -
+                                        kBadgeWidth,
+                                    row.center().y - 8.0f, kBadgeWidth, 16.0f);
+    columns.name = RectF::FromLTRB(row.left + kTextInset, row.top,
+                                   std::max(row.left + kTextInset,
+                                            columns.badge.left - kColumnGap),
+                                   row.bottom);
+    columns.source = RectF::FromLTRB(columns.badge.right + kColumnGap, row.top,
+                                     row.right - kTextInset, row.bottom);
+    return columns;
 }
 
 std::string AgentPanel::SaveCurrentProfile(npide::AcpSettings* settings, std::string name,
@@ -677,7 +810,9 @@ AgentPanelLayout AgentPanel::ComputeLayout(const RectF& bounds, bool connected,
         layout.quickPanel = RectF::FromXYWH(innerLeft, y, innerWidth, kQuickPanelHeight);
         const float panelLeft = layout.quickPanel.left + 6.0f;
         const float panelTop = layout.quickPanel.top + 6.0f;
-        layout.permissionAsk = RectF::FromXYWH(panelLeft, panelTop, 46.0f, 20.0f);
+        // v1.4.2 (AGENT-R11-02 / BR-95): "逐次审批" needs >= 60 DIP; the old
+        // 46 DIP rect clipped it to an ellipsis.
+        layout.permissionAsk = RectF::FromXYWH(panelLeft, panelTop, 64.0f, 20.0f);
         layout.permissionReadOnly =
             RectF::FromXYWH(layout.permissionAsk.right + 4.0f, panelTop, 62.0f, 20.0f);
         layout.allowTerminal =
@@ -687,6 +822,9 @@ AgentPanelLayout AgentPanel::ComputeLayout(const RectF& bounds, bool connected,
         layout.clearChat = RectF::FromXYWH(panelLeft, panelTop + 24.0f, 84.0f, 20.0f);
         layout.autoDiscover = RectF::FromXYWH(layout.clearChat.right + 8.0f, panelTop + 24.0f,
                                               96.0f, 20.0f);
+        // v1.4.2 (BR-95): manual reset for the panel crash circuit.
+        layout.crashReset = RectF::FromXYWH(layout.autoDiscover.right + 8.0f, panelTop + 24.0f,
+                                            84.0f, 20.0f);
         y += kQuickPanelHeight + kRowGap;
     }
 
@@ -770,6 +908,16 @@ struct AgentPanel::Impl {
     int selectedProfile = -1;
     std::atomic<bool> allowTerminalEnabled{true};
     std::atomic<int> permissionMode{0};  // AgentPermissionMode as int
+
+    // v1.4.2 (AGENT-R11-02 / BR-95): the crash circuit lives on the panel, not
+    // on an AcpClient instance, because Launch() creates a new client per attempt.
+    AgentCrashCircuit crashCircuit;
+    // Program of the current/last launch (guarded by `mutex`); the crash circuit
+    // is keyed by it.
+    std::string launchProgram;
+    // v1.4.2 (ACP-R11-02 / BR-99): display label parsed from session/new
+    // agentInfo, shown in the connected capsule (guarded by `mutex`).
+    std::string sessionAgentLabel;
 
     mutable std::mutex mutex;
     std::string statusMessage = "选择或输入 ACP Agent 可执行文件后启动会话";
@@ -871,7 +1019,16 @@ struct AgentPanel::Impl {
     }
 
     void RefreshChoices() {
-        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered);
+        // v1.4.2 (BR-95): classify saved profiles with the live trust policy.
+        std::shared_ptr<const npide::ToolchainTrustPolicy> policy;
+        if (host.trustPolicy) {
+            try {
+                policy = host.trustPolicy();
+            } catch (...) {
+                policy.reset();
+            }
+        }
+        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered, policy.get());
         selectedProfile = -1;
         if (!acpSettings.activeProfileId.empty()) {
             for (std::size_t index = 0; index < choices.size(); ++index) {
@@ -1127,6 +1284,9 @@ struct AgentPanel::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 client.reset();  // the process is gone: allow a clean relaunch
             }
+            // v1.4.2 (AGENT-R11-02 / BR-95): one panel-persistent crash record
+            // per abnormal exit (cancel/clean exit 0 do not trip the circuit).
+            if (!cancelled && exitCode != 0) RecordCrashForCurrentProgram();
             SetStatus(cancelled ? "Agent 已取消"
                                 : ("Agent 已退出 (code " + std::to_string(exitCode) + ")"));
         };
@@ -1150,8 +1310,53 @@ struct AgentPanel::Impl {
         CloseStreamingMessages();
     }
 
+    // v1.4.2 (ACP-R11-01 / SR-27): one composable diagnostic line. The old code
+    // overwrote the exit code set by onExit with a generic "... exited before
+    // replying" and dropped the sanitized stderr (the real EPERM was invisible).
+    static std::string ExitDiagnosticSuffix(const std::shared_ptr<npide::acp::AcpClient>& failed) {
+        if (failed == nullptr) return {};
+        std::string suffix;
+        if (const std::optional<int> exitCode = failed->lastExitCode(); exitCode.has_value()) {
+            suffix = "（退出码 " + std::to_string(*exitCode) + "）";
+        }
+        std::string stderrTail = failed->recentStderr();
+        // First meaningful stderr line only; the full tail stays bounded/redacted.
+        std::size_t begin = 0;
+        while (begin < stderrTail.size() &&
+               (stderrTail[begin] == '\r' || stderrTail[begin] == '\n' ||
+                stderrTail[begin] == ' ' || stderrTail[begin] == '\t')) {
+            ++begin;
+        }
+        std::size_t end = begin;
+        while (end < stderrTail.size() && stderrTail[end] != '\r' && stderrTail[end] != '\n') {
+            ++end;
+        }
+        constexpr std::size_t kMaxCauseBytes = 400;
+        if (end - begin > kMaxCauseBytes) end = begin + kMaxCauseBytes;
+        if (end > begin) {
+            suffix += "\nstderr 首因: " + stderrTail.substr(begin, end - begin);
+        }
+        return suffix;
+    }
+
+    // Records an abnormal exit for the panel-level crash circuit (keyed by the
+    // program of the launch that just failed).
+    void RecordCrashForCurrentProgram() {
+        std::string program;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            program = launchProgram;
+        }
+        if (!program.empty()) crashCircuit.Record(program);
+    }
+
     void FailLaunch(const std::shared_ptr<npide::acp::AcpClient>& failed, const std::string& what,
                     const std::string& error) {
+        // Keep the child's exit code + sanitized stderr cause. The chat message
+        // is the full readable diagnosis; the status strip keeps a short form.
+        std::string diagnosis = error;
+        const std::string suffix = ExitDiagnosticSuffix(failed);
+        if (!suffix.empty()) diagnosis += suffix;
         failed->stop();
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1159,8 +1364,13 @@ struct AgentPanel::Impl {
         }
         connecting.store(false);
         ready.store(false);
-        SetStatus(what + ": " + error);
-        AddMessage(AgentMessageRole::System, what + ": " + error);
+        std::string shortStatus = what + ": " + error;
+        if (failed != nullptr && failed->lastExitCode().has_value()) {
+            shortStatus += "（退出码 " + std::to_string(*failed->lastExitCode()) + "）";
+        }
+        SetStatus(shortStatus);
+        // Single system message in the conversation with the full diagnosis.
+        AddMessage(AgentMessageRole::System, what + ": " + diagnosis);
     }
 
     // ACP-R10-01: an executable the trust policy cannot classify as L1/L2 (or a
@@ -1192,26 +1402,83 @@ struct AgentPanel::Impl {
             return;
         }
         programField.SetText(npide::Utf8ToWide(program));
+        const std::string workspace = host.workspaceRoot ? host.workspaceRoot() : std::string();
+        // v1.4.2 (ACP-R11-01 / SR-27): no trusted workspace is a user-actionable
+        // state, not the client's English "no trusted working directory" error.
+        if (workspace.empty()) {
+            const std::string guidance =
+                "未打开受信工作区，无法启动 ACP Agent。\n请先通过「文件 → 打开文件夹…」"
+                "打开一个受信工作区（或在设置中选择工作区根目录），再启动 Agent。";
+            SetStatus("未打开受信工作区：请先通过「文件 → 打开文件夹…」打开工作区");
+            AddMessage(AgentMessageRole::System, guidance);
+            return;
+        }
+        // v1.4.2 (AGENT-R11-02 / BR-95): the crash circuit lives on the panel, so
+        // it survives the per-attempt AcpClient rebuild. Three abnormal exits in
+        // the window block automatic starts until the user resets the cooldown.
+        if (crashCircuit.ShouldBlock(program)) {
+            const std::string blocked =
+                "Agent「" + program + "」最近连续崩溃 " +
+                std::to_string(crashCircuit.CrashCount(program)) + " 次（窗口 " +
+                std::to_string(crashCircuit.windowMs() / 1000) +
+                " 秒），已触发崩溃熔断并拦截自动启动。\n请检查安装/权限后，展开 ⚙ "
+                "快捷设置点击「重置熔断」再重试。";
+            SetStatus("已拦截启动：崩溃熔断已打开（可点 ⚙ → 重置熔断）");
+            AddMessage(AgentMessageRole::System, blocked);
+            return;
+        }
         npide::acp::AcpClientOptions options;
         options.program = program;
         options.arguments = SplitArguments(TrimAscii(argsField.Utf8()));
-        const std::string workspace = host.workspaceRoot ? host.workspaceRoot() : std::string();
         options.workingDirectory = workspace;
         options.workspaceRoot = workspace;
-        options.trustPolicy =
-            host.trustPolicy ? static_cast<npide::ToolchainTrustPolicy*>(host.trustPolicy())
-                             : nullptr;
         options.initializeTimeoutMs = 20'000;
         options.requestTimeoutMs = 30'000;
         options.permissionMode = acpSettings.permissionMode;
+        // v1.4.2 (ACP-R11-02 / BR-99): a configured session/update bound must
+        // actually reach AcpClient (it was previously ignored).
+        options.maxSessionUpdates =
+            acpSettings.maxSessionUpdates > 0
+                ? static_cast<std::size_t>(acpSettings.maxSessionUpdates)
+                : 0;
+        // v1.4.2 (ACP-R11-01 / BR-94): controlled per-profile environment.
+        // Selected saved profile first, then a launch-command match; the pairs
+        // are sanitized once more by AcpClient before CreateProcessW.
+        {
+            std::vector<std::string> profileEnv;
+            if (selectedProfile >= 0 &&
+                static_cast<std::size_t>(selectedProfile) < choices.size()) {
+                profileEnv = choices[static_cast<std::size_t>(selectedProfile)].env;
+            }
+            if (profileEnv.empty()) {
+                const std::string argumentsText = TrimAscii(argsField.Utf8());
+                for (const npide::AcpProfileSettings& saved : acpSettings.savedProfiles) {
+                    if (!npide::path::EqualI(saved.program, program)) continue;
+                    if (JoinArguments(saved.arguments) != argumentsText) continue;
+                    profileEnv = saved.env;
+                    break;
+                }
+            }
+            for (const std::string& entry : npide::AcpProfileSettings::SanitizeEnv(profileEnv)) {
+                const std::size_t equals = entry.find('=');
+                if (equals == std::string::npos) continue;
+                options.environment.emplace_back(entry.substr(0, equals),
+                                                 entry.substr(equals + 1));
+            }
+        }
+        // v1.4.2 (ACP-R11-01 / SR-27): shared_ptr by value: the connectThread
+        // below copies `options`, so the policy outlives any workspace rebuild.
+        std::shared_ptr<const npide::ToolchainTrustPolicy> policy;
+        if (host.trustPolicy) policy = host.trustPolicy();
+        options.trustPolicy = policy;
         // L3 / manual paths: one explicit human confirmation before launch.
         bool requireApproval =
             selectedProfile >= 0 && static_cast<std::size_t>(selectedProfile) < choices.size() &&
             choices[static_cast<std::size_t>(selectedProfile)].trustLevel == "L3";
         std::string approvalReason;
-        if (options.trustPolicy != nullptr) {
+        if (policy != nullptr) {
             const npide::TrustVerdict verdict =
-                options.trustPolicy->classify(npide::path::PathFromUtf8(program));
+                policy->classify(npide::path::PathFromUtf8(program));
             if (!verdict.executionAllowed) {
                 requireApproval = true;
                 approvalReason = verdict.reason;
@@ -1228,6 +1495,11 @@ struct AgentPanel::Impl {
             options.manuallyApproved = true;
         }
 
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            launchProgram = program;
+            sessionAgentLabel.clear();
+        }
         auto newClient = std::make_shared<npide::acp::AcpClient>();
         newClient->setCallbacks(BuildCallbacks());
         {
@@ -1254,10 +1526,21 @@ struct AgentPanel::Impl {
                 FailLaunch(newClient, "session/new 失败", error);
                 return;
             }
+            // v1.4.2 (ACP-R11-02 / BR-99): retain and surface agentInfo / model
+            // options from session/new instead of discarding them.
+            const std::string agentLabel = AgentLabelFromJson(newClient->agentInfoJson());
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                sessionAgentLabel = agentLabel;
+            }
             connecting.store(false);
             ready.store(true);
-            SetStatus("已连接会话 " + newClient->sessionId());
-            AddMessage(AgentMessageRole::System, "ACP 会话已就绪");
+            std::string readyStatus = "已连接会话 " + newClient->sessionId();
+            if (!agentLabel.empty()) readyStatus += " · " + agentLabel;
+            SetStatus(readyStatus);
+            AddMessage(AgentMessageRole::System,
+                       agentLabel.empty() ? "ACP 会话已就绪"
+                                          : "ACP 会话已就绪（Agent: " + agentLabel + "）");
         });
     }
 
@@ -1276,6 +1559,11 @@ struct AgentPanel::Impl {
             if (!active->newSession(&error)) {
                 FailLaunch(active, "新建会话失败", error);
                 return;
+            }
+            const std::string agentLabel = AgentLabelFromJson(active->agentInfoJson());
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                sessionAgentLabel = agentLabel;
             }
             connecting.store(false);
             ready.store(true);
@@ -1399,7 +1687,7 @@ struct AgentPanel::Impl {
             &acpSettings, npide::path::FileName(program), program, arguments,
             CurrentPermissionMode());
         PersistSettings();
-        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered);
+        RefreshChoices();
         selectedProfile = -1;
         for (std::size_t index = 0; index < choices.size(); ++index) {
             if (choices[index].id == id) {
@@ -1419,7 +1707,7 @@ struct AgentPanel::Impl {
         const std::string id = choices[static_cast<std::size_t>(selectedProfile)].id;
         AgentPanel::DeleteSavedProfile(&acpSettings, id);
         PersistSettings();
-        choices = AgentPanel::BuildProfileChoices(acpSettings, discovered);
+        RefreshChoices();
         selectedProfile = -1;
         SetStatus("已删除预设");
         Invalidate();
@@ -1431,11 +1719,13 @@ struct AgentPanel::Impl {
         if (message.role == AgentMessageRole::Tool) return 46.0f;
         float textHeight = 0.0f;
         if (fonts != nullptr && !message.text.empty()) {
+            // v1.4.2 (AGENT-R11-01 / BR-93): FontManager::measureHeight() now
+            // applies the same WRAP as the drawText(..., wrap=true) call below,
+            // so a wrapped path / multi-paragraph reply returns its real height.
             textHeight = fonts->measureHeight(npide::Utf8ToWide(message.text), fonts->ui(),
                                               std::max(20.0f, width), true);
         }
-        if (textHeight <= 0.0f) textHeight = kLineHeight;  // empty / failed layout
-        return kRoleLabelHeight + 6.0f + textHeight + 8.0f;
+        return AgentPanel::ComposeMessageHeight(textHeight);
     }
 
     RectF TextArea(const RectF& rect) const { return rect.inset(7.0f, 0.0f); }
@@ -1465,11 +1755,10 @@ struct AgentPanel::Impl {
         }
         const float caretX = fonts->measureWidth(
             std::wstring_view(text).substr(0, field.caret()), format);
-        float scroll = 0.0f;
-        if (keyboardFocus) {
-            const float limit = std::max(10.0f, area.width() - 2.0f);
-            if (caretX > limit) scroll = caretX - limit;
-        }
+        // v1.4.2 (AGENT-R11-02 / BR-95): shared with PlaceCaret() so a click and
+        // the painted caret use exactly the same horizontal scroll offset.
+        const float scroll =
+            keyboardFocus ? AgentPanel::FieldScrollOffset(caretX, area.width()) : 0.0f;
         context.pushClip(area);
         if (field.hasSelection()) {
             const float beginX = fonts->measureWidth(
@@ -1522,21 +1811,21 @@ struct AgentPanel::Impl {
         IDWriteTextFormat* format = fonts->uiSmall();
         const RectF area = TextArea(rect);
         const std::wstring& text = field.text();
-        const float target = std::max(0.0f, pointX - area.left);
-        // Binary search the UTF-16 position whose prefix is closest to the click.
-        std::size_t low = 0;
-        std::size_t high = text.size();
-        while (low < high) {
-            const std::size_t middle = (low + high + 1) / 2;
-            const float width = fonts->measureWidth(
-                std::wstring_view(text).substr(0, middle), format);
-            if (width <= target) {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        field.SetCaret(low);
+        // v1.4.2 (AGENT-R11-02 / BR-95): DrawField() paints the text shifted left
+        // by the horizontal scroll needed to keep the caret visible. The click
+        // position must be converted back into that scrolled text-run space or a
+        // long absolute path places the caret `scroll` DIP to the left.
+        const float caretX = fonts->measureWidth(
+            std::wstring_view(text).substr(0, field.caret()), format);
+        const bool focused = hasFocus && (&field == &promptField || &field == &programField ||
+                                          &field == &argsField);
+        const float scroll =
+            focused ? AgentPanel::FieldScrollOffset(caretX, area.width()) : 0.0f;
+        const float target = pointX - area.left + scroll;
+        const auto measurePrefix = [this, format](std::wstring_view prefix) {
+            return fonts != nullptr ? fonts->measureWidth(prefix, format) : 0.0f;
+        };
+        field.SetCaret(AgentPanel::CaretIndexForRunX(text, target, measurePrefix));
     }
 };
 
@@ -1638,6 +1927,28 @@ bool AgentPanel::onImeEndComposition() {
 RectF AgentPanel::imeCaretRect() const { return impl_->caretRect; }
 
 std::string AgentPanel::promptTextUtf8() const { return impl_->promptField.Utf8(); }
+
+void AgentPanel::showCaptureDemoMessages() {
+    Impl& impl = *impl_;
+    show();  // make the dock visible so the screenshot shows the entries
+    // RAC-84: a long absolute launch path must wrap to >= 2 lines instead of
+    // being clipped to a single line height.
+    impl.AddMessage(AgentMessageRole::System,
+                    "启动 Agent: D:\\DSh workspace\\NotePad-LiteIDE-1.4.1-acp-backup\\"
+                    "dsh-acp-launcher.exe");
+    // RAC-85: an abnormal exit must be shown with its exit code and the
+    // sanitized stderr first cause instead of a generic one-liner.
+    impl.AddMessage(
+        AgentMessageRole::System,
+        "Agent 已退出 (code 1)：Error: EPERM: operation not permitted, open "
+        "'C:\\Users\\31162\\.dsh\\profiles\\acp\\cordis.yml'");
+    impl.SetStatus("演示消息已注入：多行折行 + 退出码/stderr 诊断");
+}
+
+std::vector<AgentMessageModel> AgentPanel::conversationMessages() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->messages;
+}
 
 // ---------------------------------------------------------------- painting
 
@@ -1757,6 +2068,8 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
         drawButton(layout.clearChat, "清空对话", kHoverClearChat, false, true);
         drawToggle(layout.autoDiscover, "自动探测", impl.acpSettings.autoDiscover,
                    kHoverAutoDiscover);
+        // v1.4.2 (BR-95): manual crash-circuit cooldown reset.
+        drawButton(layout.crashReset, "重置熔断", kHoverCrashReset, false, true);
     }
 
     // ---- row 2: launch fields / connected capsule ----
@@ -1771,6 +2084,12 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
                        impl.hasFocus && impl.focusedField == 2);
     } else {
         const std::string sessionId = impl.SessionId();
+        // v1.4.2 (ACP-R11-02 / BR-99): show the session/new agentInfo label.
+        std::string agentLabel;
+        {
+            std::lock_guard<std::mutex> lock(impl.mutex);
+            agentLabel = impl.sessionAgentLabel;
+        }
         std::string capsule = "● 已连接 ";
         if (impl.selectedProfile >= 0 &&
             static_cast<std::size_t>(impl.selectedProfile) < impl.choices.size()) {
@@ -1779,6 +2098,7 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
             capsule += "ACP Agent";
         }
         capsule += " · " + (sessionId.empty() ? std::string("(session)") : sessionId);
+        if (!agentLabel.empty()) capsule += " · " + agentLabel;
         context.fillRoundedRect(layout.connectedPill, 12.0f,
                                 ColorHex(0x1B7F3B, theme.dark ? 0.20f : 0.10f));
         context.strokeRoundedRect(layout.connectedPill, 12.0f, palette.success, 1.0f);
@@ -1994,21 +2314,19 @@ void AgentPanel::paint(D2DContext& context, const RectF& bounds) {
                 const bool hovered = HoverForRow(impl.hoverKind) == static_cast<int>(index);
                 if (hovered) context.fillRoundedRect(row, 4.0f, palette.buttonHover);
                 const AgentProfileChoice& choice = impl.choices[index];
-                const std::string source = "[" + choice.trustLevel + "] " + choice.name;
-                context.drawTextEllipsis(source, fonts.uiSmall(),
-                                         row.inset(6.0f, 0.0f).inset(0.0f, 0.0f, 76.0f, 0.0f),
+                // v1.4.2 (AGENT-R11-02 / BR-95): fixed columns so the 30 DIP
+                // trust badge can never cover the source text, and the level is
+                // no longer duplicated as a "[Lx] " text prefix.
+                const AgentProfileRowColumns columns = AgentPanel::ProfileRowColumns(row);
+                context.drawTextEllipsis(choice.name, fonts.uiSmall(), columns.name,
                                          palette.foreground, DWRITE_TEXT_ALIGNMENT_LEADING,
                                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 const std::string detail =
                     choice.saved ? std::string("已保存") : choice.source;
-                context.drawTextEllipsis(detail, fonts.uiSmall(),
-                                         RectF::FromLTRB(row.right - 74.0f, row.top,
-                                                         row.right - 6.0f, row.bottom),
+                context.drawTextEllipsis(detail, fonts.uiSmall(), columns.source,
                                          palette.muted, DWRITE_TEXT_ALIGNMENT_TRAILING,
                                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                drawBadge(RectF::FromXYWH(row.right - 112.0f, row.center().y - 8.0f, 30.0f,
-                                          16.0f),
-                          choice.trustLevel);
+                drawBadge(columns.badge, choice.trustLevel);
             }
         }
     }
@@ -2062,6 +2380,7 @@ bool AgentPanel::onMouseMove(PointF point) {
             else if (layout.allowTerminal.contains(point)) kind = kHoverTerminal;
             else if (layout.clearChat.contains(point)) kind = kHoverClearChat;
             else if (layout.autoDiscover.contains(point)) kind = kHoverAutoDiscover;
+            else if (layout.crashReset.contains(point)) kind = kHoverCrashReset;
         } else if (impl.Connected()) {
             if (layout.disconnect.contains(point)) kind = kHoverDisconnect;
             else if (layout.newSession.contains(point)) kind = kHoverNewSession;
@@ -2154,6 +2473,11 @@ bool AgentPanel::onMouseDown(PointF point, MouseButton button) {
             impl.ClearConversation();
         } else if (layout.autoDiscover.contains(point)) {
             impl.SetAutoDiscover(!impl.acpSettings.autoDiscover);
+        } else if (layout.crashReset.contains(point)) {
+            // v1.4.2 (BR-95): manual cooldown reset for the panel crash circuit.
+            impl.crashCircuit.ResetAll();
+            impl.SetStatus("已重置 ACP 崩溃熔断冷却，可重新启动 Agent");
+            impl.Invalidate();
         }
         return true;
     }

@@ -742,11 +742,65 @@ TEST_CASE("a stale exit after restart cannot reset the new LSP generation (LSP-R
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     CHECK(client.state() == LspServerState::Ready);
+    // T2.1 / RAC-88: replacing a live child is a deliberate stop, so the
+    // cancelled exits must not inflate the breaker (the v1.4.1 window counted a
+    // late exit as a crash of the new session).
+    CHECK(client.crashCount() == 0);
+    CHECK_FALSE(client.circuitOpen());
     const std::string uri = "file:///D:/npide_lsp_test/generation.cpp";
     client.didOpen(uri, "cpp", "int generation_wins;\n", 1);
     CHECK(WaitForStderr(client, "DIDOPEN_COUNT=1", 15000));
     client.stop();
     CHECK(client.state() == LspServerState::Stopped);
+}
+
+// ===========================================================================
+// T2.1 / LSP-R11-01 / SR-28 / RAC-88: the stop()/start() generation window.
+// 500 stop+start cycles with the retired child's exit injected late: every stale
+// exit must be classified Stale (0 mis-reported Failed, 0 breaker inflation),
+// while an unexpected exit of the *current* child still classifies Crashed and a
+// cancelled current child classifies Stopped. The production start()/stop() use
+// this exact guard (lsp::ProcessGeneration), so the ordering regression is
+// testable without spawning 1000 real child processes.
+// ===========================================================================
+TEST_CASE("500 LspClient stop/start cycles drop late child exits (LSP-R11-01)",
+          "[intel][lsp][generation][r11]") {
+    using Generation = npide::lsp::ProcessGeneration;
+    using Disposition = Generation::ExitDisposition;
+    Generation generations;
+    std::uint64_t newestGeneration = 0;
+    for (int cycle = 0; cycle < 500; ++cycle) {
+        // start(): bump the generation BEFORE re-arming the session.
+        const std::uint64_t childGeneration = generations.begin();
+        REQUIRE(childGeneration > newestGeneration);
+        newestGeneration = childGeneration;
+        REQUIRE(generations.current() == childGeneration);
+        REQUIRE_FALSE(generations.stopping());
+        // A genuine crash of the current child is still detected...
+        CHECK(generations.classifyExit(childGeneration, false) == Disposition::Crashed);
+        // ...while a deliberately cancelled current child is a stop, not a crash.
+        CHECK(generations.classifyExit(childGeneration, true) == Disposition::Stopped);
+        // stop(): retire first, then kill/join the child.
+        generations.retire();
+        REQUIRE(generations.stopping());
+        // The delayed onExit of the retired child must never count as a crash.
+        CHECK(generations.classifyExit(childGeneration, false) == Disposition::Stale);
+        // Restart immediately: the very same delayed callback is still stale, and
+        // the freshly armed child is not poisoned by it.
+        const std::uint64_t restartedGeneration = generations.begin();
+        REQUIRE(restartedGeneration > childGeneration);
+        newestGeneration = restartedGeneration;
+        CHECK(generations.classifyExit(childGeneration, false) == Disposition::Stale);
+        CHECK(generations.classifyExit(childGeneration, true) == Disposition::Stale);
+        CHECK(generations.classifyExit(restartedGeneration, false) == Disposition::Crashed);
+        // Leave the cycle in the stopped state for the next iteration.
+        generations.retire();
+        CHECK(generations.classifyExit(restartedGeneration, false) == Disposition::Stale);
+    }
+    // 500 cycles x 2 bumps per cycle (start + the closing stop) = 2000 bumps;
+    // the last restart took generation 1999 and the final stop retired it to 2000.
+    CHECK(newestGeneration == 1999);
+    CHECK(generations.current() == 2000);
 }
 
 // ===========================================================================

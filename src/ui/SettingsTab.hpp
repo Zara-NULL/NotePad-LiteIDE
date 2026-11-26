@@ -85,6 +85,12 @@ public:
     // v1.3.0 BR-57: applies a font family chosen from the real dropdown menu
     // and notifies the host (apply + persist is the host's onChanged contract).
     void setFontFamily(const std::string& family);
+    // v1.4.2 (TOOLCHAIN-R11-02 / BR-97 / RAC-87): pure builder for the read-only
+    // "active preset summary" rows. It is the single source of truth for both
+    // the painted rows and the UI regression test, and it always includes the
+    // four fields v1.4.1 silently dropped: toolchainId, extraCompileFlags,
+    // extraLinkFlags and runWorkingDir.
+    static std::vector<std::string> BuildPresetSummaryLines(const BuildPreset& preset);
     // v1.3.0 BR-66: a slider drag is in flight and the host must not swallow
     // its release while the settings page is open.
     bool isDragging() const { return draggingSlider_; }
@@ -106,6 +112,9 @@ public:
     // v1.4.0 (BR-74): dynamic preset-pill action ids for the UI regression test.
     int presetPillActionForTest(int index) const;
     int managePresetsActionForTest() const;
+    // v1.4.2 (RAC-87): newline-joined summary rows of the active preset (empty
+    // when there is no preset). The Toolchain page paints exactly these rows.
+    std::string presetSummaryTextForTest() const;
     // v1.1.2: action -> last painted hit rectangle (tests click the real rect
     // after a filtering repaint instead of assuming preserved layout slots).
     bool hitRectForTest(int action, RectF* out) const;

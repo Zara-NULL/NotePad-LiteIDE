@@ -216,6 +216,8 @@ void WriteKeybindings(ConfigStore& config,
 }
 
 // ---- v1.4.1 (AGENT-R10-01 / BR-87) ACP settings ---------------------------
+// v1.4.2 (ACP-R11-01 / SR-27 / BR-94): AcpProfileSettings::IsForbiddenEnvKey /
+// SanitizeEnv are defined below, outside this anonymous namespace.
 // Persisted as the "acp" object: active profile, saved profiles, permission
 // preferences. Tolerant of malformed entries (never throws, bounded lists).
 AcpSettings ReadAcpSettings(const ConfigStore& config) {
@@ -269,6 +271,18 @@ AcpSettings ReadAcpSettings(const ConfigStore& config) {
                 if (profile.arguments.size() >= 32) break;
             }
         }
+        // v1.4.2 (BR-94): the persisted env is re-sanitized on every load, so a
+        // hand-edited config.json can never smuggle a PATH/COMSPEC override.
+        if (const auto it = entry.find("env"); it != entry.end() && it->is_array()) {
+            std::vector<std::string> requested;
+            requested.reserve(std::min<std::size_t>(it->size(), 64));
+            for (const auto& variable : *it) {
+                if (!variable.is_string()) continue;
+                requested.push_back(variable.get<std::string>());
+                if (requested.size() >= 64) break;
+            }
+            profile.env = AcpProfileSettings::SanitizeEnv(requested);
+        }
         if (profile.id.empty() || profile.program.empty()) continue;
         if (profile.name.empty()) profile.name = profile.id;
         settings.savedProfiles.push_back(std::move(profile));
@@ -293,6 +307,8 @@ void WriteAcpSettings(ConfigStore& config, const AcpSettings& settings) {
         entry["program"] = profile.program;
         entry["arguments"] = profile.arguments;
         entry["permissionMode"] = profile.permissionMode == "readOnly" ? "readOnly" : "ask";
+        const std::vector<std::string> env = AcpProfileSettings::SanitizeEnv(profile.env);
+        if (!env.empty()) entry["env"] = env;
         saved.push_back(std::move(entry));
     }
     acp["savedProfiles"] = std::move(saved);
@@ -434,16 +450,17 @@ void AppendLegacyFlag(BuildPreset* preset, const std::string& token) {
         append(&preset->libraryDirs, token.substr(2));
         return;
     }
-    // `/link` is a driver separator, never a stored flag.
-    if (token == "/link" || token == "/LINK" || token == "/Link" || token == "-link") return;
+    // `/link` is a driver separator, never a stored flag. T2.2 / BUILD-R11-01:
+    // the match is case-insensitive and strict, so `/lInK` (and `-LiNk`) are
+    // dropped as well. The v1.4.1 code only listed three literal casings and
+    // then caught every other casing through the prefix test below.
+    if (str::EqualsI(token, "/link") || str::EqualsI(token, "-link")) return;
     if (token.size() > 1 && token[0] == '/') {
-        std::string lowered = token;
-        for (char& ch : lowered) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-        if (lowered.rfind("/link", 0) == 0 || lowered.rfind("/libpath:", 0) == 0) {
-            // Linker switches live in the dedicated link-flag list only, so the
-            // MSVC driver emits them exactly once.
+        // Genuine linker switches (`/link...` noise that is not exactly `/link`)
+        // stay link-only. T2.2 / BUILD-R11-01: `/LIBPATH:` is NOT a link switch -
+        // intercepting it here made the `libraryDirs` branch below dead code and
+        // the MSVC driver then received one raw `/LIBPATH:` argument per flag.
+        if (str::StartsWithI(token, "/link")) {
             append(&preset->extraLinkFlags, token);
             return;
         }
@@ -628,6 +645,81 @@ void WriteBuildPresets(ConfigStore& config, const std::vector<BuildPreset>& pres
 }
 
 }  // namespace
+
+// ---- v1.4.2 (ACP-R11-01 / SR-27 / BR-94) controlled ACP profile env --------
+// Defined here (outside the anonymous namespace) because they are static
+// members of AcpProfileSettings. The child process must never be able to
+// hijack its loader / shell / profile paths through a config.json edit, so
+// every security-critical name is refused (defence in depth: AcpClient
+// re-applies SanitizeEnv before spawning).
+bool AcpProfileSettings::IsForbiddenEnvKey(std::string_view key) {
+    if (key.empty()) return true;
+    const std::string lower = str::ToLowerAscii(std::string(key));
+    static const char* const kForbidden[] = {
+        "path",          "pathext",      "systemroot",   "systemdrive",
+        "windir",        "comspec",      "os",           "userprofile",
+        "homedrive",     "homepath",     "appdata",      "localappdata",
+        "temp",          "tmp",          "programdata",  "programfiles",
+        "programfiles(x86)", "programw6432", "commonprogramfiles",
+        "commonprogramfiles(x86)", "allusersprofile", "public",
+        "node_options",  "node_path",    "shell",
+    };
+    for (const char* forbidden : kForbidden) {
+        if (lower == forbidden) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> AcpProfileSettings::SanitizeEnv(
+    const std::vector<std::string>& entries) {
+    constexpr std::size_t kMaxKeyBytes = 64;
+    constexpr std::size_t kMaxValueBytes = 1024;
+    std::vector<std::string> sanitized;
+    sanitized.reserve(std::min(entries.size(), kMaxAcpEnvEntries));
+    for (const std::string& raw : entries) {
+        if (sanitized.size() >= kMaxAcpEnvEntries) break;
+        const std::size_t equals = raw.find('=');
+        if (equals == std::string::npos || equals == 0) continue;
+        const std::string_view key(raw.data(), equals);
+        const std::string_view value(raw.data() + equals + 1, raw.size() - equals - 1);
+        if (key.size() > kMaxKeyBytes || value.size() > kMaxValueBytes) continue;
+        bool keyValid = key.front() == '_' ||
+                        (key.front() >= 'A' && key.front() <= 'Z') ||
+                        (key.front() >= 'a' && key.front() <= 'z');
+        for (const char ch : key) {
+            const bool ok = ch == '_' || (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+            if (!ok) {
+                keyValid = false;
+                break;
+            }
+        }
+        if (!keyValid) continue;
+        if (value.find('\0') != std::string_view::npos ||
+            value.find('\n') != std::string_view::npos ||
+            value.find('\r') != std::string_view::npos) {
+            continue;
+        }
+        if (IsForbiddenEnvKey(key)) continue;
+        std::string canonical(key);
+        canonical.push_back('=');
+        canonical.append(value);
+        // Last definition wins (a hand-edited duplicate never sends two pairs).
+        bool replaced = false;
+        for (std::string& existing : sanitized) {
+            const std::size_t existingEquals = existing.find('=');
+            const std::string_view existingKey(existing.data(), existingEquals);
+            if (str::ToLowerAscii(std::string(existingKey)) ==
+                str::ToLowerAscii(std::string(key))) {
+                existing = std::move(canonical);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) sanitized.push_back(std::move(canonical));
+    }
+    return sanitized;
+}
 
 // ---- v1.4.0 quote-aware flag tokenizer / serializer (BUILD-R9-01) ---------
 std::vector<std::string> SplitFlagText(std::string_view text) {

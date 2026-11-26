@@ -49,6 +49,8 @@ struct CommandLineOptions {
     std::string openPanel;                   // --open-panel output|problems|search
     bool openToolchain = false;              // --open-toolchain
     bool openToolchainPresets = false;       // --open-toolchain-presets (screenshot aid)
+    bool openToolchainFieldMenu = false;     // --open-toolchain-field-menu (screenshot aid)
+    bool agentDemoMessages = false;          // --agent-demo-messages (screenshot aid)
     bool openQuickJump = false;              // --open-quickjump (screenshot aid)
     bool openFind = false;                   // --open-find
     // v1.3.0 (BR-59 / RAC-54): screenshot/interaction aid that opens the

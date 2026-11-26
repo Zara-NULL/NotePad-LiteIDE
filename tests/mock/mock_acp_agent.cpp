@@ -34,6 +34,7 @@
 #include <fcntl.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -166,6 +167,35 @@ void HandlePrompt(AgentState& state) {
                                             {"content", Json{{"type", "text"},
                                                              {"text", chunk}}}}}});
         }
+        return;
+    }
+    // v1.4.2 (ACP-R11-02 / BR-99): five chunks so a configured
+    // maxSessionUpdates can be proven to truncate the stream for real.
+    if (state.scenario == "stream-many") {
+        for (int index = 0; index < 5; ++index) {
+            SendUpdateText("chunk-" + std::to_string(index));
+        }
+        return;
+    }
+    // v1.4.2 (ACP-R11-01 / BR-94): report the child environment so the test can
+    // assert the per-profile overrides / forbidden-key shielding.
+    if (state.scenario == "env-echo") {
+        const auto readEnv = [](const char* name) -> std::string {
+            // v1.4.2: avoid the MSVC C4996 getenv deprecation (warnings are errors
+            // in the Release/ASan gate); `_dupenv_s` copies into an owned buffer.
+            char* value = nullptr;
+            std::size_t length = 0;
+            if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) {
+                return std::string("<unset>");
+            }
+            std::string result(value);
+            free(value);
+            return result;
+        };
+        const std::string path = readEnv("PATH");
+        SendUpdateText("env:ELECTRON_RUN_AS_NODE=" + readEnv("ELECTRON_RUN_AS_NODE") +
+                       ";env:NPIDE_PARENT_MARKER=" + readEnv("NPIDE_PARENT_MARKER") +
+                       ";path-evil:" + (path == "C:\\evil" ? "1" : "0"));
         return;
     }
     if (state.scenario == "read-buffer") {
@@ -323,6 +353,17 @@ int RunAgent(int argc, wchar_t** argv) {
     }
     // Crash-circuit test: die immediately with an abnormal exit code.
     if (state.scenario == "exit-now") return 1;
+    // v1.4.2 (ACP-R11-01 / SR-27): an EPERM failure with a diagnostic stderr
+    // line (the exact class of failure the UI used to hide).
+    if (state.scenario == "exit-eprem") {
+        std::fputs(
+            "Error: EPERM: operation not permitted, open "
+            "'C:\\Users\\tester\\.dsh\\profiles\\acp\\cordis.yml'\n",
+            stderr);
+        std::fputs("    at Object.openSync (node:fs:562:3)\n", stderr);
+        std::fflush(stderr);
+        return 1;
+    }
     for (;;) {
         const auto message = ReadMessage();
         if (!message.has_value()) break;
@@ -340,8 +381,22 @@ int RunAgent(int argc, wchar_t** argv) {
                          {"authMethods", Json::array()},
                          {"_meta", Json{{"agent", "npide_mock_acp_agent"}}}}));
             } else if (method == "session/new") {
+                // v1.4.2 (ACP-R11-02 / BR-99): the client must retain agentInfo
+                // and configOptions instead of dropping them.
                 WriteFrame(npide::acp::MakeResult(
-                    message->id, Json{{"sessionId", "mock-session-1"}}));
+                    message->id,
+                    Json{{"sessionId", "mock-session-1"},
+                         {"agentInfo", Json{{"name", "Mock ACP Agent"},
+                                            {"version", "1.4.2"}}},
+                         {"configOptions",
+                          Json::array(
+                              {Json{{"id", "model"},
+                                    {"name", "Model"},
+                                    {"currentValue", "mock-1"},
+                                    {"options", Json::array({Json{{"value", "mock-1"},
+                                                                  {"name", "Mock One"}},
+                                                             Json{{"value", "mock-2"},
+                                                                  {"name", "Mock Two"}}})}}})}}));
             } else if (method == "session/prompt") {
                 HandlePrompt(state);
                 WriteFrame(npide::acp::MakeResult(

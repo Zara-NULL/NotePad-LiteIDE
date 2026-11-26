@@ -406,6 +406,15 @@ float FontManager::measureHeight(std::wstring_view text, IDWriteTextFormat* form
                                           layout.GetAddressOf()))) {
         return 0.0f;
     }
+    // v1.4.2 (AGENT-R11-01 / BR-93): every cached IDWriteTextFormat is created
+    // with DWRITE_WORD_WRAPPING_NO_WRAP (createFormat), so a layout built from it
+    // inherits NO_WRAP regardless of `wrap`. The returned metrics.height used to
+    // be a single line for every multi-line AgentPanel bubble (text was later
+    // drawn with WRAP+CLIP and clipped/overlapped the next system message).
+    // The layout's word wrapping must mirror D2DContext::drawText(): WRAP for
+    // wrap=true (long no-space paths get DirectWrite's emergency break), NO_WRAP
+    // otherwise.
+    layout->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     DWRITE_TEXT_METRICS metrics{};
     if (FAILED(layout->GetMetrics(&metrics))) return 0.0f;
     return metrics.height;

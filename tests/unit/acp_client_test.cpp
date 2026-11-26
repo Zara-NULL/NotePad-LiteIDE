@@ -143,7 +143,14 @@ AcpClientOptions MakeOptions(const WorkspaceFixture& workspace,
     options.arguments = std::move(arguments);
     options.workingDirectory = workspace.Utf8();
     options.workspaceRoot = workspace.Utf8();
-    options.trustPolicy = policy;
+    // v1.4.2 (ACP-R11-01 / SR-27): AcpClientOptions now holds shared ownership.
+    // The fixture owns the policy for the whole test scope, so a non-owning
+    // alias is enough here; the dedicated lifetime test below uses a real
+    // shared_ptr to prove the client keeps it alive.
+    if (policy != nullptr) {
+        options.trustPolicy = std::shared_ptr<const npide::ToolchainTrustPolicy>(
+            policy, [](const npide::ToolchainTrustPolicy*) {});
+    }
     options.initializeTimeoutMs = 20'000;
     options.requestTimeoutMs = 20'000;
     options.promptTimeoutMs = 30'000;
@@ -646,4 +653,127 @@ TEST_CASE("ACP client opens the crash circuit after repeated abnormal exits",
     INFO("circuit error: " << error);
     CHECK(error.find("crash circuit") != std::string::npos);
 }
+
+// ---------------------------------------------------------------- v1.4.2 (R11)
+
+TEST_CASE("ACP client surfaces the exit code and sanitized stderr of a pre-reply failure",
+          "[acp][client][diagnostics][v142]") {
+    WorkspaceFixture workspace;
+    TrustFixture trust(true);
+    AcpClient client;
+    CollectedUpdates collected;
+    client.setCallbacks(collected.Callbacks());
+    std::string error;
+    AcpClientOptions options =
+        MakeOptions(workspace, trust.get(), {"--scenario", "exit-eprem"});
+    REQUIRE(client.start(options, &error));
+    std::string initializeError;
+    CHECK_FALSE(client.initialize(&initializeError));
+    INFO("initialize error: " << initializeError);
+    // ACP-R11-01: the generic "exited before replying" must carry the exit code
+    // and the real (EPERM) root cause instead of hiding it.
+    CHECK(initializeError.find("exited before replying") != std::string::npos);
+    CHECK(initializeError.find("exit code 1") != std::string::npos);
+    CHECK(initializeError.find("EPERM") != std::string::npos);
+    CHECK(initializeError.find("cordis.yml") != std::string::npos);
+    CHECK(client.recentStderr().find("EPERM") != std::string::npos);
+    REQUIRE(client.lastExitCode().has_value());
+    CHECK(*client.lastExitCode() == 1);
+    client.stop();
+}
+
+TEST_CASE("ACP client keeps the shared trust policy alive across the async launch",
+          "[acp][client][lifetime][v142]") {
+    WorkspaceFixture workspace;
+    // Only the AcpClientOptions copy (and then the client) owns the policy after
+    // this reset; a raw pointer would be dangling when the transport thread runs.
+    npide::ToolchainTrustContext trustingContext;
+    trustingContext.programFilesRoots.push_back(
+        npide::path::PathFromUtf8(ExeDirectory()));
+    auto policy = std::make_shared<npide::ToolchainTrustPolicy>(trustingContext);
+    AcpClientOptions options = MakeOptions(workspace, nullptr, {"--scenario", "handshake"});
+    options.trustPolicy = policy;
+    policy.reset();
+
+    AcpClient client;
+    std::string error;
+    REQUIRE(client.start(options, &error));
+    REQUIRE(client.initialize(&error));
+    CHECK(client.running());
+    client.stop();
+}
+
+TEST_CASE("ACP client injects controlled env overrides and shields system variables",
+          "[acp][client][env][v142]") {
+    WorkspaceFixture workspace;
+    TrustFixture trust(true);
+    // Marker inherited from the test process proves parent-env inheritance is
+    // preserved while the per-profile override is applied on top of it.
+    ::SetEnvironmentVariableA("NPIDE_PARENT_MARKER", "parent");
+    AcpClient client;
+    CollectedUpdates collected;
+    client.setCallbacks(collected.Callbacks());
+    AcpClientOptions options =
+        MakeOptions(workspace, trust.get(), {"--scenario", "env-echo"});
+    options.environment = {{"ELECTRON_RUN_AS_NODE", "1"},
+                           {"PATH", "C:\\evil"},  // must be refused
+                           {"NPIDE_TEST_ACP_VALUE", "abc"}};
+    std::string error;
+    REQUIRE(client.start(options, &error));
+    REQUIRE(client.initialize(&error));
+    REQUIRE(client.newSession(&error));
+    REQUIRE(client.prompt("env", &error));
+    CHECK(collected.ContainsText("env:ELECTRON_RUN_AS_NODE=1"));
+    CHECK(collected.ContainsText("env:NPIDE_PARENT_MARKER=parent"));
+    // The forbidden PATH override never reaches CreateProcessW.
+    CHECK(collected.ContainsText("path-evil:0"));
+    client.stop();
+    ::SetEnvironmentVariableA("NPIDE_PARENT_MARKER", nullptr);
+}
+
+TEST_CASE("ACP client truncates session/update at the configured maxSessionUpdates",
+          "[acp][client][limit][v142]") {
+    WorkspaceFixture workspace;
+    TrustFixture trust(true);
+    AcpClient client;
+    CollectedUpdates collected;
+    client.setCallbacks(collected.Callbacks());
+    AcpClientOptions options =
+        MakeOptions(workspace, trust.get(), {"--scenario", "stream-many"});
+    options.maxSessionUpdates = 2;
+    std::string error;
+    REQUIRE(client.start(options, &error));
+    REQUIRE(client.initialize(&error));
+    REQUIRE(client.newSession(&error));
+    REQUIRE(client.prompt("many chunks", &error));
+    // Only two of the five mocked chunks may reach the host callback.
+    CHECK(collected.Snapshot().size() == 2);
+    bool limitReported = false;
+    for (const std::string& protocolError : client.recentProtocolErrors()) {
+        if (protocolError.find("maxSessionUpdates") != std::string::npos) {
+            limitReported = true;
+        }
+    }
+    CHECK(limitReported);
+    client.stop();
+}
+
+TEST_CASE("ACP client retains agentInfo and configOptions from session/new",
+          "[acp][client][session][v142]") {
+    WorkspaceFixture workspace;
+    TrustFixture trust(true);
+    AcpClient client;
+    CollectedUpdates collected;
+    client.setCallbacks(collected.Callbacks());
+    std::string error;
+    REQUIRE(client.start(MakeOptions(workspace, trust.get(), {"--scenario", "handshake"}),
+                         &error));
+    REQUIRE(client.initialize(&error));
+    REQUIRE(client.newSession(&error));
+    CHECK(client.agentInfoJson().find("Mock ACP Agent") != std::string::npos);
+    CHECK(client.configOptionsJson().find("\"model\"") != std::string::npos);
+    CHECK(client.configOptionsJson().find("mock-2") != std::string::npos);
+    client.stop();
+}
+
 

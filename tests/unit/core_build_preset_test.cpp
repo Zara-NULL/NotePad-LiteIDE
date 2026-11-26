@@ -393,12 +393,53 @@ TEST_CASE("Legacy -L directories and -l libraries migrate to distinct fields",
     CHECK(Contains(active->libraries, "user32"));
     CHECK_FALSE(Contains(active->libraries, "C:\\Program Files\\SDK\\lib"));
     CHECK_FALSE(Contains(active->libraries, "C:\\libs"));
-    // MSVC's /LIBPATH is a link switch (emitted after /link exactly once).
-    CHECK(Contains(active->extraLinkFlags, "/LIBPATH:C:\\sdk\\lib"));
+    // T2.2 / BUILD-R11-01: MSVC's /LIBPATH is a SEARCH DIRECTORY, not a link
+    // switch. The v1.4.1 code intercepted it before the libraryDirs branch, so
+    // the branch was dead code and the raw /LIBPATH flag leaked into the link
+    // command line.
+    CHECK(Contains(active->libraryDirs, "C:\\sdk\\lib"));
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/LIBPATH:C:\\sdk\\lib"));
     // The linker separator itself is dropped, the real link switch stays link-only.
     CHECK_FALSE(Contains(active->extraLinkFlags, "/link"));
     CHECK(Contains(active->extraLinkFlags, "/DEBUG:FULL"));
     CHECK_FALSE(Contains(active->extraCompileFlags, "/DEBUG:FULL"));
+}
+
+TEST_CASE("Legacy /LIBPATH and mixed-case /link migrate once into libraryDirs",
+          "[core][settings][preset][migration][libpath][r11]") {
+    const fs::path directory = MakeTempDirectory("libpath-r11");
+    const AppPaths paths = PathsFor(directory);
+    ConfigStore config(paths);
+    AppSettings settings = AppSettings::FromConfig(config);
+
+    // T2.2 / BUILD-R11-01 / RAC-88: mixed-case `/lInK` must be ignored like
+    // `/link`, and quoted / unquoted `/LIBPATH:` entries must reach the
+    // structured search-directory list instead of the raw link flags.
+    settings.applyLegacyCustomFlags(
+        "/lInK /LIBPATH:\"C:\\lib\" /LIBPATH:\"D:\\a b\" /link /LINK /Link /DEBUG:FULL");
+    const BuildPreset* active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK(Contains(active->libraryDirs, "C:\\lib"));
+    CHECK(Contains(active->libraryDirs, "D:\\a b"));
+    CHECK_FALSE(Contains(active->libraryDirs, "C:\\lib\""));
+    // No casing of `/link` survives anywhere and /LIBPATH is never duplicated as
+    // a raw linker argument.
+    for (const std::string& flags :
+         {std::string("/link"), std::string("/LINK"), std::string("/Link"),
+          std::string("/lInK")}) {
+        CHECK_FALSE(Contains(active->extraLinkFlags, flags));
+        CHECK_FALSE(Contains(active->extraCompileFlags, flags));
+    }
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/LIBPATH:C:\\lib"));
+    CHECK_FALSE(Contains(active->extraLinkFlags, "/LIBPATH:D:\\a b"));
+    CHECK(Contains(active->extraLinkFlags, "/DEBUG:FULL"));
+    CHECK_FALSE(Contains(active->extraCompileFlags, "/DEBUG:FULL"));
+
+    // Re-applying the same legacy text must not duplicate the search dir.
+    settings.applyLegacyCustomFlags("/lInK /LIBPATH:\"C:\\lib\" /link");
+    active = settings.activePreset();
+    REQUIRE(active != nullptr);
+    CHECK(std::count(active->libraryDirs.begin(), active->libraryDirs.end(), "C:\\lib") == 1);
 }
 
 TEST_CASE("Quote-aware flag tokenizer keeps quoted paths intact",

@@ -583,3 +583,84 @@ TEST_CASE("Fresh analysis without foldable regions drops stale collapsed folds",
     std::error_code ec;
     std::filesystem::remove(document->path(), ec);
 }
+
+// ===========================================================================
+// T3.1 / EDIT-R11-01 / BR-100 / RAC-90: undo/redo of a pure insertion.
+//
+// The v1.4.1 exact-restore remap treated the first restored line as an "erased"
+// line even when `removedLength == 0` (pure insertion). A fold anchored on the
+// fold-header line therefore collapsed onto the newly inserted line when the
+// insertion was redone: "insert two lines at column 0 of the folded header"
+// left the fold one/two lines too high (the folded body no longer started on
+// the moved header). The fix shifts every old line >= editLine by the full line
+// delta for a column-0 pure insertion (and keeps mid-line insertions pinned).
+// ===========================================================================
+TEST_CASE("Redo of a column-0 pure insertion keeps a fold on the moved header",
+          "[ui][fold][undo][r11]") {
+    auto document = MakeNumberedDocument("npide-fold-pure-insert-r11.cpp", 40);
+    REQUIRE(document->lineCount() == 40);
+    EditorViewport viewport;
+    viewport.initialize(EditorViewportContext{});
+    viewport.setDocument(document, nullptr);
+    viewport.setFoldRegions(std::vector<FoldRegion>{{5, 8}, {15, 18}, {25, 28}});
+    for (const Size start : {5, 15, 25}) REQUIRE(viewport.toggleFold(start));
+    REQUIRE(viewport.foldedStartCount() == 3);
+
+    // Two lines inserted at column 0 of the folded header line 5: the header's
+    // content moves down two lines, so the fold start moves to 7.
+    const Size insertAt = document->buffer().lineStart(5);
+    document->insertText(insertAt, "A\nB\n", false);
+    REQUIRE(document->lineCount() == 42);
+    CHECK(viewport.isFoldStartFolded(7));
+    CHECK(viewport.foldHiddenLineCount(7) == 3);
+    CHECK_FALSE(viewport.isFoldStartFolded(5));
+    CHECK(viewport.isFoldStartFolded(17));
+    CHECK(viewport.isFoldStartFolded(27));
+
+    // Undo removes the pure insertion: every fold returns to its old line.
+    viewport.undo();
+    REQUIRE(document->lineCount() == 40);
+    CHECK(viewport.isFoldStartFolded(5));
+    CHECK_FALSE(viewport.isFoldStartFolded(7));
+    CHECK(viewport.isFoldStartFolded(15));
+    CHECK(viewport.isFoldStartFolded(25));
+
+    // Redo restores the pure insertion: the fold MUST follow the moved header
+    // (the bug collapsed it onto the newly inserted line 5).
+    viewport.redo();
+    REQUIRE(document->lineCount() == 42);
+    CHECK(viewport.isFoldStartFolded(7));
+    CHECK(viewport.foldHiddenLineCount(7) == 3);
+    CHECK_FALSE(viewport.isFoldStartFolded(5));
+    CHECK(viewport.isFoldStartFolded(17));
+    CHECK(viewport.isFoldStartFolded(27));
+
+    // A mid-line pure insertion does not split the header line: the fold header
+    // keeps its document line and only the body grows.
+    const Size midInsertAt = document->buffer().lineStart(17) + 1;
+    document->insertText(midInsertAt, "X\nY", false);
+    REQUIRE(document->lineCount() == 43);
+    CHECK(viewport.isFoldStartFolded(17));
+    CHECK(viewport.foldHiddenLineCount(17) == 4);
+    viewport.undo();
+    CHECK(viewport.isFoldStartFolded(17));
+    CHECK(viewport.foldHiddenLineCount(17) == 3);
+    viewport.redo();
+    CHECK(viewport.isFoldStartFolded(17));
+    CHECK(viewport.foldHiddenLineCount(17) == 4);
+    CHECK(viewport.isFoldStartFolded(28));  // fold below shifted by one more line
+
+    // A column-0 pure insertion at the very top of the document shifts every
+    // fold, including one anchored on document line 0.
+    viewport.undo();  // undo the mid-line insertion -> folds back at 7/17/27
+    document->insertText(0, "TOP\n", false);
+    REQUIRE(document->lineCount() == 43);
+    CHECK(viewport.isFoldStartFolded(8));
+    viewport.undo();
+    CHECK(viewport.isFoldStartFolded(7));
+    viewport.redo();
+    CHECK(viewport.isFoldStartFolded(8));
+
+    std::error_code ec;
+    std::filesystem::remove(document->path(), ec);
+}

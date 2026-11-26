@@ -128,6 +128,34 @@ public:
     static std::vector<std::string> PresetFieldChoices(PresetField field);
     static bool IsListPresetField(PresetField field);
 
+    // ---- v1.4.2 (TOOLCHAIN-R11-01 / BR-96 / RAC-87) field dropdown --------
+    // The seven `▼` cells of the 17-field form (six enum fields + ToolchainId)
+    // open a real anchored popup instead of silently cycling to the next value.
+    // The option model and the popup geometry are pure helpers so tests/ui can
+    // validate wide/narrow/tall/short placements without a live window.
+    struct FieldMenuOption {
+        std::string value;  // written into the preset field when selected
+        std::string label;  // painted row text
+    };
+    struct FieldMenuModel {
+        std::vector<FieldMenuOption> options;
+        int current = -1;  // index of the stored value (✓), -1 when unset
+    };
+    // True for the six enum fields plus the ToolchainId selector row.
+    static bool IsSelectPresetField(PresetField field);
+    static FieldMenuModel BuildEnumFieldMenuOptions(PresetField field,
+                                                    const std::string& currentValue);
+    static FieldMenuModel BuildToolchainFieldMenuOptions(
+        const std::vector<std::string>& ids, const std::vector<std::string>& labels,
+        const std::string& currentValue);
+    // Pure popup placement: `anchor` is the painted value cell. Opens below it
+    // when the list fits, otherwise flips above; clamped to the client rectangle.
+    static RectF FieldMenuRect(const RectF& anchor, std::size_t optionCount,
+                               float clientWidth, float clientHeight);
+    static std::vector<RectF> FieldMenuRows(const RectF& menuRect, std::size_t optionCount,
+                                            float scroll);
+    static float FieldMenuMaxScroll(std::size_t optionCount);
+
     // Optional: reuse the host window's font/theme/icon singletons. Without
     // this the dialog creates its own D2D/DWrite/theme stack (self-contained).
     void setVisuals(FontManager* fonts, ThemeManager* theme, ImageAssets* icons);
@@ -167,10 +195,38 @@ public:
     bool hoverPresetComboForTest() const { return hoverPresetCombo_; }
     bool clipboardActionForTest(int key);
     bool presetMenuKeyForTest(int key);
+    // ---- v1.4.2 (BR-96 / BR-97 / RAC-87) field dropdown + wheel seams ------
+    void setFieldMenuOpenForTest(PresetField field, bool open);
+    bool fieldMenuOpenForTest() const { return fieldMenuOpen_; }
+    int fieldMenuFieldForTest() const { return fieldMenuField_; }
+    const RectF& fieldMenuRectForTest() const { return fieldMenuRect_; }
+    const std::vector<RectF>& fieldMenuRowsForTest() const { return fieldMenuRows_; }
+    const std::vector<std::string>& fieldMenuValuesForTest() const { return fieldMenuValues_; }
+    const std::vector<std::string>& fieldMenuLabelsForTest() const { return fieldMenuLabels_; }
+    int fieldMenuCurrentForTest() const { return fieldMenuCurrent_; }
+    int fieldMenuCursorForTest() const { return fieldMenuCursor_; }
+    float fieldMenuScrollForTest() const { return fieldMenuScroll_; }
+    int hoverFieldMenuForTest() const { return hoverFieldMenu_; }
+    bool clickPresetFormForTest(PointF point);
+    // v1.4.2 (BR-96): drives the REAL popup-first click arbitration
+    // (handleClick) so the seam covers the same order as WM_LBUTTONDOWN.
+    void clickForTest(PointF point);
+    bool fieldMenuKeyForTest(int key);
+    bool formNavigationKeyForTest(int key);
+    void mouseWheelForTest(PointF point, int delta);
+    std::string presetFieldShownTextForTest(PresetField field) const;
+    RectF presetFieldValueRectForTest(PresetField field) const;
+    bool handleEditCharacterForTest(wchar_t character);
     // v1.4.1 screenshot helper (RAC-72): opens the preset dropdown after the
     // host has shown the dialog so `--open-toolchain-presets` can capture the
     // real top-layer overlay without synthesising a click.
     void openPresetMenuForCapture();
+    // v1.4.2 screenshot helper (RAC-87): opens a `▼` field dropdown after the
+    // host has shown the dialog, so `--open-toolchain-field-menu` can capture
+    // the real anchored top-layer list without synthesising a click. The
+    // no-argument form opens the "优化等级" (Optimization) field.
+    void openFieldMenuForCapture();
+    void openFieldMenuForCapture(int fieldIndex);
 
     static constexpr wchar_t kWindowClass[] = L"NoteIDE.ToolchainDialog";
 
@@ -248,6 +304,36 @@ private:
     bool cycleToolchainField(int delta);
     std::string presetComboDisplayText() const;
 
+    // ---- v1.4.2 (TOOLCHAIN-R11-01 / BR-96) field dropdown helpers ----------
+    // Exact text the form paints for a field ("value  ▼" / "（未设置）"); shared
+    // by drawPresetForm() and the headless regression seam so the ToolchainId
+    // "跟随活动工具链  ▼" fix can never silently regress.
+    std::string presetFieldShownText(PresetField field) const;
+    FieldMenuModel buildFieldMenuModel(PresetField field) const;
+    bool openFieldMenu(PresetField field);
+    void closeFieldMenu();
+    void layoutFieldMenu();
+    void clampFieldMenuScroll();
+    void ensureFieldMenuCursorVisible();
+    void scrollFieldMenu(float deltaPixels);
+    void applyFieldMenuSelection(int index);
+    bool handleFieldMenuKey(int key);
+    bool clickFieldMenu(PointF point);
+    void drawFieldMenuOverlay(D2DContext& context);
+    // WM_MOUSEWHEEL arbitration (also used by the headless wheel seam): while a
+    // dropdown is open every wheel event is consumed; only the open menu scrolls.
+    void handleMouseWheel(PointF point, int delta);
+    // UTF-16 surrogate-safe input shared by WM_CHAR and the headless seam
+    // (UI-R11-01 / T3.1): a high surrogate is buffered until its low half.
+    bool handleEditCharacter(wchar_t character);
+    // v1.4.2 keyboard traversal: enum + ToolchainId rows are no longer skipped.
+    bool moveFocusToPresetField(int delta);
+    // v1.4.2 (BR-96) keyboard arbitration (Esc priority, open dropdown driving,
+    // Tab traversal, Space/Enter/Alt+Down activation) shared verbatim by
+    // WM_KEYDOWN and the headless regression seam. Returns true when consumed;
+    // an unconsumed Esc means "close the dialog".
+    bool handleFormNavigationKey(int key);
+
     static constexpr int kFocusFieldNone = -1;
     static constexpr int kFocusRename = -2;
 
@@ -311,6 +397,20 @@ private:
     std::string activePresetId_;
     bool presetMenuOpen_ = false;
     int focusField_ = kFocusFieldNone;
+    // v1.4.2 (TOOLCHAIN-R11-01 / BR-96): anchored per-field dropdown state.
+    bool fieldMenuOpen_ = false;
+    int fieldMenuField_ = kFocusFieldNone;
+    RectF fieldMenuRect_{};
+    std::vector<RectF> fieldMenuRows_;
+    std::vector<std::string> fieldMenuValues_;
+    std::vector<std::string> fieldMenuLabels_;
+    int fieldMenuCurrent_ = -1;
+    int fieldMenuCursor_ = -1;
+    float fieldMenuScroll_ = 0.0f;
+    int hoverFieldMenu_ = -1;
+    // v1.4.2 (UI-R11-01 / T3.1): buffered UTF-16 high surrogate (emoji / CJK
+    // extension-B must never be split into two replacement halves).
+    wchar_t pendingHighSurrogate_ = 0;
     // v1.4.1 (PRESET-R10-01/02): popup scroll/cursor + form scrolling + the
     // protected in-progress edit buffer.
     float presetMenuScroll_ = 0.0f;

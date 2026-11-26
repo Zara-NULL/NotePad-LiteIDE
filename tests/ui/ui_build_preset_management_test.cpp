@@ -27,8 +27,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,8 @@ namespace {
 using npide::AppSettings;
 using npide::BuildPreset;
 using npide::ThemeMode;
+using npide::ToolchainInfo;
+using npide::ToolchainSnapshot;
 using npide::ui::D2DContext;
 using npide::ui::FontManager;
 using npide::ui::MouseButton;
@@ -840,3 +844,401 @@ TEST_CASE("SettingsTab never opens the font dropdown against an empty anchor",
     // empty-anchor sliver (both are valid depending on the scroll position).
     CHECK((sawEmptyAnchorHit || requests == 1));
 }
+
+// ===========================================================================
+// v1.4.2 (TOOLCHAIN-R11-01/02, BR-96/97, RAC-87): the 7 `▼` form cells open a
+// real anchored dropdown (option model, flip/scroll, keyboard, wheel seal) and
+// the empty ToolchainId keeps "跟随活动工具链  ▼".
+// ===========================================================================
+
+namespace {
+
+std::shared_ptr<ToolchainSnapshot> MakeToolchainSnapshot(int count) {
+    auto snapshot = std::make_shared<ToolchainSnapshot>();
+    snapshot->createdAt = "2026-11-26T00:00:00Z";
+    for (int index = 0; index < count; ++index) {
+        ToolchainInfo info;
+        info.id = "tc-" + std::to_string(index);
+        info.name = "Toolchain " + std::to_string(index);
+        info.valid = true;
+        snapshot->toolchains.push_back(info);
+    }
+    return snapshot;
+}
+
+const std::vector<ToolchainDialog::PresetField>& DropdownFields() {
+    using Field = ToolchainDialog::PresetField;
+    static const std::vector<Field> fields = {
+        Field::CStandard,     Field::CppStandard, Field::Optimization, Field::WarningLevel,
+        Field::DebugSymbols,  Field::Subsystem,   Field::ToolchainId,
+    };
+    return fields;
+}
+
+}  // namespace
+
+TEST_CASE("field dropdown model and placement are pure and cover the 7 cells",
+          "[ui][preset][toolchain][fieldmenu][v142]") {
+    using Field = ToolchainDialog::PresetField;
+    // Exactly the six enums + ToolchainId are dropdown selectors.
+    for (const Field field : DropdownFields()) {
+        INFO("field " << ToolchainDialog::PresetFieldLabel(field));
+        CHECK(ToolchainDialog::IsSelectPresetField(field));
+    }
+    CHECK_FALSE(ToolchainDialog::IsSelectPresetField(Field::Defines));
+    CHECK_FALSE(ToolchainDialog::IsSelectPresetField(Field::OutputName));
+    // ... and every dropdown field paints the ▼ affordance.
+    for (const Field field : DropdownFields()) {
+        ToolchainDialog dialog;
+        dialog.setBuildPresets(MakePresets(2), "debug");
+        dialog.layoutForTest(820.0f, 560.0f);
+        const std::string shown = dialog.presetFieldShownTextForTest(field);
+        INFO("shown " << shown);
+        CHECK(shown.find("▼") != std::string::npos);
+    }
+
+    // Pure enum model: option values + the current ✓ index.
+    const ToolchainDialog::FieldMenuModel optimization =
+        ToolchainDialog::BuildEnumFieldMenuOptions(Field::Optimization, "O2");
+    REQUIRE(optimization.options.size() == 7);
+    CHECK(optimization.current == 3);
+    CHECK(optimization.options[3].value == "O2");
+    CHECK(optimization.options[3].label == "O2");
+    // An unknown stored value has no ✓ (honest, never a wrong checkmark).
+    CHECK(ToolchainDialog::BuildEnumFieldMenuOptions(Field::Optimization, "nope").current == -1);
+    CHECK(ToolchainDialog::BuildEnumFieldMenuOptions(Field::Defines, "").options.empty());
+
+    // Pure toolchain model: leading "follow the active toolchain" + probed ones.
+    const ToolchainDialog::FieldMenuModel toolchains =
+        ToolchainDialog::BuildToolchainFieldMenuOptions(
+            {"", "tc-0", "tc-1"}, {"跟随活动工具链", "Toolchain 0", "Toolchain 1"}, "tc-1");
+    REQUIRE(toolchains.options.size() == 3);
+    CHECK(toolchains.options[0].value.empty());
+    CHECK(toolchains.options[0].label == "跟随活动工具链");
+    CHECK(toolchains.current == 2);
+    // A preset referencing an unplugged toolchain keeps it selectable.
+    const ToolchainDialog::FieldMenuModel missing =
+        ToolchainDialog::BuildToolchainFieldMenuOptions({"", "tc-0"},
+                                                        {"跟随活动工具链", "Toolchain 0"}, "gone");
+    REQUIRE(missing.options.size() == 3);
+    CHECK(missing.options[2].label == "gone");
+    CHECK(missing.current == 2);
+
+    // Pure placement: opens below when it fits ...
+    const RectF anchorTop = RectF::FromXYWH(300.0f, 200.0f, 200.0f, 22.0f);
+    const RectF below = ToolchainDialog::FieldMenuRect(anchorTop, 3, 820.0f, 560.0f);
+    CHECK(below.top >= anchorTop.bottom);
+    CHECK(below.width() >= anchorTop.width());
+    // ... flips above the anchor when the bottom edge would clip it ...
+    const RectF anchorBottom = RectF::FromXYWH(300.0f, 496.0f, 200.0f, 22.0f);
+    const RectF flipped = ToolchainDialog::FieldMenuRect(anchorBottom, 3, 820.0f, 560.0f);
+    CHECK(flipped.bottom <= anchorBottom.top);
+    CHECK(flipped.top >= 0.0f);
+    // ... clamps horizontally into a narrow client and caps the height at 8 rows.
+    const RectF wideAnchor = RectF::FromXYWH(600.0f, 100.0f, 300.0f, 22.0f);
+    const RectF clamped = ToolchainDialog::FieldMenuRect(wideAnchor, 3, 760.0f, 560.0f);
+    CHECK(clamped.right <= 760.0f);
+    CHECK(clamped.left >= 0.0f);
+    const RectF capped = ToolchainDialog::FieldMenuRect(anchorTop, 30, 820.0f, 560.0f);
+    CHECK(capped.height() <= 8.0f * 22.0f + 6.0f + 0.01f);
+    CHECK(ToolchainDialog::FieldMenuMaxScroll(30) > 0.0f);
+    CHECK(ToolchainDialog::FieldMenuMaxScroll(5) == 0.0f);
+    const std::vector<RectF> rows =
+        ToolchainDialog::FieldMenuRows(capped, 30, 0.0f);
+    REQUIRE(rows.size() == 30);
+    CHECK(rows[0].top >= capped.top);
+}
+
+TEST_CASE("clicking each of the 7 ▼ cells opens a menu and selecting writes the field",
+          "[ui][preset][toolchain][fieldmenu][v142]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    int hostNotifications = 0;
+    ToolchainDialog::Delegate delegate;
+    delegate.onBuildPresetsChanged =
+        [&hostNotifications](const std::vector<BuildPreset>&, const std::string&) {
+            ++hostNotifications;
+        };
+    dialog.setDelegate(std::move(delegate));
+
+    for (const ToolchainDialog::PresetField field : DropdownFields()) {
+        INFO("field " << ToolchainDialog::PresetFieldLabel(field));
+        const RectF cell = dialog.presetFieldValueRectForTest(field);
+        REQUIRE_FALSE(cell.empty());
+        dialog.clickForTest(cell.center());
+        REQUIRE(dialog.fieldMenuOpenForTest());
+        CHECK(dialog.fieldMenuFieldForTest() == static_cast<int>(field));
+        const std::vector<std::string>& values = dialog.fieldMenuValuesForTest();
+        REQUIRE_FALSE(values.empty());
+        // The cell is the anchor: same left edge and at least its width.
+        const RectF menu = dialog.fieldMenuRectForTest();
+        CHECK(menu.width() >= cell.width() - 0.01f);
+        CHECK(std::fabs(menu.left - cell.left) <= 0.01f);
+        // ✓ is on the stored value.
+        const int current = dialog.fieldMenuCurrentForTest();
+        REQUIRE(current >= 0);
+        REQUIRE(current < static_cast<int>(values.size()));
+        CHECK(values[static_cast<std::size_t>(current)] == dialog.activePresetField(field));
+        const int changesBefore = hostNotifications;
+        const std::size_t target =
+            (static_cast<std::size_t>(current) + 1U) % dialog.fieldMenuRowsForTest().size();
+        const std::string wanted = values[target];
+        dialog.clickForTest(dialog.fieldMenuRowsForTest()[target].center());
+        CHECK_FALSE(dialog.fieldMenuOpenForTest());
+        CHECK(dialog.activePresetField(field) == wanted);
+        CHECK(hostNotifications > changesBefore);  // host persistence notified
+    }
+}
+
+TEST_CASE("field dropdown flips up, scrolls >8 toolchains and owns the mouse wheel",
+          "[ui][preset][toolchain][fieldmenu][wheel][v142]") {
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.updateSnapshot(MakeToolchainSnapshot(10));
+    dialog.layoutForTest(820.0f, 474.0f);  // short dialog + overflowing form
+    const ToolchainDialog::PresetField field = ToolchainDialog::PresetField::ToolchainId;
+    const RectF cell = dialog.presetFieldValueRectForTest(field);
+    REQUIRE_FALSE(cell.empty());
+    dialog.clickForTest(cell.center());
+    REQUIRE(dialog.fieldMenuOpenForTest());
+    REQUIRE(dialog.fieldMenuValuesForTest().size() == 11);  // follow-active + 10
+    CHECK(dialog.fieldMenuValuesForTest()[0].empty());
+    CHECK(dialog.fieldMenuLabelsForTest()[0] == "跟随活动工具链");
+    CHECK(dialog.fieldMenuLabelsForTest()[1] == "Toolchain 0");
+    // The ToolchainId row is the LAST form cell, right above the action row: the
+    // dropdown must auto-flip above it instead of being clipped.
+    const RectF menu = dialog.fieldMenuRectForTest();
+    CHECK(menu.bottom <= cell.top + 0.01f);
+    CHECK(menu.top >= 0.0f);
+    REQUIRE(dialog.fieldMenuRowsForTest().size() == 11);
+    CHECK(dialog.fieldMenuRowsForTest()[10].top >= menu.bottom);
+    // >8 options scroll; one notch moves only the menu, never the form below.
+    const float formBefore = dialog.formScrollForTest();
+    const float scrollBefore = dialog.fieldMenuScrollForTest();
+    dialog.mouseWheelForTest(menu.center(), -WHEEL_DELTA);
+    CHECK(dialog.fieldMenuScrollForTest() > scrollBefore);
+    CHECK(dialog.formScrollForTest() == formBefore);
+    // A wheel event outside the open menu is swallowed completely.
+    const float scrollNow = dialog.fieldMenuScrollForTest();
+    dialog.mouseWheelForTest(cell.center(), WHEEL_DELTA);
+    CHECK(dialog.fieldMenuScrollForTest() == scrollNow);
+    CHECK(dialog.formScrollForTest() == formBefore);
+    // Scroll to the end and select the 10th toolchain by clicking its row.
+    for (int step = 0; step < 4; ++step) {
+        dialog.mouseWheelForTest(menu.center(), -WHEEL_DELTA);
+    }
+    CHECK(dialog.fieldMenuScrollForTest() == ToolchainDialog::FieldMenuMaxScroll(11));
+    const std::vector<RectF> scrolledRows = dialog.fieldMenuRowsForTest();
+    REQUIRE(scrolledRows.size() == 11);
+    dialog.clickForTest(scrolledRows[10].center());
+    CHECK_FALSE(dialog.fieldMenuOpenForTest());
+    CHECK(dialog.activePresetField(field) == "tc-9");
+    CHECK(dialog.activePreset()->toolchainId == "tc-9");
+    // With the menu closed the same wheel point scrolls the form again: proves
+    // the swallow above came from the dropdown, not from a dead hit area.
+    const float formAfterClose = dialog.formScrollForTest();
+    dialog.mouseWheelForTest(cell.center(), -WHEEL_DELTA);
+    CHECK(dialog.formScrollForTest() > formAfterClose);
+}
+
+TEST_CASE("Tab reaches every ▼ cell and Space/Enter/Esc drive the field menu",
+          "[ui][preset][toolchain][fieldmenu][keyboard][v142]") {
+    using Field = ToolchainDialog::PresetField;
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    CHECK(dialog.focusFieldForTest() == -1);
+
+    // Tab from the card list enters the form at the first (dropdown) cell.
+    CHECK(dialog.formNavigationKeyForTest(VK_TAB));
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::CStandard));
+    CHECK_FALSE(dialog.editFocusedForTest());  // dropdown cell, not a text editor
+    // Space opens the anchored menu.
+    CHECK(dialog.formNavigationKeyForTest(VK_SPACE));
+    REQUIRE(dialog.fieldMenuOpenForTest());
+    CHECK(dialog.fieldMenuFieldForTest() == static_cast<int>(Field::CStandard));
+    const int startCursor = dialog.fieldMenuCursorForTest();
+    REQUIRE(startCursor >= 0);
+    // Down walks the options; Enter writes the highlighted one.
+    CHECK(dialog.formNavigationKeyForTest(VK_DOWN));
+    CHECK(dialog.fieldMenuCursorForTest() == std::min(startCursor + 1, 2));
+    CHECK(dialog.formNavigationKeyForTest(VK_RETURN));
+    CHECK_FALSE(dialog.fieldMenuOpenForTest());
+    CHECK(dialog.activePresetField(Field::CStandard) == "c23");
+    // Enter reopens from the keyboard-focused cell, Esc only closes the menu.
+    CHECK(dialog.formNavigationKeyForTest(VK_RETURN));
+    REQUIRE(dialog.fieldMenuOpenForTest());
+    CHECK(dialog.formNavigationKeyForTest(VK_ESCAPE));
+    CHECK_FALSE(dialog.fieldMenuOpenForTest());
+    // Esc again leaves the cell but keeps the dialog open (not the close path).
+    CHECK(dialog.formNavigationKeyForTest(VK_ESCAPE));
+    CHECK(dialog.focusFieldForTest() == -1);
+
+    // Tab walks the grid in order: CStandard -> CppStandard -> Optimization, so
+    // enum cells are no longer skipped by the focus traversal.
+    CHECK(dialog.formNavigationKeyForTest(VK_TAB));
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::CStandard));
+    CHECK(dialog.formNavigationKeyForTest(VK_TAB));
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::CppStandard));
+    CHECK(dialog.formNavigationKeyForTest(VK_TAB));
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::Optimization));
+    // Down/Up walk the form while a dropdown cell is selected.
+    CHECK(dialog.formNavigationKeyForTest(VK_DOWN));
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::WarningLevel));
+    CHECK(dialog.formNavigationKeyForTest(VK_UP));
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::Optimization));
+
+    // Tab from a text edit commits it and still reaches the last ▼ cell.
+    dialog.focusPresetFieldForTest(static_cast<int>(Field::Defines));
+    REQUIRE(dialog.editFocusedForTest());
+    int guard = 0;
+    while (dialog.focusFieldForTest() != static_cast<int>(Field::ToolchainId) && guard < 30) {
+        CHECK(dialog.formNavigationKeyForTest(VK_TAB));
+        ++guard;
+    }
+    CHECK(dialog.focusFieldForTest() == static_cast<int>(Field::ToolchainId));
+    CHECK_FALSE(dialog.editFocusedForTest());
+    CHECK(dialog.formNavigationKeyForTest(VK_SPACE));
+    REQUIRE(dialog.fieldMenuOpenForTest());
+    CHECK(dialog.formNavigationKeyForTest(VK_ESCAPE));
+}
+
+TEST_CASE("field dropdown masks underlying hovers and consumes outside clicks",
+          "[ui][preset][toolchain][fieldmenu][hover][v142]") {
+    using Field = ToolchainDialog::PresetField;
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    // Hover an underlying cell first.
+    dialog.updateHoverForTest(dialog.presetFieldValueRectForTest(Field::Defines).center());
+    CHECK(dialog.hoverFieldForTest() == static_cast<int>(Field::Defines));
+    // Open the C 标准 dropdown: the whole dialog behind it is masked.
+    const RectF cell = dialog.presetFieldValueRectForTest(Field::CStandard);
+    dialog.clickForTest(cell.center());
+    REQUIRE(dialog.fieldMenuOpenForTest());
+    dialog.updateHoverForTest(dialog.fieldMenuRowsForTest()[1].center());
+    CHECK(dialog.hoverButtonForTest() == -1);
+    CHECK(dialog.hoverFieldForTest() == -1);
+    CHECK(dialog.hoverCardForTest() == -1);
+    CHECK(dialog.hoverPresetButtonForTest() == -1);
+    CHECK(dialog.hoverPresetMenuForTest() == -1);
+    CHECK(dialog.hoverFieldMenuForTest() == 1);
+    // An outside click only closes the menu and is consumed: no edit starts and
+    // no button underneath fires.
+    const RectF textCell = dialog.presetFieldValueRectForTest(Field::OutputName);
+    dialog.clickForTest(textCell.center());
+    CHECK_FALSE(dialog.fieldMenuOpenForTest());
+    CHECK_FALSE(dialog.editFocusedForTest());
+    // Re-opening and clicking the anchor cell again closes without re-opening.
+    dialog.clickForTest(cell.center());
+    REQUIRE(dialog.fieldMenuOpenForTest());
+    dialog.clickForTest(cell.center());
+    CHECK_FALSE(dialog.fieldMenuOpenForTest());
+}
+
+TEST_CASE("empty ToolchainId keeps the follow-active hint and the ▼ arrow",
+          "[ui][preset][toolchain][fieldmenu][toolchainid][v142]") {
+    using Field = ToolchainDialog::PresetField;
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    REQUIRE(dialog.activePresetField(Field::ToolchainId).empty());
+    // v1.4.1 painted "（未设置）" without the arrow here (TOOLCHAIN-R11-02).
+    CHECK(dialog.presetFieldShownTextForTest(Field::ToolchainId) == "跟随活动工具链  ▼");
+    // A probed selection shows its friendly name, still with the arrow.
+    dialog.updateSnapshot(MakeToolchainSnapshot(2));
+    dialog.layoutForTest(820.0f, 560.0f);
+    CHECK(dialog.setActivePresetField(Field::ToolchainId, "tc-1"));
+    CHECK(dialog.presetFieldShownTextForTest(Field::ToolchainId) == "Toolchain 1  ▼");
+    // Text fields keep the "not set" placeholder without any arrow.
+    CHECK(dialog.setActivePresetField(Field::Defines, ""));
+    CHECK(dialog.presetFieldShownTextForTest(Field::Defines) == "（未设置）");
+    CHECK(dialog.presetFieldShownTextForTest(Field::OutputName).find("▼") == std::string::npos);
+}
+
+TEST_CASE("ToolchainDialog field editor joins UTF-16 surrogate pairs (T3.1)",
+          "[ui][preset][toolchain][unicode][v142]") {
+    using Field = ToolchainDialog::PresetField;
+    ToolchainDialog dialog;
+    dialog.setBuildPresets(MakePresets(2), "debug");
+    dialog.layoutForTest(820.0f, 560.0f);
+    CHECK(dialog.setActivePresetField(Field::OutputName, ""));
+    dialog.focusPresetFieldForTest(static_cast<int>(Field::OutputName));
+    REQUIRE(dialog.editFocusedForTest());
+    // U+1F600 GRINNING FACE = D83D DE00. The high half must be buffered, not
+    // inserted as U+FFFD ("�"), and the pair must become one 4-byte codepoint.
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xD83D)));
+    CHECK(dialog.editBufferForTest().empty());
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xDE00)));
+    CHECK(dialog.editBufferForTest() == "\xF0\x9F\x98\x80");
+    // U+20000 (CJK extension B) = D840 DC00.
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xD840)));
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xDC00)));
+    CHECK(dialog.editBufferForTest() ==
+          std::string("\xF0\x9F\x98\x80") + "\xF0\xA0\x80\x80");
+    // A high half followed by an ordinary character is dropped, not corrupted.
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xD83D)));
+    CHECK(dialog.handleEditCharacterForTest(L'A'));
+    CHECK(dialog.editBufferForTest() ==
+          std::string("\xF0\x9F\x98\x80") + "\xF0\xA0\x80\x80" + "A");
+    // A stray low half is ignored entirely.
+    CHECK_FALSE(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xDE00)));
+    dialog.commitEditForTest();
+    CHECK(dialog.activePresetField(Field::OutputName) ==
+          std::string("\xF0\x9F\x98\x80") + "\xF0\xA0\x80\x80" + "A");
+    // The inline rename editor shares the same WM_CHAR buffering.
+    dialog.beginPresetRenameForTest();
+    REQUIRE(dialog.editFocusedForTest());
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xD83D)));
+    CHECK(dialog.handleEditCharacterForTest(static_cast<wchar_t>(0xDE00)));
+    CHECK(dialog.presetComboTextForTest() == "\xF0\x9F\x98\x80");
+    dialog.cancelEditForTest();
+}
+
+// ===========================================================================
+// v1.4.2 (TOOLCHAIN-R11-02 / BR-97 / RAC-87): SettingsTab preset summary now
+// shows the four fields v1.4.1 dropped.
+// ===========================================================================
+
+TEST_CASE("SettingsTab preset summary shows toolchain, extra flags and run workdir",
+          "[ui][preset][settings][summary][v142]") {
+    SettingsFixture fixture;
+    std::string error;
+    REQUIRE(fixture.initialize(&error));
+    INFO("fixture error: " << error);
+    AppSettings settings = MakeSettingsWithPresets();
+    BuildPreset& custom = settings.presets[2];
+    custom.toolchainId = "msvc-19.51-x64";
+    custom.extraCompileFlags = {"/arch:AVX2", "/utf-8"};
+    custom.extraLinkFlags = {"/DEBUG"};
+    custom.runWorkingDir = "work dir";
+    custom.Normalize();
+    settings.activePresetId = custom.id;
+    fixture.tab().setSettings(settings, fixture.tab().settingsForTest().codeTheme);
+
+    const RectF area = RectF::FromXYWH(0.0f, 0.0f, 1200.0f, 900.0f);
+    NavigateTo(fixture, area, 3 /*Toolchain*/);
+    fixture.tab().paint(fixture.context(), area);
+    const std::string summary = fixture.tab().presetSummaryTextForTest();
+    INFO("summary: " << summary);
+    // The four v1.4.1 omissions are painted.
+    CHECK(summary.find("工具链: msvc-19.51-x64") != std::string::npos);
+    CHECK(summary.find("额外编译参数: /arch:AVX2 /utf-8") != std::string::npos);
+    CHECK(summary.find("额外链接参数: /DEBUG") != std::string::npos);
+    CHECK(summary.find("运行工作目录: work dir") != std::string::npos);
+    // Existing rows are untouched.
+    CHECK(summary.find("C/C++ 标准: ") != std::string::npos);
+    CHECK(summary.find("链接库: winmm") != std::string::npos);
+    CHECK(summary.find("子系统: Console") != std::string::npos);
+
+    // Empty optional fields fall back to the friendly defaults (still visible).
+    fixture.tab().setSettings(MakeSettingsWithPresets(), "Notepad Light");
+    NavigateTo(fixture, area, 3 /*Toolchain*/);
+    fixture.tab().paint(fixture.context(), area);
+    const std::string defaults = fixture.tab().presetSummaryTextForTest();
+    CHECK(defaults.find("工具链: 跟随活动工具链") != std::string::npos);
+    CHECK(defaults.find("额外编译参数: （无）") != std::string::npos);
+    CHECK(defaults.find("运行工作目录: 可执行文件目录") != std::string::npos);
+}
+

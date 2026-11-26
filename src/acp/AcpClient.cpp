@@ -20,6 +20,7 @@
 #include "acp/AcpWorkspace.hpp"
 #include "core/Log.hpp"
 #include "core/PathUtil.hpp"
+#include "core/Settings.hpp"
 #include "core/ThreadPool.hpp"
 #include "platform/BatchShimResolver.hpp"
 #include "platform/ProcessRunner.hpp"
@@ -112,6 +113,18 @@ struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
     bool initialized = false;
     std::string sessionId;
     AcpCapabilities capabilities;
+    // v1.4.2 (ACP-R11-02 / BR-99): raw session/new result extras, retained for
+    // the panel model (model menu / agent name) instead of being dropped.
+    std::string agentInfoJson;
+    std::string configOptionsJson;
+
+    // v1.4.2 (ACP-R11-01 / SR-27): bounded, sanitized stderr tail so a process
+    // that dies during initialize still leaves a diagnosable first cause.
+    static constexpr std::size_t kStderrTailBytes = 2048;
+    mutable std::mutex stderrMutex;
+    std::string stderrTail;
+    mutable std::mutex exitMutex;
+    std::optional<int> lastExitCode;
 
     std::atomic<bool> running{false};
     std::atomic<bool> ready{false};
@@ -153,11 +166,65 @@ struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
 
     // ---- inbound pump (single ordered transport thread) ------------------
 
+    // v1.4.2 (ACP-R11-01 / SR-27): keep a bounded, sanitized stderr tail. Only
+    // the last kStderrTailBytes are retained (never a truncated UTF-8 lead byte)
+    // so a chatty agent cannot grow memory and the exit diagnostics stay
+    // readable. Thread-safe: written from the transport pool, read from the UI.
+    void AppendStderr(std::string_view chunk) {
+        std::string sanitized = Sanitize(chunk);
+        std::lock_guard<std::mutex> lock(stderrMutex);
+        stderrTail.append(sanitized);
+        if (stderrTail.size() > kStderrTailBytes) {
+            std::size_t start = stderrTail.size() - kStderrTailBytes;
+            while (start < stderrTail.size() &&
+                   (static_cast<unsigned char>(stderrTail[start]) & 0xC0) == 0x80) {
+                ++start;
+            }
+            stderrTail.erase(0, start);
+        }
+    }
+
+    std::string StderrTail() const {
+        std::lock_guard<std::mutex> lock(stderrMutex);
+        return stderrTail;
+    }
+
+    // First meaningful stderr line (bounded), used for the one-line root cause.
+    std::string FirstStderrLine() const {
+        const std::string tail = StderrTail();
+        std::size_t begin = 0;
+        while (begin < tail.size() &&
+               (tail[begin] == '\r' || tail[begin] == '\n' || tail[begin] == ' ' ||
+                tail[begin] == '\t')) {
+            ++begin;
+        }
+        std::size_t end = begin;
+        while (end < tail.size() && tail[end] != '\r' && tail[end] != '\n') ++end;
+        constexpr std::size_t kMaxLineBytes = 400;
+        if (end - begin > kMaxLineBytes) end = begin + kMaxLineBytes;
+        return tail.substr(begin, end - begin);
+    }
+
+    // "; exit code 1; stderr: ..." appended to a pre-reply failure, or "".
+    std::string ExitDiagnostics() const {
+        std::string diagnostics;
+        {
+            std::lock_guard<std::mutex> lock(exitMutex);
+            if (lastExitCode.has_value()) {
+                diagnostics = " (exit code " + std::to_string(*lastExitCode) + ")";
+            }
+        }
+        const std::string cause = FirstStderrLine();
+        if (!cause.empty()) diagnostics += "; stderr: " + cause;
+        return diagnostics;
+    }
+
     void OnOutput(std::string_view chunk, bool isStderr) {
         if (isStderr) {
             // Agent stderr is a diagnostic channel; never mix it into stdout and
             // never echo credentials (SanitizedLogger redacts).
             Log::warn("acp", "agent stderr: " + Sanitize(chunk.substr(0, 512)));
+            AppendStderr(chunk);
             return;
         }
         std::vector<std::string> lines;
@@ -219,9 +286,15 @@ struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
         if (message.method == "session/update") {
             // T2.4: kAcpMaxSessionUpdates bounds an unbounded stream; the first
             // overflow is surfaced as a protocol error, further chunks drop fast.
-            if (sessionUpdates.fetch_add(1) + 1 > limits::kAcpMaxSessionUpdates) {
+            // v1.4.2 (ACP-R11-02 / BR-99): a configured AcpSettings
+            // maxSessionUpdates (> 0) lowers the bound for this launch.
+            const std::size_t limit =
+                options.maxSessionUpdates > 0 ? options.maxSessionUpdates
+                                              : limits::kAcpMaxSessionUpdates;
+            if (sessionUpdates.fetch_add(1) + 1 > limit) {
                 if (!sessionUpdateLimitReported.exchange(true)) {
-                    AddProtocolError("session/update stream exceeded kAcpMaxSessionUpdates");
+                    AddProtocolError("session/update stream exceeded maxSessionUpdates (limit " +
+                                     std::to_string(limit) + ")");
                 }
                 return;
             }
@@ -614,7 +687,10 @@ struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
         const std::shared_ptr<Pending> waiting = RegisterPending(id);
         if (!SendFrame(encodeRequest(id, method, params))) {
             ForgetPending(id);
-            if (error != nullptr) *error = "agent stdin is not writable";
+            if (error != nullptr) {
+                *error = "agent stdin is not writable" +
+                         (running.load() ? std::string() : ExitDiagnostics());
+            }
             return false;
         }
         std::unique_lock<std::mutex> lock(waiting->mutex);
@@ -625,7 +701,12 @@ struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
         ForgetPending(id);
         if (!waiting->done || !waiting->response.has_value()) {
             if (signalled && !running.load()) {
-                if (error != nullptr) *error = "agent process exited before replying";
+                // v1.4.2 (ACP-R11-01 / SR-27): the generic pre-reply message is
+                // useless against an EPERM/permission failure; append the exit
+                // code and the sanitized stderr first cause.
+                if (error != nullptr) {
+                    *error = "agent process exited before replying" + ExitDiagnostics();
+                }
             } else if (!waiting->done) {
                 if (error != nullptr) *error = "timed out waiting for the agent reply";
             } else {
@@ -650,6 +731,12 @@ struct AcpClient::Impl : public std::enable_shared_from_this<AcpClient::Impl> {
     void OnExit(const ProcessResult& result) {
         running.store(false);
         ready.store(false);
+        {
+            // v1.4.2 (ACP-R11-01 / SR-27): retain the final exit code so the UI
+            // can report it even after onExit's transient status is replaced.
+            std::lock_guard<std::mutex> lock(exitMutex);
+            lastExitCode = static_cast<int>(result.exitCode);
+        }
         // T2.4: abnormal exits feed the crash circuit; a user cancel or a clean
         // exit (0) must not block the next launch.
         if (!result.cancelled && result.exitCode != 0) {
@@ -848,6 +935,19 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
     impl.initialized = false;
     impl.sessionId.clear();
     impl.capabilities = AcpCapabilities{};
+    {
+        std::lock_guard<std::mutex> lock(impl.stateMutex);
+        impl.agentInfoJson.clear();
+        impl.configOptionsJson.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl.stderrMutex);
+        impl.stderrTail.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl.exitMutex);
+        impl.lastExitCode.reset();
+    }
     impl.nextRequestId.store(1);
     impl.terminalCount.store(0);
     impl.sessionUpdates.store(0);
@@ -875,6 +975,26 @@ bool AcpClient::start(const AcpClientOptions& requestedOptions, std::string* err
     processOptions.requireJobObject = true;
     processOptions.memoryLimitMb = options.memoryLimitMb;
     processOptions.timeoutMs = 0;  // lifecycle is bounded per protocol request
+    // v1.4.2 (ACP-R11-01 / BR-94): per-profile environment overrides. The
+    // AcpProfileSettings policy is re-applied here (defence in depth): the pairs
+    // are applied *over* the inherited parent block, so the child keeps the
+    // normal system environment while a functional switch such as
+    // ELECTRON_RUN_AS_NODE=1 reaches an Electron-as-Node agent. Forbidden keys
+    // (PATH / SystemRoot / COMSPEC / PATHEXT / OS / USERPROFILE ...) are dropped
+    // again, never forwarded. No shell is involved (RED-05 unchanged).
+    if (!options.environment.empty()) {
+        std::vector<std::string> requested;
+        requested.reserve(options.environment.size());
+        for (const std::pair<std::string, std::string>& variable : options.environment) {
+            requested.push_back(variable.first + "=" + variable.second);
+        }
+        for (const std::string& entry : AcpProfileSettings::SanitizeEnv(requested)) {
+            const std::size_t equals = entry.find('=');
+            if (equals == std::string::npos) continue;
+            processOptions.environment.emplace_back(entry.substr(0, equals),
+                                                    entry.substr(equals + 1));
+        }
+    }
 
     // One transport thread: ProcessRunner delivers chunks in pipe order and a
     // single-worker pool serializes them even on the pre-T2.1 pump.
@@ -1019,9 +1139,22 @@ bool AcpClient::newSession(std::string* error) {
         return false;
     }
     std::string sessionId;
-    if (response.result.is_object() && response.result.contains("sessionId") &&
-        response.result["sessionId"].is_string()) {
-        sessionId = response.result["sessionId"].get<std::string>();
+    std::string agentInfoJson;
+    std::string configOptionsJson;
+    if (response.result.is_object()) {
+        if (response.result.contains("sessionId") && response.result["sessionId"].is_string()) {
+            sessionId = response.result["sessionId"].get<std::string>();
+        }
+        // v1.4.2 (ACP-R11-02 / BR-99): retain the model catalogue / agent
+        // identity instead of discarding the rest of the session/new result.
+        if (const auto it = response.result.find("agentInfo");
+            it != response.result.end() && !it->is_null()) {
+            agentInfoJson = it->dump();
+        }
+        if (const auto it = response.result.find("configOptions");
+            it != response.result.end() && !it->is_null()) {
+            configOptionsJson = it->dump();
+        }
     }
     if (sessionId.empty()) {
         if (error != nullptr) *error = "agent returned no sessionId from session/new";
@@ -1030,6 +1163,8 @@ bool AcpClient::newSession(std::string* error) {
     {
         std::lock_guard<std::mutex> lock(impl.stateMutex);
         impl.sessionId = std::move(sessionId);
+        impl.agentInfoJson = std::move(agentInfoJson);
+        impl.configOptionsJson = std::move(configOptionsJson);
     }
     impl.ready.store(true);
     return true;
@@ -1086,6 +1221,30 @@ std::vector<std::string> AcpClient::recentProtocolErrors() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lock(impl_->errorsMutex);
     return impl_->protocolErrors;
+}
+
+std::string AcpClient::recentStderr() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->stderrMutex);
+    return impl_->stderrTail;
+}
+
+std::optional<int> AcpClient::lastExitCode() const {
+    if (!impl_) return std::nullopt;
+    std::lock_guard<std::mutex> lock(impl_->exitMutex);
+    return impl_->lastExitCode;
+}
+
+std::string AcpClient::agentInfoJson() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    return impl_->agentInfoJson;
+}
+
+std::string AcpClient::configOptionsJson() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    return impl_->configOptionsJson;
 }
 
 std::size_t AcpClient::crashCount() const {

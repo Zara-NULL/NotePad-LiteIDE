@@ -2146,6 +2146,26 @@ void EditorViewport::compensateFoldsForChange(const DocumentChange& change) {
             editLine = static_cast<long long>(change.firstRestoredLine);
             first = editLine;
             last = static_cast<long long>(change.lastRestoredLine);
+            // T3.1 / EDIT-R11-01 / BR-100: a pure insertion (nothing removed,
+            // net line gain) erased NO old line. Treating the insert line as an
+            // erased line collapsed a fold anchored on it onto the new inserted
+            // line: undo/redo of "insert two lines at column 0 of the folded
+            // header" left the fold one line too high (the header line's fold
+            // started on the newly inserted line instead of the moved old one).
+            // An insertion at column 0 splits the old line, so every old line
+            // >= editLine shifts down by the full delta; a mid-line insertion
+            // keeps the edit line's number and only the lines below move.
+            if (change.removedLength == 0 && shift > 0) {
+                const Size offset =
+                    std::min<Size>(change.offset, document_->buffer().length());
+                if (document_->buffer().positionAt(offset).column == 0) {
+                    first = editLine;
+                    last = editLine - 1;  // nothing erased: [first,last] is empty
+                } else {
+                    first = editLine + 1;
+                    last = editLine;
+                }
+            }
             lastInserted = last + shift;
         } else {
             const std::string snapshot = document_->buffer().text();
@@ -3278,19 +3298,14 @@ bool EditorViewport::handleKeyDown(WPARAM wParam, LPARAM lParam) {
             // v1.2.0 T2.5: Tab advances through the remaining snippet tabstops
             // (${1:arg} -> ${2:arg} -> ... -> $0) before falling back to indent.
             if (snippet_.active && document_ != nullptr) {
-                bool haveLiveSlot = false;
-                for (const SnippetSlot& slot : snippet_.slots) {
-                    if (slot.end > slot.start) {
-                        haveLiveSlot = true;
-                        break;
-                    }
-                }
-                // v1.4.1 T4.1 (UI-R10-01 / BR-90): never jump into a degenerate
-                // [pos, pos) ghost slot; a session without a live placeholder is
-                // stale (e.g. the whole insertion was undone).
-                if (!haveLiveSlot) {
-                    endSnippetSession();
-                } else if (snippet_.next < snippet_.slots.size()) {
+                // T3.1 / EDIT-R11-01 / BR-100: an empty placeholder `[pos,pos)`
+                // is a legal tabstop. `foo($1, $2)$0` has no default text, so the
+                // v1.4.1 "no live slot => stale session" shortcut ended the
+                // session on the very first Tab instead of visiting $1/$2/$0.
+                // A session is stale only when the whole snippet insertion was
+                // undone (all slots collapsed AND the inserted block is gone);
+                // that case keeps being closed by endSnippetIfInsertionReverted().
+                if (snippet_.next < snippet_.slots.size()) {
                     const SnippetSlot& slot = snippet_.slots[snippet_.next];
                     Caret selection;
                     selection.anchor = document_->buffer().positionAt(

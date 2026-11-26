@@ -527,6 +527,25 @@ bool AcpServer::handleMessage(const Json& message, Json* response, std::string* 
         }
     }
 
+    // v1.4.2 (ACP-R11-02 / SR-28 / BR-99): protocol phase gate. Every capability
+    // method (session/new, session/prompt, fs/*, workspace/*, terminal/*) now
+    // requires a completed `initialize`; an unnegotiated caller is rejected with
+    // a JSON-RPC error instead of reaching the workspace tools.
+    if (method != "initialize" && method != "authenticate") {
+        bool initialized = false;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            initialized = impl_->initialized;
+        }
+        if (!initialized) {
+            if (response != nullptr) {
+                *response = MakeError(id, kInvalidRequest,
+                                      "initialize must complete before " + Sanitize(method));
+            }
+            return true;
+        }
+    }
+
     std::string handlerError;
     Json result;
     int errorCode = kInternalError;

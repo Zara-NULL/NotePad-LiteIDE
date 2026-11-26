@@ -111,7 +111,9 @@ TEST_CASE("ACP quick settings drop-down merges presets without duplicates",
     REQUIRE(choices.size() == 1);
     CHECK(choices[0].saved);
     CHECK(choices[0].name == "Claude");
-    CHECK(choices[0].trustLevel == "L2");
+    // v1.4.2 (BR-95): a saved program is classified for real; without a trust
+    // policy the badge is the conservative "L3" fallback (never a fake "L2").
+    CHECK(choices[0].trustLevel == "L3");
     CHECK(choices[0].argumentsText == "--acp");
 }
 
