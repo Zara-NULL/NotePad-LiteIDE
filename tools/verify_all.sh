@@ -179,7 +179,7 @@ if [ -f "$DEBUG_EXE" ]; then
         # NOTE: $* (unquoted split) is intentional - callers pass one string such
         # as "--open-settings --smoke 4000" that must reach the app as separate
         # tokens, otherwise --smoke is never parsed and the window never exits.
-        NPIDE_RENDERER=hwnd timeout 30 "$DEBUG_EXE" $* >/dev/null 2>&1
+        timeout 30 "$DEBUG_EXE" $* >/dev/null 2>&1
         local rc=$?
         log "smoke[$*]=$rc"
         if [ $rc -ne 0 ]; then FAILED=1; fi

@@ -25,7 +25,13 @@ std::string Absolute(std::string_view path);
 fs::path AbsolutePath(const fs::path& path);
 
 // Canonical form that follows symlinks/junctions (GetFinalPathNameByHandleW).
-// Falls back to Absolute() when the path does not exist.
+// v1.4.5 (LIVE-R14-01 / SR-36 / RAC-108): a path that does not exist yet is
+// resolved from its LONGEST EXISTING ancestor - the real physical prefix is
+// obtained with GetFinalPathNameByHandleW and the missing tail is appended
+// lexically, so a junction inside the existing prefix is followed before the
+// tail is added. FAIL-CLOSED: returns an empty string when not even the volume
+// root can be resolved. Callers making a security decision must treat the empty
+// result as "not resolvable" and must never fall back to the lexical form.
 std::string CanonicalExisting(std::string_view path);
 fs::path CanonicalExistingPath(const fs::path& path);
 

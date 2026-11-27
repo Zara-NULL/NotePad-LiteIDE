@@ -47,7 +47,9 @@ enum Action : int {
     ActionOverlayScrollbars = 403,
     ActionBuildDebug = 500,
     ActionBuildRelease = 501,
-    ActionMica = 502,
+    // v1.4.5 (UX-DROP-MICA-01 / BR-111): 502 (the experimental translucent
+    // theme switch) was retired; the id stays unused so later actions keep
+    // their established numeric values.
     // v1.4.0 (BR-74 / T3.2): dynamic preset pills + "manage presets" button.
     ActionPresetBase = 600,  // + active-preset list index
     ActionManagePresets = 700,
@@ -153,7 +155,8 @@ void SettingsTab::setFilterText(std::string_view text) {
 bool SettingsTab::rowVisible(std::wstring_view label) const {
     if (filter_.empty()) return true;
     // v1.1.2 FUNC-R6-09: case-insensitive substring match so user input like
-    // "mica", "lsp", "debug", "dark" finds "Mica"/"LSP"/"Debug"/"Dark".
+    // "lsp", "debug", "dark" finds "LSP"/"Debug"/"Dark" (CJK labels match
+    // literally, e.g. "滚动条").
     const auto toLower = [](wchar_t ch) {
         return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
     };
@@ -455,11 +458,6 @@ void SettingsTab::activate(int action) {
         if (delegate_.onBuildPresetChanged) delegate_.onBuildPresetChanged(false);
         return;
     }
-    if (action == ActionMica) {
-        settings_.experimentalMica = !settings_.experimentalMica;
-        notifyChanged();
-        return;
-    }
     if (action >= ActionSwitchBase) {
         switch (action - ActionSwitchBase) {
             case FieldWordWrap: settings_.editor.wordWrap = !settings_.editor.wordWrap; break;
@@ -597,41 +595,24 @@ void SettingsTab::drawAppearance(D2DContext& context, const RectF& content) {
         const int gridRows = static_cast<int>((visibleThemes.size() + 1) / 2);
         cursor.advance(static_cast<float>(gridRows) * (kThemeCardHeight + 12.0f) + 16.0f);
     }
-    // "渲染与表面" section: hidden entirely when the filter excludes both rows.
-    const wchar_t* micaLabel = L"实验性 Mica 透明合成（重启后生效）";
+    // "渲染与表面" section: hidden entirely when the filter excludes the row.
     const wchar_t* overlayLabel = L"编辑器使用叠加细滚动条";
-    const bool micaVisible = rowVisible(micaLabel);
-    const bool overlayVisible = rowVisible(overlayLabel);
-    if (micaVisible || overlayVisible) {
+    if (rowVisible(overlayLabel)) {
         const RectF surfaceHeader = cursor.row(content, 24.0f);
         kit_.drawSectionHeader(context, surfaceHeader, L"渲染与表面");
         recordContentRow(surfaceHeader);
         cursor.advance(30.0f);
-        if (micaVisible) {
-            const RectF rowRect = cursor.row(content, kRowHeight);
-            context.drawText(micaLabel, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
-                                             kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), settings_.experimentalMica,
-                            hoverAction_ == ActionMica, focusAction_ == ActionMica);
-            addContentHit(rowRect, ActionMica);
-            cursor.advance(kRowHeight);
-        }
-        if (overlayVisible) {
-            const RectF rowRect = cursor.row(content, kRowHeight);
-            context.drawText(overlayLabel, fonts_->uiSmall(),
-                             RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
-                                             kRowHeight),
-                             theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
-            kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect),
-                            settings_.overlayScrollbars, hoverAction_ == ActionOverlayScrollbars,
-                            focusAction_ == ActionOverlayScrollbars);
-            addContentHit(rowRect, ActionOverlayScrollbars);
-            cursor.advance(kRowHeight);
-        }
+        const RectF rowRect = cursor.row(content, kRowHeight);
+        context.drawText(overlayLabel, fonts_->uiSmall(),
+                         RectF::FromXYWH(content.left, cursor.y, content.width() - 80.0f,
+                                         kRowHeight),
+                         theme.panelForeground, DWRITE_TEXT_ALIGNMENT_LEADING,
+                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        kit_.drawSwitch(context, UiWidgetKit::switchBox(rowRect), settings_.overlayScrollbars,
+                        hoverAction_ == ActionOverlayScrollbars,
+                        focusAction_ == ActionOverlayScrollbars);
+        addContentHit(rowRect, ActionOverlayScrollbars);
+        cursor.advance(kRowHeight);
     }
 }
 

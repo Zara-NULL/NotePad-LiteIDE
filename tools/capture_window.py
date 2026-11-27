@@ -249,8 +249,9 @@ def main():
     parser.add_argument("--env", action="append", default=[],
                         help="extra environment variables KEY=VALUE (repeatable)")
     parser.add_argument("--no-hwnd-renderer", action="store_true",
-                        help="do not force NPIDE_RENDERER=hwnd (DirectComposition content "
-                             "usually cannot be captured via PrintWindow)")
+                        help="accepted for backward compatibility; since v1.4.5 the "
+                             "DirectComposition/Mica backend no longer exists and the "
+                             "HwndRenderTarget backend is always used")
     parser.add_argument("--popup-class", default="",
                         help="also capture a same-process popup window whose class name "
                              "contains this substring (e.g. ThemedPopupMenu); saved next to "
@@ -288,11 +289,10 @@ def main():
     command.extend(args.extra)
 
     environment = os.environ.copy()
-    # PrintWindow cannot read a DirectComposition swap chain reliably, so the
-    # visual-regression harness forces the HWND render target fallback unless
-    # the caller explicitly wants the production (Mica) renderer.
-    if not args.no_hwnd_renderer:
-        environment["NPIDE_RENDERER"] = "hwnd"
+    # v1.4.5: the DirectComposition/Mica backend was removed, so the product is
+    # always on HwndRenderTarget and there is no renderer switch to force. The
+    # legacy flag is kept as a no-op for existing capture scripts.
+    _ = args.no_hwnd_renderer
     for entry in args.env:
         key, _, value = entry.partition("=")
         environment[key] = value

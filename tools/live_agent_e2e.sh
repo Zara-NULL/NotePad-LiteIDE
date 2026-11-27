@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# v1.4.4 (十三次审查 / SR-33/34/35, BR-108/109/110, RAC-100..105): packaged
+# v1.4.5 (十四次审查 / SR-36/37/38, BR-111..113, RAC-106..111): packaged
 # live-agent end-to-end gate.
 #
 # Launches the *packaged* standalone NotePadLiteIDE.exe in --portable mode with a
 # throw-away userdata/workspace, then drives the EXT-AGENT-01 live-agent Named
-# Pipe interface with the scripted client across every v1.4.4 contract:
+# Pipe interface with the scripted client across every v1.4.5 contract:
 #   Phase A untrusted workspace  -> every document op returns -32000
 #   Phase B trusted workspace    -> create files (incl. new subdirs), fs/write
 #                                   overwrite, column-exact edits, revision
@@ -40,7 +40,9 @@ if [ -z "$CLIENT" ]; then CLIENT="build/release/tests/Release/npide_mock_live_ag
 [ -f "$CLIENT" ] || { echo "FATAL: mock client not found: $CLIENT" >&2; exit 2; }
 
 BASE="_logs/live-e2e-v144"
-LOG="docs/evidence/v144-live-agent-e2e.log"
+# v1.4.5 (CLEAN-R14-01): version-derived evidence log so a new release never
+# overwrites the previous release's E2E evidence.
+LOG="docs/evidence/v${VERSION/./}-live-agent-e2e.log"
 rm -rf "$BASE"
 mkdir -p "$BASE/app/userdata/run" "$BASE/ws/src" "$BASE/ws/agent-probe" "$BASE/ws-untrusted" "$(dirname "$LOG")"
 cp "$EXE" "$BASE/app/NotePadLiteIDE.exe"
@@ -151,7 +153,7 @@ EOF
 printf 'untrusted workspace\n' > "$BASE/ws-untrusted/readme.md"
 TRUSTED_ROOT="$(canonical_root "$BASE/ws")"
 
-section "v1.4.4 packaged live-agent E2E (exe=$EXE)"
+section "v1.4.5 packaged live-agent E2E (exe=$EXE)"
 log "version=$(/usr/bin/env bash -c "\"$BASE/app/NotePadLiteIDE.exe\" --print-version 2>&1 | head -1" 2>/dev/null || true)"
 log "trustedRoot=$TRUSTED_ROOT"
 
@@ -243,7 +245,25 @@ else
 fi
 
 section "B11: packaged exe network DLL imports (RED-11)"
-DUMPBIN="$(find /d/VS2026 "/c/Program Files/Microsoft Visual Studio" -name dumpbin.exe -path '*Hostx64/x64*' 2>/dev/null | head -1)"
+# v1.4.5 (CLEAN-R14-01 / SR-37 / RAC-111): never hard-code a personal VS path.
+# Ask vswhere for the installed MSVC dumpbin, then fall back to the standard
+# Program Files locations only.
+find_dumpbin() {
+    local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    if [ -x "$vswhere" ]; then
+        local found
+        found="$("$vswhere" -latest -products '*' \
+            -find 'VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe' 2>/dev/null | head -1)"
+        if [ -n "$found" ]; then echo "$found"; return; fi
+    fi
+    for base in "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio"; do
+        if [ -d "$base" ]; then
+            found="$(find "$base" -name dumpbin.exe -path '*Hostx64/x64*' 2>/dev/null | head -1)"
+            if [ -n "$found" ]; then echo "$found"; return; fi
+        fi
+    done
+}
+DUMPBIN="$(find_dumpbin)"
 if [ -n "$DUMPBIN" ]; then
     hits="$("$DUMPBIN" -imports "$BASE/app/NotePadLiteIDE.exe" 2>/dev/null | grep -ciE 'WS2_32|WSOCK32|WININET|WINHTTP|URLMON')"
     log "network_dll_hits=$hits"
@@ -253,6 +273,6 @@ else
 fi
 
 section "Summary"
-if [ "$failures" -eq 0 ]; then log "V1.4.4 LIVE-AGENT E2E: ALL PASS"; exit 0; fi
-log "V1.4.4 LIVE-AGENT E2E: $failures FAILURE(S)"
+if [ "$failures" -eq 0 ]; then log "V1.4.5 LIVE-AGENT E2E: ALL PASS"; exit 0; fi
+log "V1.4.5 LIVE-AGENT E2E: $failures FAILURE(S)"
 exit 1

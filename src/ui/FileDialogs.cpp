@@ -220,7 +220,7 @@ void ShowAboutCard(HWND owner, std::string_view version) {
     spec.lines = {
         {std::string("NotePad-LiteIDE ") + std::string(version), ModalLineStyle::Heading},
         {"轻量化集成开发环境 / Lightweight native IDE", ModalLineStyle::Normal},
-        {"C++20 · Win32 · Direct2D/DirectWrite · DWM Mica", ModalLineStyle::Mono},
+        {"C++20 · Win32 · Direct2D/DirectWrite", ModalLineStyle::Mono},
         {"独立洁净室实现，与 Microsoft 无关，MIT License。", ModalLineStyle::Normal},
         {"第三方组件：tree-sitter (MIT)、nlohmann/json (MIT)、PCRE2 (BSD-3)、Catch2 (BSL-1.0)",
          ModalLineStyle::Muted},

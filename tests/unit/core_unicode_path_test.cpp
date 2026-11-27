@@ -199,3 +199,28 @@ TEST_CASE("SessionManager drafts and session state use Unicode paths",
     std::error_code removeError;
     std::filesystem::remove_all(root, removeError);
 }
+
+// v1.4.5 (T1.1 / LIVE-R14-01 / RAC-108): the longest-existing-ancestor
+// backtracking must preserve the UTF-8 encoding of Chinese path components while
+// appending a not-yet-existing tail to the real physical ancestor.
+TEST_CASE("CanonicalExisting appends a missing tail to a Chinese ancestor",
+          "[core][path][canonical][unicode]") {
+    const std::filesystem::path root = MakeScratch();
+    REQUIRE_FALSE(root.empty());
+    std::error_code error;
+    const std::filesystem::path chineseDir =
+        root / Utf8ToWide("受信工作区/子目录/深层");
+    std::filesystem::create_directories(chineseDir, error);
+    REQUIRE_FALSE(error);
+
+    const std::filesystem::path missing = chineseDir / Utf8ToWide("新建文件.txt");
+    const std::string canonical = path::CanonicalExisting(npide::path::PathToUtf8(missing));
+    REQUIRE_FALSE(canonical.empty());
+    CHECK(path::IsSamePath(canonical, npide::path::PathToUtf8(missing)));
+    CHECK(canonical.find("\xE5\x8F\x97\xE4\xBF\xA1\xE5\xB7\xA5\xE4\xBD\x9C\xE5\x8C\xBA") !=
+          std::string::npos);  // 受信工作区 survives round-trip
+    CHECK(canonical.find("\xE6\x96\xB0\xE5\xBB\xBA\xE6\x96\x87\xE4\xBB\xB6.txt") !=
+          std::string::npos);  // 新建文件.txt
+
+    std::filesystem::remove_all(root, error);
+}

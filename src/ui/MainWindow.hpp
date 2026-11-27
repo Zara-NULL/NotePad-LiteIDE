@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Main application window: custom Mica chrome + tab strip + menu bar +
+// Main application window: custom opaque chrome + tab strip + menu bar +
 // breadcrumb + editor viewport + file tree + build panel + status bar, and the
 // command/keyboard router that glues the UI to the editor / intelligence /
 // toolchain services.
@@ -92,12 +92,6 @@ public:
     // false => route to the app command router (Alt+Up/Down/Z, F10, ...)
     static bool RouteSystemKeyForTest(UINT virtualKey, bool altDown);
 
-    // FUNC-R5-03: composition decision helper (public for unit tests).
-    // NPIDE_RENDERER override wins; otherwise the experimental Mica setting is
-    // the product default (v1.1.1).
-    static bool ShouldRequestComposition(bool experimentalMica,
-                                         const wchar_t* rendererEnvOverride);
-
     // v1.3.0 (BR-59/UX-R8-03): opens the interactive keyboard-shortcut map.
     // Public because the Help menu handler lives in MainWindowCommands.cpp; the
     // body is implemented in MainWindowShortcutWiring.cpp.
@@ -140,18 +134,59 @@ public:
                                             std::uint64_t nowTick) {
         return !AgentStatusHintActive(agentHintExpiresAtTick, nowTick);
     }
-    // Upper bound of tasks waiting for the UI thread. At/above the cap the task is
-    // never dropped: the producer executes it synchronously outside the queue lock
-    // instead of evicting the oldest task (v1.4.3 LIVE-R13-12 defect).
-    static constexpr std::size_t kMaxPendingUiTasks = 4096;
-    static bool ShouldInlineUiTask(std::size_t pendingSize) {
-        return pendingSize >= kMaxPendingUiTasks;
-    }
+    // ---- v1.4.5 (LIVE-R14-02 / SR-36 / RAC-109): UI task queue policy --------
+    // The v1.4.4 policy ran the producer's callback INLINE on the calling worker
+    // thread once the pending queue reached 4096 ("never evict"), which executed
+    // tabs_/PieceTable/D2DContext/HWND code off the UI thread (data race / UB).
+    // The v1.4.5 policy is strict:
+    //   * a callback is executed on the calling thread ONLY when that thread is
+    //     uiThreadId_ (recorded in the constructor = the UI thread);
+    //   * every other submission is appended to the unbounded critical queue
+    //     under taskMutex_ and posted to the window - NEVER dropped, NEVER evicted,
+    //     NEVER run on the producer thread;
+    //   * ordinary status-refresh traffic (e.g. LSP status changes, external-change
+    //     polling) has a dedicated coalescable channel: once its soft limit is hit
+    //     the newest submission replaces the older pending one, so noisy producers
+    //     cannot grow memory without bound. Critical tasks (live-agent JSON-RPC
+    //     host tasks, build results, ...) must never use the coalescable channel.
+    static constexpr std::size_t kCoalescableQueueSoftLimit = 4096;
     // Test-only hooks: exercise the production paths above without an HWND. The
     // UI task queue must not silently lose tasks, and updateStatusBar() must not
     // clear the live-agent hint.
     std::size_t UiTaskQueueSelfTest(std::size_t count);
     bool AgentHintSurvivesStatusUpdateForTest(const std::string& message);
+    // v1.4.5 (T1.2 / RAC-109): HWND-free queue hooks. Worker threads inject with
+    // QueueUiTaskForTest()/QueueUiTaskCoalescableForTest(); the test's main thread
+    // (the recorded uiThreadId_) drains with FlushUiTasksForTest().
+    DWORD UiThreadIdForTest() const { return uiThreadId_; }
+    void QueueUiTaskForTest(std::function<void()> task);
+    void QueueUiTaskCoalescableForTest(std::function<void()> task);
+    void FlushUiTasksForTest() { flushUiTasks(); }
+    std::size_t PendingUiTaskCountForTest();
+    // v1.4.5 (T2.1 / BR-112 / RAC-110): HWND-free document/focus/bridge hooks.
+    // focusEditor() is the single counted ::SetFocus(hwnd_) entry point so a test
+    // can prove that the quiet live-bridge path never steals focus.
+    bool NewDocumentForTest(const std::string& initialText = {});
+    bool CloseLastTabForTest();         // GUI default: focusWindow = true
+    bool CloseLastTabQuietlyForTest();  // live-bridge path: focusWindow = false
+    std::size_t TabCountForTest() const { return tabs_.size(); }
+    int ActiveTabIndexForTest() const { return activeTab_; }
+    bool TabModifiedForTest(int index) const;
+    bool IsPathOpenForTest(const std::string& utf8Path) const;
+    std::uint64_t FocusCallCountForTest() const { return focusCallCount_; }
+    void ResetFocusCallCountForTest() { focusCallCount_ = 0; }
+    void SetWorkspaceRootForTest(const std::string& utf8Root);
+    std::string WorkspaceRootForTest() const;
+    // RAC-110-②: drives the production scanProjectForFile() so the bridge-rebind
+    // decision is observed without a real project window.
+    void ScanProjectForFileForTest(const std::string& utf8File);
+    // Suppresses the real Named Pipe/worker start while still exercising the
+    // production decision + call path (used to observe the auto-rebind headless).
+    void SetBridgeStartSuppressedForTest(bool suppressed) {
+        bridgeStartSuppressedForTest_ = suppressed;
+    }
+    std::uint64_t BridgeRestartCountForTest() const { return bridgeRestartCount_; }
+    void ResetBridgeRestartCountForTest() { bridgeRestartCount_ = 0; }
 
 private:
     struct TabState {
@@ -236,10 +271,18 @@ private:
     void onImeEndComposition();
     void onQueuedTasks();
     void queueUiTask(std::function<void()> task);
+    // v1.4.5 (T1.2 / SR-36): only ordinary status-refresh producers may use this
+    // channel; it coalesces (newest wins) instead of growing the critical queue.
+    void queueUiTaskCoalescable(std::function<void()> task);
     void flushUiTasks();
 
     // ---- document / tab management ---------------------------------------
-    void newDocument(const std::string& initialText = {});
+    // v1.4.5 (T2.1 / BR-112): focusWindow=false lets background/live-bridge
+    // callers rebuild the editor without stealing the foreground focus.
+    void newDocument(const std::string& initialText = {}, bool focusWindow = true);
+    // The only ::SetFocus(hwnd_) entry point for the document/tab paths; counted
+    // so tests can prove the quiet close path never focuses the window.
+    void focusEditor();
     // Origin of an open request: only command-line paths may show the CLI
     // quoting hint; GUI sources must receive Win32-actionable advice instead
     // (FUNC-R4-01 / BR-15).
@@ -260,7 +303,7 @@ private:
     void activateTab(int index);
     // Returns true when the tab was actually closed (false when the user
     // cancelled a save prompt or saving failed).
-    bool closeTab(int index, bool force);
+    bool closeTab(int index, bool force, bool focusWindow = true);
     void closeActiveTab();
     void saveActive();
     void saveActiveAs();
@@ -639,6 +682,15 @@ private:
     // Async UI task queue (build callbacks / probe / LSP callbacks land here).
     std::mutex taskMutex_;
     std::vector<std::function<void()>> pendingTasks_;
+    // v1.4.5 (T1.2 / SR-36): single-slot low-priority coalescable channel; the
+    // newest status-refresh callback replaces the still-pending one.
+    std::function<void()> coalescableTask_;
+    // Thread that owns every UI callback (recorded in the constructor).
+    DWORD uiThreadId_ = 0;
+    // v1.4.5 (T2.1 / RAC-110) observability for the HWND-free UI regression tests.
+    std::uint64_t focusCallCount_ = 0;
+    std::uint64_t bridgeRestartCount_ = 0;
+    bool bridgeStartSuppressedForTest_ = false;
     std::mutex buildEventMutex_;
     std::vector<BuildEvent> buildEvents_;
 

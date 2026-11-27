@@ -45,13 +45,12 @@ RectF ContentRect(const RectF& area) {
         (std::max)(80.0f, area.height() - kHeaderHeight - kPadding * 2.0f));
 }
 
-// Appearance page: section(34) -> theme card grid -> surface header(30) -> Mica
-// row(44) -> overlay-scrollbar row(44).
-float AppearanceRowTop(const RectF& content, std::size_t themeCount, int rowIndex) {
+// Appearance page: section(34) -> theme card grid -> surface header(30) ->
+// overlay-scrollbar row(44). v1.4.5 (UX-DROP-MICA-01) retired the experimental
+// translucent-theme switch, so the overlay row is the only surface row left.
+float OverlayRowTop(const RectF& content, std::size_t themeCount) {
     const float cardRows = static_cast<float>((themeCount + 1) / 2);
-    const float micaTop =
-        content.top + 34.0f + cardRows * (kThemeCardHeight + 12.0f) + 16.0f + 30.0f;
-    return micaTop + static_cast<float>(rowIndex) * kRowHeight;
+    return content.top + 34.0f + cardRows * (kThemeCardHeight + 12.0f) + 16.0f + 30.0f;
 }
 
 // Editor page: section(34) -> font size slider row -> font family row ->
@@ -84,7 +83,6 @@ public:
         // hit regions regardless and every draw helper is null-safe.
         (void)context_.initialize(owner_.hwnd(), nullptr);
         npide::AppSettings settings;
-        settings.experimentalMica = false;
         settings.overlayScrollbars = false;
         settings.editor.tabSize = 4;
         settings.editor.fontSize = 12.0f;
@@ -151,29 +149,19 @@ TEST_CASE("SettingsTab switches toggle real settings and notify the delegate",
     const std::size_t themeCount = fixture.themeCount();
     REQUIRE(themeCount >= 1);
 
-    // ---- experimental Mica switch -------------------------------------
-    const RectF micaRow =
-        RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 0), content.width(),
-                        kRowHeight);
-    const RectF micaSwitch = UiWidgetKit::switchBox(micaRow);
-    const bool micaBefore = fixture.tab().settingsForTest().experimentalMica;
-    CHECK(ClickAt(fixture.tab(), CenterOf(micaSwitch)));
-    CHECK(fixture.tab().settingsForTest().experimentalMica != micaBefore);
-    CHECK(changeNotifications >= 1);
-    CHECK(lastNotified.experimentalMica == fixture.tab().settingsForTest().experimentalMica);
-    // Clicking again flips it back.
-    CHECK(ClickAt(fixture.tab(), CenterOf(micaSwitch)));
-    CHECK(fixture.tab().settingsForTest().experimentalMica == micaBefore);
-
-    // ---- overlay scrollbar switch (next row) --------------------------
-    fixture.tab().paint(fixture.context(), area);
+    // ---- overlay-scrollbar switch (the only remaining surface row) ------
     const RectF overlayRow =
-        RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 1), content.width(),
+        RectF::FromXYWH(content.left, OverlayRowTop(content, themeCount), content.width(),
                         kRowHeight);
     const RectF overlaySwitch = UiWidgetKit::switchBox(overlayRow);
     const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
     CHECK(ClickAt(fixture.tab(), CenterOf(overlaySwitch)));
     CHECK(fixture.tab().settingsForTest().overlayScrollbars != overlayBefore);
+    CHECK(changeNotifications >= 1);
+    CHECK(lastNotified.overlayScrollbars == fixture.tab().settingsForTest().overlayScrollbars);
+    // Clicking again flips it back.
+    CHECK(ClickAt(fixture.tab(), CenterOf(overlaySwitch)));
+    CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
 }
 
 TEST_CASE("SettingsTab Tab-size stepper responds and clamps to 1..16",
@@ -230,38 +218,26 @@ TEST_CASE("SettingsTab filtered rows keep accurate hit positions",
     fixture.tab().paint(fixture.context(), area);
     const RectF content = ContentRect(area);
     const std::size_t themeCount = fixture.themeCount();
-    const RectF micaRow =
-        RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 0), content.width(),
-                        kRowHeight);
-    const RectF micaSwitch = UiWidgetKit::switchBox(micaRow);
+    const RectF overlayRow = RectF::FromXYWH(content.left, OverlayRowTop(content, themeCount),
+                                             content.width(), kRowHeight);
 
-    // v1.1.2 FUNC-R6-09: filtering is COMPACT. No theme card matches "Mica",
-    // so the theme section/grid collapses and the Mica row moves directly under
-    // the "渲染与表面" header (content.top + 30 DIP).
-    fixture.tab().setFilterText("Mica");
+    // v1.1.2 FUNC-R6-09: filtering is COMPACT. No theme card matches "滚动条",
+    // so the theme section/grid collapses and the overlay-scrollbar row moves
+    // directly under the "渲染与表面" header (content.top + 30 DIP).
+    fixture.tab().setFilterText("滚动条");
     fixture.tab().paint(fixture.context(), area);
-    const RectF compactMicaRow = RectF::FromXYWH(content.left, content.top + 30.0f,
-                                                 content.width(), kRowHeight);
-    const bool before = fixture.tab().settingsForTest().experimentalMica;
-    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactMicaRow))));
-    CHECK(fixture.tab().settingsForTest().experimentalMica != before);
-
-    // The overlay-scrollbar row is filtered out and occupies no slot: clicking
-    // where it would sit (right below the Mica row) must not toggle anything.
-    const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
-    const RectF compactOverlayRow = RectF::FromXYWH(content.left, content.top + 30.0f + kRowHeight,
+    const RectF compactOverlayRow = RectF::FromXYWH(content.left, content.top + 30.0f,
                                                     content.width(), kRowHeight);
-    (void)ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactOverlayRow)));
-    CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
-    const RectF overlayRow =
-        RectF::FromXYWH(content.left, AppearanceRowTop(content, themeCount, 1), content.width(),
-                        kRowHeight);
+    const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
+    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactOverlayRow))));
+    CHECK(fixture.tab().settingsForTest().overlayScrollbars != overlayBefore);
 
-    // Clearing the filter restores both rows.
+    // Clearing the filter restores the unfiltered layout slot: clicking the row
+    // at its original position flips the switch back.
     fixture.tab().setFilterText("");
     fixture.tab().paint(fixture.context(), area);
     CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(overlayRow))));
-    CHECK(fixture.tab().settingsForTest().overlayScrollbars != overlayBefore);
+    CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
 }
 
 TEST_CASE("SettingsTab top bar, filter typing and font slider drag respond",
@@ -289,33 +265,31 @@ TEST_CASE("SettingsTab top bar, filter typing and font slider drag respond",
     CHECK(ClickAt(fixture.tab(), CenterOf(openConfig)));
     CHECK(openConfigClicks == 1);
 
-    // ---- real filter typing: click the real filter hit rect, type "Mica" --
+    // ---- real filter typing: click the real filter hit rect, type "滚动条" --
     RectF filterRect{};
     REQUIRE(fixture.tab().hitRectForTest(1 /*ActionFilter*/, &filterRect));
     CHECK_FALSE(filterRect.empty());
     CHECK(ClickAt(fixture.tab(), CenterOf(filterRect)));
-    CHECK(fixture.tab().onChar(L'M'));
-    CHECK(fixture.tab().onChar(L'i'));
-    CHECK(fixture.tab().onChar(L'c'));
-    CHECK(fixture.tab().onChar(L'a'));
+    CHECK(fixture.tab().onChar(L'滚'));
+    CHECK(fixture.tab().onChar(L'动'));
+    CHECK(fixture.tab().onChar(L'条'));
     // Backspace is routed through onKeyDown(VK_BACK) and re-filters live.
     CHECK(fixture.tab().onKeyDown(VK_BACK));
-    CHECK(fixture.tab().onChar(L'a'));
+    CHECK(fixture.tab().onChar(L'条'));
     fixture.tab().paint(fixture.context(), area);
 
     // v1.1.2 compact filtering: hidden rows no longer keep a layout slot, so
-    // take the real Mica hit rect instead of assuming a y offset. The filtered
-    // overlay row has no hit at all - proof that filtering is compact.
-    RectF compactMicaRow{};
-    REQUIRE(fixture.tab().hitRectForTest(502 /*ActionMica*/, &compactMicaRow));
-    CHECK_FALSE(compactMicaRow.empty());
-    const bool micaBefore = fixture.tab().settingsForTest().experimentalMica;
-    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactMicaRow))));
-    CHECK(fixture.tab().settingsForTest().experimentalMica != micaBefore);
+    // take the real overlay-scrollbar hit rect instead of assuming a y offset.
+    RectF compactOverlayRow{};
+    REQUIRE(fixture.tab().hitRectForTest(403 /*ActionOverlayScrollbars*/, &compactOverlayRow));
+    CHECK_FALSE(compactOverlayRow.empty());
     const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
-    RectF filteredOverlay{};
-    CHECK_FALSE(fixture.tab().hitRectForTest(403 /*ActionOverlayScrollbars*/, &filteredOverlay));
-    CHECK(fixture.tab().settingsForTest().overlayScrollbars == overlayBefore);
+    CHECK(ClickAt(fixture.tab(), CenterOf(UiWidgetKit::switchBox(compactOverlayRow))));
+    CHECK(fixture.tab().settingsForTest().overlayScrollbars != overlayBefore);
+    // v1.4.5 (UX-DROP-MICA-01): the retired experimental-translucency switch
+    // (action id 502) must not be recorded as a hit region any more.
+    RectF retiredMicaRow{};
+    CHECK_FALSE(fixture.tab().hitRectForTest(502, &retiredMicaRow));
 
     // ---- font-size slider: press + drag right updates the setting --------
     fixture.tab().setFilterText("");

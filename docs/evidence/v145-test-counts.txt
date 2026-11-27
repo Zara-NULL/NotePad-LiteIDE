@@ -1,0 +1,10 @@
+npide_test_acp: All tests passed (1827 assertions in 94 test cases)
+npide_test_core: All tests passed (967768 assertions in 132 test cases)
+npide_test_editor: All tests passed (568 assertions in 40 test cases)
+npide_test_intel: test cases:  167 |  166 passed | 1 skipped
+npide_test_security: All tests passed (673 assertions in 46 test cases)
+npide_test_tables: All tests passed (190 assertions in 2 test cases)
+npide_test_tables_concurrency: All tests passed (59 assertions in 2 test cases)
+npide_test_toolchain: All tests passed (840 assertions in 60 test cases)
+npide_test_ui: All tests passed (8310 assertions in 209 test cases)
+npide_fuzz_smoke: All tests passed (727934 assertions in 6 test cases)

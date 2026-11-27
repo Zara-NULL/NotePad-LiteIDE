@@ -33,8 +33,11 @@ std::string CanonicalRoot(const std::filesystem::path& workspaceRoot) {
     const std::string rootUtf8 = path::PathToUtf8(workspaceRoot);
     if (rootUtf8.empty()) return {};
     const std::string absolute = path::Absolute(rootUtf8);
-    const std::string canonical = path::CanonicalExisting(absolute);
-    return canonical.empty() ? absolute : canonical;
+    // v1.4.5 (T1.1 / SR-36): FAIL-CLOSED. A root that cannot be canonicalised is
+    // unavailable - the old lexical Absolute() fallback let a broken/junction
+    // root silently define a different sandbox boundary than the one that was
+    // trusted. An empty result rejects every ResolveWorkspacePath() request.
+    return path::CanonicalExisting(absolute);
 }
 
 // v1.4.1 (ACP-R10-03 / T2.4 / RAC-76): a build output directory *inside* the
@@ -118,19 +121,27 @@ bool ResolveWorkspacePath(const std::filesystem::path& workspaceRoot,
     }
     // Junction/symlink escape: canonicalize the longest existing prefix so a
     // link inside the workspace cannot resolve outside of it.
+    // v1.4.5 (LIVE-R14-01 / SR-36 / RAC-108): FAIL-CLOSED. The old code silently
+    // accepted an empty canonical result and returned the *lexical* path, so a
+    // junction inside the workspace (workspace\link_out\new\evil.txt) passed both
+    // IsUnder() checks and the later create_directories()/atomic write escaped
+    // the sandbox. An unresolvable target is now a rejection, and `resolved`
+    // carries the real physical (canonical) path that callers must write to.
     const std::string canonical = path::CanonicalExisting(lexical);
-    if (!canonical.empty()) {
-        if (!path::IsUnder(canonical, rootCanonical)) {
-            if (error != nullptr) *error = "path resolves outside the workspace root";
-            return false;
-        }
-        if (ContainsBlacklistedComponent(canonical, rootCanonical)) {
-            if (error != nullptr) *error = "path resolves into a sensitive directory";
-            return false;
-        }
+    if (canonical.empty()) {
+        if (error != nullptr) *error = "path cannot be resolved inside the workspace root";
+        return false;
+    }
+    if (!path::IsUnder(canonical, rootCanonical)) {
+        if (error != nullptr) *error = "path resolves outside the workspace root";
+        return false;
+    }
+    if (ContainsBlacklistedComponent(canonical, rootCanonical)) {
+        if (error != nullptr) *error = "path resolves into a sensitive directory";
+        return false;
     }
     if (resolved != nullptr) {
-        *resolved = std::filesystem::path(npide::path::PathFromUtf8(lexical));
+        *resolved = std::filesystem::path(npide::path::PathFromUtf8(canonical));
     }
     return true;
 }
@@ -141,8 +152,133 @@ bool IsInsideWorkspace(const std::filesystem::path& workspaceRoot,
     if (rootCanonical.empty()) return false;
     const std::string absolute = path::Absolute(path::PathToUtf8(pathValue));
     if (!path::IsUnder(absolute, rootCanonical)) return false;
+    // v1.4.5 (T1.1 / SR-36): an unresolvable path is never "inside".
     const std::string canonical = path::CanonicalExisting(absolute);
-    if (!canonical.empty() && !path::IsUnder(canonical, rootCanonical)) return false;
+    if (canonical.empty() || !path::IsUnder(canonical, rootCanonical)) return false;
+    return true;
+}
+
+bool CreateWorkspaceParentDirectories(const std::filesystem::path& workspaceRoot,
+                                      const std::filesystem::path& targetPath,
+                                      std::filesystem::path* resolvedTarget,
+                                      std::string* error) {
+    if (error != nullptr) error->clear();
+    if (resolvedTarget != nullptr) *resolvedTarget = std::filesystem::path();
+    const std::string rootCanonical = CanonicalRoot(workspaceRoot);
+    if (rootCanonical.empty()) {
+        if (error != nullptr) *error = "workspace root is not configured";
+        return false;
+    }
+    const std::string targetUtf8 = path::Absolute(path::PathToUtf8(targetPath));
+    if (targetUtf8.empty()) {
+        if (error != nullptr) *error = "empty path";
+        return false;
+    }
+    if (!path::IsUnder(targetUtf8, rootCanonical)) {
+        if (error != nullptr) *error = "path escapes the workspace root";
+        return false;
+    }
+    // Junction-aware resolve (also re-runs the sensitive-directory / device-name
+    // rules) before anything is created on disk.
+    std::filesystem::path resolved;
+    std::string resolveError;
+    if (!ResolveWorkspacePath(workspaceRoot, targetUtf8, &resolved, &resolveError)) {
+        if (error != nullptr) {
+            *error = resolveError.empty() ? "path escapes the workspace root"
+                                          : std::move(resolveError);
+        }
+        return false;
+    }
+    const std::string resolvedUtf8 = path::PathToUtf8(resolved);
+    if (!path::IsUnder(resolvedUtf8, rootCanonical)) {
+        if (error != nullptr) *error = "path resolves outside the workspace root";
+        return false;
+    }
+    const std::filesystem::path parent = resolved.parent_path();
+    const std::string parentUtf8 = path::PathToUtf8(parent);
+    if (parent.empty() || !path::IsUnder(parentUtf8, rootCanonical)) {
+        if (error != nullptr) *error = "path escapes the workspace root";
+        return false;
+    }
+    // Only the directories created by THIS call are rolled back on a rejection:
+    // nothing outside the trusted root is ever created, and a failed attempt
+    // leaves no stray empty tree behind.
+    std::vector<std::string> created;
+    const auto rollback = [&created]() {
+        for (auto it = created.rbegin(); it != created.rend(); ++it) {
+            std::error_code removeError;
+            std::filesystem::remove(path::PathFromUtf8(*it), removeError);
+        }
+    };
+    std::string_view relative = std::string_view(parentUtf8).substr(rootCanonical.size());
+    std::string current = rootCanonical;
+    for (const std::string& component : SplitComponents(relative)) {
+        std::string next = current;
+        if (!next.empty() && next.back() != '\\') next.push_back('\\');
+        next.append(component);
+        const std::filesystem::path nextPath = path::PathFromUtf8(next);
+        std::error_code existsError;
+        const bool isDirectory = std::filesystem::is_directory(nextPath, existsError) &&
+                                 !existsError;
+        if (!isDirectory) {
+            std::error_code createError;
+            std::filesystem::create_directory(nextPath, createError);
+            if (createError) {
+                // A concurrent creator is fine as long as the result is a
+                // directory; anything else is a hard failure.
+                std::error_code recheckError;
+                if (!std::filesystem::is_directory(nextPath, recheckError) || recheckError) {
+                    rollback();
+                    if (error != nullptr) {
+                        *error = "cannot create parent directory: " + createError.message();
+                    }
+                    return false;
+                }
+            } else {
+                created.push_back(next);
+            }
+        }
+        // Anti-TOCTOU: re-resolve EVERY level once it exists. A junction planted
+        // between the initial ResolveWorkspacePath() and this write now resolves
+        // to its real physical location and fails the boundary check.
+        const std::string levelCanonical = path::CanonicalExisting(next);
+        if (levelCanonical.empty()) {
+            rollback();
+            if (error != nullptr) *error = "path cannot be resolved inside the workspace root";
+            return false;
+        }
+        if (!path::IsUnder(levelCanonical, rootCanonical)) {
+            rollback();
+            if (error != nullptr) *error = "path resolves outside the workspace root";
+            return false;
+        }
+        current = levelCanonical;
+    }
+    const std::string fileName = path::PathToUtf8(resolved.filename());
+    if (fileName.empty()) {
+        rollback();
+        if (error != nullptr) *error = "path escapes the workspace root";
+        return false;
+    }
+    std::string finalTarget = current;
+    if (!finalTarget.empty() && finalTarget.back() != '\\') finalTarget.push_back('\\');
+    finalTarget.append(fileName);
+    // Final whole-path re-check (the tail may already have been created by a
+    // concurrent writer, including as a junction).
+    const std::string finalCanonical = path::CanonicalExisting(finalTarget);
+    if (finalCanonical.empty()) {
+        rollback();
+        if (error != nullptr) *error = "path cannot be resolved inside the workspace root";
+        return false;
+    }
+    if (!path::IsUnder(finalCanonical, rootCanonical)) {
+        rollback();
+        if (error != nullptr) *error = "path resolves outside the workspace root";
+        return false;
+    }
+    if (resolvedTarget != nullptr) {
+        *resolvedTarget = std::filesystem::path(npide::path::PathFromUtf8(finalCanonical));
+    }
     return true;
 }
 

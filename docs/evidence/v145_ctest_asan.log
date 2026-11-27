@@ -1,0 +1,636 @@
+== generator : Visual Studio 18 2026
+== cmake     : \VS2026\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin/cmake
+== cmake ver : cmake version 4.3.1-msvc1
+== python    : C:\Users\31162\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe
+== configure (windows-x64-asan)
+-- Selecting Windows SDK version 10.0.26100.0 to target Windows 10.0.26300.
+-- grammar tables : compressed + lazily inflated (Python: C:/Users/31162/AppData/Local/hermes/hermes-agent/venv/Scripts/python.exe)
+-- Could NOT find BZip2 (missing: BZIP2_LIBRARIES BZIP2_INCLUDE_DIR) 
+-- Could NOT find ZLIB (missing: ZLIB_LIBRARY ZLIB_INCLUDE_DIR) 
+-- Could NOT find Readline (missing: READLINE_INCLUDE_DIR READLINE_LIBRARY) 
+-- Could NOT find Editline (missing: EDITLINE_INCLUDE_DIR EDITLINE_LIBRARY) 
+-- 
+-- 
+-- PCRE2-10.45 configuration summary:
+-- 
+--   Install prefix .................... : C:/Program Files/NotePadLiteIDE
+--   C compiler ........................ : D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe
+--   C compiler flags (RelWithDebInfo) . : /DWIN32 /D_WINDOWS /Zi /O2 /Ob1 /DNDEBUG
+-- 
+--   Build configurations .............. : RelWithDebInfo
+--   Build 8 bit PCRE2 library ......... : ON
+--   Build 16 bit PCRE2 library ........ : OFF
+--   Build 32 bit PCRE2 library ........ : OFF
+--   Include debugging code ............ : IfDebugBuild
+--   Enable JIT compiling support ...... : OFF
+--   Use SELinux allocator in JIT ...... : IGNORE
+--   Enable Unicode support ............ : ON
+--   Newline char/sequence ............. : LF
+--   \R matches only ANYCRLF ........... : OFF
+--   \C is disabled .................... : OFF
+--   EBCDIC coding ..................... : OFF
+--   EBCDIC coding with NL=0x25 ........ : OFF
+--   Rebuild char tables ............... : OFF
+--   Internal link size ................ : 2
+--   Maximum variable lookbehind ....... : 255
+--   Parentheses nest limit ............ : 250
+--   Heap limit ........................ : 20000000
+--   Match limit ....................... : 10000000
+--   Match depth limit ................. : MATCH_LIMIT
+--   Build shared libs ................. : OFF
+--   Build static libs ................. : ON
+--      with PIC enabled ............... : OFF
+--   Build pcre2grep ................... : OFF
+--   Enable JIT in pcre2grep ........... : ON
+--   Enable callouts in pcre2grep ...... : ON
+--   Enable callout fork in pcre2grep .. : ON
+--   Buffer size for pcre2grep ......... : 20480
+--   Build tests (implies pcre2test .... : OFF
+--                and pcre2grep)
+--   Link pcre2grep with libz .......... : Library not found
+--   Link pcre2grep with libbz2 ........ : Library not found
+--   Link pcre2test with libeditline ... : Library not found
+--   Link pcre2test with libreadline ... : Library not found
+--   Support Valgrind .................. : OFF
+--   Use %zu and %td ................... : AUTO
+--   Install MSVC .pdb files ........... : OFF
+-- 
+-- dual-product: PORTABLE (external themes/ overrides enabled)
+-- NFR-09 boundary check: non-UI layers clean
+-- 
+-- NotePad-LiteIDE 1.4.5
+--   generator         : Visual Studio 18 2026
+--   tests             : ON
+--   ASan              : ON
+--   LTO Release       : OFF
+--   source dir        : D:/DSh workspace/NotePad-LiteIDE
+-- 
+-- Configuring done (2.4s)
+-- Generating done (3.0s)
+-- Build files have been written to: D:/DSh workspace/NotePad-LiteIDE/build/asan
+== build (RelWithDebInfo)
+适用于 .NET Framework MSBuild 版本 18.10.1-1.26427.6+3cd27c13e
+
+  Checking File Globs
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-batch.vcxproj]
+  Building Custom Rule D:/DSh workspace/NotePad-LiteIDE/CMakeLists.txt
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-bash.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-c.vcxproj]
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-rust.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-cpp.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-lua.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-python.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-javascript.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-c-sharp.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-typescript.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-yaml.vcxproj]
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-powershell.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-json.vcxproj]
+  npide_treesitter.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_treesitter.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-toml.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  ConfigStore.cpp
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  Encoding.cpp
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-go.vcxproj]
+  npide_dump_wrapper.c
+  LanguageId.cpp
+  npide_dump_wrapper.c
+  npide_grammar_rt.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_grammar_rt.lib
+  Log.cpp
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-cmake.vcxproj]
+  MappedFileLoader.cpp
+  PathUtil.cpp
+  PieceTable.cpp
+  SessionManager.cpp
+  Settings.cpp
+  StringUtil.cpp
+  TextCodec.cpp
+  ThreadPool.cpp
+  Types.cpp
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_gtab_tree-sitter-markdown.vcxproj]
+  pcre2-8-static.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\_deps\pcre2\RelWithDebInfo\pcre2-8-static.lib
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_generated_pack.vcxproj]
+  npide_pack_generated.cpp
+  npide_gtab_tree-sitter-yaml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-yaml.exe
+  npide_gtab_tree-sitter-json.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-json.exe
+  npide_gtab_tree-sitter-lua.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-lua.exe
+  npide_gtab_tree-sitter-c.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-c.exe
+  npide_gtab_tree-sitter-batch.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-batch.exe
+  npide_gtab_tree-sitter-toml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-toml.exe
+  Dumping compressed Tree-sitter tables (tree-sitter-json)
+  Dumping compressed Tree-sitter tables (tree-sitter-yaml)
+  npide dump: tree-sitter-json             tables=12 payload=    2352 B compressed=     582 B ratio= 4.04x
+  Generating lazily inflated grammar sources (tree-sitter-json)
+  npide dump: tree-sitter-yaml             tables=12 payload=  150576 B compressed=   19164 B ratio= 7.86x
+  Dumping compressed Tree-sitter tables (tree-sitter-toml)
+  Dumping compressed Tree-sitter tables (tree-sitter-c)
+  npide_gtab_tree-sitter-go.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-go.exe
+  Generating lazily inflated grammar sources (tree-sitter-yaml)
+  Dumping compressed Tree-sitter tables (tree-sitter-batch)
+  npide dump: tree-sitter-toml             tables=10 payload=   12120 B compressed=    2150 B ratio= 5.64x
+  npide dump: tree-sitter-batch            tables=10 payload=   45288 B compressed=    9016 B ratio= 5.02x
+  Dumping compressed Tree-sitter tables (tree-sitter-lua)
+  grammar-tables: tree-sitter-json: 12 tables, payload 2352 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-json/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-json/tables_blob.c
+  Generating lazily inflated grammar sources (tree-sitter-batch)
+  Generating lazily inflated grammar sources (tree-sitter-toml)
+  npide dump: tree-sitter-lua              tables=15 payload=   39840 B compressed=    5658 B ratio= 7.04x
+  npide dump: tree-sitter-c                tables=15 payload=  531752 B compressed=   41396 B ratio=12.85x
+  Generating lazily inflated grammar sources (tree-sitter-lua)
+  npide_gtab_tree-sitter-cmake.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-cmake.exe
+  npide_gtab_tree-sitter-markdown.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-markdown.exe
+  Generating lazily inflated grammar sources (tree-sitter-c)
+  Dumping compressed Tree-sitter tables (tree-sitter-go)
+  Dumping compressed Tree-sitter tables (tree-sitter-markdown)
+  npide dump: tree-sitter-go               tables=16 payload=  184616 B compressed=   20762 B ratio= 8.89x
+  Generating lazily inflated grammar sources (tree-sitter-go)
+  grammar-tables: tree-sitter-toml: 10 tables, payload 12120 B, 10 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-toml/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-toml/tables_blob.c
+  grammar-tables: tree-sitter-batch: 10 tables, payload 45288 B, 10 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-batch/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-batch/tables_blob.c
+  Dumping compressed Tree-sitter tables (tree-sitter-cmake)
+  npide dump: tree-sitter-markdown         tables=12 payload=  224560 B compressed=   18536 B ratio=12.11x
+  grammar-tables: tree-sitter-yaml: 12 tables, payload 150576 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-yaml/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-yaml/tables_blob.c
+  npide dump: tree-sitter-cmake            tables=10 payload=   59944 B compressed=    7034 B ratio= 8.52x
+  Generating lazily inflated grammar sources (tree-sitter-markdown)
+  npide_gtab_tree-sitter-bash.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-bash.exe
+  grammar-tables: tree-sitter-lua: 15 tables, payload 39840 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-lua/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-lua/tables_blob.c
+  Generating lazily inflated grammar sources (tree-sitter-cmake)
+  npide_gtab_tree-sitter-python.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-python.exe
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-json.vcxproj]
+  parser_tables.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-toml.vcxproj]
+  parser_tables.c
+  Dumping compressed Tree-sitter tables (tree-sitter-bash)
+  tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-batch.vcxproj]
+  parser_tables.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-yaml.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  tables_blob.c
+  正在生成代码...
+  tables_blob.c
+  正在生成代码...
+  Dumping compressed Tree-sitter tables (tree-sitter-python)
+  正在生成代码...
+  grammar-tables: tree-sitter-cmake: 10 tables, payload 59944 B, 10 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-cmake/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-cmake/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-lua.vcxproj]
+  parser_tables.c
+  npide dump: tree-sitter-python           tables=16 payload=  417856 B compressed=   40914 B ratio=10.21x
+  tables_blob.c
+  Generating lazily inflated grammar sources (tree-sitter-python)
+  正在生成代码...
+  grammar-tables: tree-sitter-go: 16 tables, payload 184616 B, 16 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-go/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-go/tables_blob.c
+  npide dump: tree-sitter-bash             tables=15 payload= 1154952 B compressed=  120532 B ratio= 9.58x
+  grammar-tables: tree-sitter-markdown: 12 tables, payload 224560 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-markdown/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-markdown/tables_blob.c
+  npide_g_tree-sitter-yaml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-yaml.lib
+  npide_g_tree-sitter-json.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-json.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-cmake.vcxproj]
+  npide_gtab_tree-sitter-rust.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-rust.exe
+  parser_tables.c
+  Generating lazily inflated grammar sources (tree-sitter-bash)
+  npide_g_tree-sitter-batch.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-batch.lib
+  tables_blob.c
+  正在生成代码...
+  grammar-tables: tree-sitter-c: 15 tables, payload 531752 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-c/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-c/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-go.vcxproj]
+  npide_g_tree-sitter-toml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-toml.lib
+  parser_tables.c
+  tables_blob.c
+  npide_gtab_tree-sitter-cpp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-cpp.exe
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-markdown.vcxproj]
+  正在生成代码...
+  Dumping compressed Tree-sitter tables (tree-sitter-rust)
+  parser_tables.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-c.vcxproj]
+  npide_gtab_tree-sitter-typescript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-typescript.exe
+  parser_tables.c
+  npide_g_tree-sitter-lua.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-lua.lib
+  tables_blob.c
+  Dumping compressed Tree-sitter tables (tree-sitter-cpp)
+  tables_blob.c
+  正在生成代码...
+  正在生成代码...
+  Dumping compressed Tree-sitter tables (tree-sitter-typescript)
+  npide dump: tree-sitter-rust             tables=15 payload= 1066016 B compressed=   76588 B ratio=13.92x
+  npide_gtab_tree-sitter-powershell.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-powershell.exe
+  npide_gtab_tree-sitter-javascript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-javascript.exe
+  Generating lazily inflated grammar sources (tree-sitter-rust)
+  npide_g_tree-sitter-c.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-c.lib
+  Dumping compressed Tree-sitter tables (tree-sitter-powershell)
+  Dumping compressed Tree-sitter tables (tree-sitter-javascript)
+  npide dump: tree-sitter-typescript       tables=12 payload= 1373704 B compressed=  100596 B ratio=13.66x
+  npide_g_tree-sitter-go.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-go.lib
+  npide dump: tree-sitter-cpp              tables=12 payload= 3273848 B compressed=  210490 B ratio=15.55x
+  npide dump: tree-sitter-powershell       tables=12 payload=  615584 B compressed=   40718 B ratio=15.12x
+  Generating lazily inflated grammar sources (tree-sitter-typescript)
+  Generating lazily inflated grammar sources (tree-sitter-powershell)
+  Generating lazily inflated grammar sources (tree-sitter-cpp)
+  npide dump: tree-sitter-javascript       tables=16 payload=  376064 B compressed=   29702 B ratio=12.66x
+  Generating lazily inflated grammar sources (tree-sitter-javascript)
+  npide_g_tree-sitter-markdown.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-markdown.lib
+  grammar-tables: tree-sitter-python: 16 tables, payload 417856 B, 16 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-python/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-python/tables_blob.c
+  npide_generated_pack.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_generated_pack.exe
+  npide_g_tree-sitter-cmake.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-cmake.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-python.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  grammar-tables: tree-sitter-javascript: 16 tables, payload 376064 B, 16 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-javascript/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-javascript/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-javascript.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  npide_gtab_tree-sitter-c-sharp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_gtab_tree-sitter-c-sharp.exe
+  grammar-tables: tree-sitter-powershell: 12 tables, payload 615584 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-powershell/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-powershell/tables_blob.c
+  npide_g_tree-sitter-python.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-python.lib
+  Dumping compressed Tree-sitter tables (tree-sitter-c-sharp)
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-powershell.vcxproj]
+  parser_tables.c
+  grammar-tables: tree-sitter-rust: 15 tables, payload 1066016 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-rust/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-rust/tables_blob.c
+  tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-rust.vcxproj]
+  正在生成代码...
+  parser_tables.c
+  npide_core_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_core_obj.dir\RelWithDebInfo\npide_core_obj.lib
+  grammar-tables: tree-sitter-typescript: 12 tables, payload 1373704 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-typescript/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-typescript/tables_blob.c
+  tables_blob.c
+  grammar-tables: tree-sitter-bash: 15 tables, payload 1154952 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-bash/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-bash/tables_blob.c
+  正在生成代码...
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-typescript.vcxproj]
+  parser_tables.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-bash.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  npide_core.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_core.lib
+  tables_blob.c
+  正在生成代码...
+  正在生成代码...
+  PathSanitizer.cpp
+  SanitizedLogger.cpp
+  ToolchainTrustPolicy.cpp
+  WorkspaceTrust.cpp
+  npide_g_tree-sitter-bash.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-bash.lib
+  npide dump: tree-sitter-c-sharp          tables=15 payload= 7085480 B compressed=  329632 B ratio=21.50x
+  Generating lazily inflated grammar sources (tree-sitter-c-sharp)
+  npide_g_tree-sitter-javascript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-javascript.lib
+  npide_g_tree-sitter-powershell.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-powershell.lib
+  npide_g_tree-sitter-typescript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-typescript.lib
+  grammar-tables: tree-sitter-cpp: 12 tables, payload 3273848 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-cpp/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-cpp/tables_blob.c
+  npide_g_tree-sitter-rust.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-rust.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-cpp.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  npide_g_tree-sitter-cpp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-cpp.lib
+  npide_security_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_security_obj.dir\RelWithDebInfo\npide_security_obj.lib
+  npide_security.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_security.lib
+  AtomicFileWriter.cpp
+  BatchShimResolver.cpp
+  Dpi.cpp
+  FileWatcher.cpp
+  ImeBridge.cpp
+  KnownFolders.cpp
+  ProcessRunner.cpp
+  RegistryQuery.cpp
+  npide_platform_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_platform_obj.dir\RelWithDebInfo\npide_platform_obj.lib
+  npide_platform.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_platform.lib
+  grammar-tables: tree-sitter-c-sharp: 15 tables, payload 7085480 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-c-sharp/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/asan/gen/grammars/tree-sitter-c-sharp/tables_blob.c
+  SearchEngine.cpp
+  TextDocument.cpp
+  TextEditOperations.cpp
+  BuildEnvBuilder.cpp
+  BuildManager.cpp
+  BuildToolProber.cpp
+  ClangGccProber.cpp
+  ViewModel.cpp
+  CompilerFlagPolicy.cpp
+  IsolatedBuildRunner.cpp
+  MsvcProber.cpp
+  OutputParser.cpp
+  ProbeUtil.cpp
+  ToolchainCache.cpp
+  ToolchainProber.cpp
+  ToolchainTypes.cpp
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_g_tree-sitter-c-sharp.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  npide_g_tree-sitter-c-sharp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_g_tree-sitter-c-sharp.lib
+  npide_editor_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_editor_obj.dir\RelWithDebInfo\npide_editor_obj.lib
+  npide_editor.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_editor.lib
+  Packing embedded syntax/query text (LZMS, lazily inflated)
+  npide pack: queries.highlights entries=17 payload=  36849 B compressed=  9054 B
+  npide pack: queries.tags       entries= 9 payload=   8111 B compressed=  1548 B
+  npide pack: queries.folds      entries= 2 payload=    558 B compressed=   294 B
+  npide pack: syntax       entries=22 payload=  45956 B compressed=  8244 B
+  AutoFixEngine.cpp
+  BreadcrumbTracker.cpp
+  CompletionEngine.cpp
+  ContextDependencyResolver.cpp
+  DiagnosticBus.cpp
+  DocumentAnalyzer.cpp
+  HighlightMapper.cpp
+  LanguageRegistry.cpp
+  LspClient.cpp
+  LspManager.cpp
+  LspProtocol.cpp
+  ProjectRootSniffer.cpp
+  SyntaxRuleEngine.cpp
+  TsEngine.cpp
+  Types.cpp
+  WorkspaceSymbolIndex.cpp
+  npide_generated_syntax_data.cpp
+  npide_generated_queries.cpp
+  npide_generated_lsp_manifest.cpp
+  npide_toolchain_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_toolchain_obj.dir\RelWithDebInfo\npide_toolchain_obj.lib
+  npide_toolchain.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_toolchain.lib
+  npide_intel_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_intel_obj.dir\RelWithDebInfo\npide_intel_obj.lib
+  npide_intel.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_intel.lib
+  AcpClient.cpp
+  AcpDiscovery.cpp
+  AcpProtocol.cpp
+  AcpServer.cpp
+  AcpWorkspace.cpp
+  LiveAgentBridge.cpp
+  npide_generated_acp_manifest.cpp
+D:\DSh workspace\NotePad-LiteIDE\src\acp\LiveAgentBridge.cpp(1606,31): warning C4456: “end”的声明隐藏了上一个本地声明 [D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_acp_obj.vcxproj]
+      D:\DSh workspace\NotePad-LiteIDE\src\acp\LiveAgentBridge.cpp(1578,52):
+      参见“end”的声明
+  
+  npide_acp_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_acp_obj.dir\RelWithDebInfo\npide_acp_obj.lib
+  npide_acp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_acp.lib
+  AgentPanel.cpp
+  AnimationClock.cpp
+  AppShell.cpp
+  BreadcrumbBar.cpp
+  BuildPanel.cpp
+  CommandController.cpp
+  D2DContext.cpp
+  DpiGeometry.cpp
+  EditorViewport.cpp
+  FileDialogs.cpp
+  FileTreePanel.cpp
+  FindReplaceBar.cpp
+  FontManager.cpp
+  ImageAssets.cpp
+  IntelliSensePopup.cpp
+  LspPanel.cpp
+  MainWindow.cpp
+  MainWindowAcpWiring.cpp
+  MainWindowCommands.cpp
+  MainWindowDocuments.cpp
+  MainWindowLiveWiring.cpp
+  MainWindowLspWiring.cpp
+  MainWindowShortcutWiring.cpp
+  MenuBar.cpp
+  ModalCard.cpp
+  QuickJumpPopup.cpp
+  SettingsTab.cpp
+  ShortcutMapDialog.cpp
+  StatusBar.cpp
+  TabBar.cpp
+  ThemeManager.cpp
+  ThemedPopupMenu.cpp
+  ToolchainDialog.cpp
+  TooltipPopup.cpp
+  UiWidgetKit.cpp
+  WelcomeView.cpp
+  WindowChrome.cpp
+  npide_ui_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\npide_ui_obj.dir\RelWithDebInfo\npide_ui_obj.lib
+  npide_catch2.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_catch2.lib
+  mock_acp_agent.cpp
+  mock_live_agent_client.cpp
+  mock_lsp_server.cpp
+  core_build_preset_test.cpp
+  sec_logger.cpp
+  grammar_tables_test.cpp
+  toolchain_build_preset_test.cpp
+  editor_document.cpp
+  core_config_fallback_test.cpp
+  fuzz_core_driver.cpp
+  sec_path.cpp
+  editor_editops.cpp
+  sec_toolchain_policy.cpp
+  toolchain_buildmanager.cpp
+  sec_workspace_trust.cpp
+  test_main.cpp
+  sv_02_fake_compiler.cpp
+  core_config_layout_test.cpp
+  toolchain_cache.cpp
+  core_config_materialize_test.cpp
+  core_encoding_test.cpp
+  core_keybindings_test.cpp
+  core_language_content_test.cpp
+  core_language_id_test.cpp
+  core_language_r9_test.cpp
+  core_piece_table_test.cpp
+  core_runtime_test.cpp
+  toolchain_env.cpp
+  core_storage_test.cpp
+  editor_search.cpp
+  core_string_path_test.cpp
+  sv_03_dll_hijack.cpp
+  bench_core_perf.cpp
+  sv_05_untrusted_workspace.cpp
+  sv_07_cycle_blacklist.cpp
+  intel_analyzer_perf.cpp
+  sv_11_sv12_audit.cpp
+  intel_autofix.cpp
+  core_textcodec_test.cpp
+  test_main.cpp
+  intel_batch.cpp
+  toolchain_flags.cpp
+  core_unicode_path_test.cpp
+  intel_breadcrumb.cpp
+  intel_completion.cpp
+  intel_completion_masking.cpp
+  platform_atomic_test.cpp
+  platform_file_watcher_test.cpp
+  platform_lsp_pump_test.cpp
+  platform_process_test.cpp
+  intel_diagnostic.cpp
+  test_main.cpp
+  intel_fold_regions_test.cpp
+  platform_sys_test.cpp
+  intel_hardening.cpp
+  editor_viewmodel.cpp
+  test_main.cpp
+  intel_index_masking.cpp
+  intel_index_xref.cpp
+  intel_language.cpp
+  intel_language_content_test.cpp
+  test_main.cpp
+  intel_language_engine_test.cpp
+  grammar_tables_concurrency_test.cpp
+  intel_languages.cpp
+  intel_lexical.cpp
+  intel_lsp_client.cpp
+  intel_lsp_handshake.cpp
+  toolchain_output_parser.cpp
+  intel_lsp_probe.cpp
+  acp_client_test.cpp
+  acp_discovery_test.cpp
+  intel_lsp_real.cpp
+  intel_lsp_shim.cpp
+  bench_toolchain_vcvars.cpp
+  intel_lsp_transport.cpp
+  acp_env_policy_test.cpp
+  intel_lsp_windows.cpp
+  intel_resolver.cpp
+  acp_live_bridge_test.cpp
+  perf_benchmark.cpp
+  toolchain_probe_real.cpp
+  acp_live_host_test.cpp
+  test_main.cpp
+  acp_protocol_test.cpp
+  test_main.cpp
+  toolchain_trust.cpp
+  test_main.cpp
+  acp_server_test.cpp
+  test_main.cpp
+  npide_ui.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\npide_ui.lib
+  App.cpp
+  CommandLine.cpp
+  SingleInstance.cpp
+  main.cpp
+  agent_panel_quick_settings_test.cpp
+  agent_panel_r12_test.cpp
+  agent_panel_text_measure_test.cpp
+  core_language_consistency_test.cpp
+  quickjump_layout_test.cpp
+  ui_binary_size_test.cpp
+  ui_build_preset_management_test.cpp
+  ui_build_preset_test.cpp
+  ui_dpi_changed_test.cpp
+  ui_focus_project_bridge_test.cpp
+  ui_fold_model_test.cpp
+  ui_font_dropdown_test.cpp
+  ui_hotkeys_test.cpp
+  ui_language_lexical_test.cpp
+  ui_language_render_test.cpp
+  ui_lifecycle_queue_test.cpp
+  ui_live_edit_rollback_test.cpp
+  ui_lsp_panel_test.cpp
+  ui_popup_interaction_test.cpp
+  ui_popup_statusbar_triggers_test.cpp
+  ui_queue_thread_test.cpp
+  ui_settings_a11y_test.cpp
+  ui_settings_interaction_test.cpp
+  ui_shortcut_map_agent_panel_test.cpp
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_mock_lsp_server.vcxproj]
+  intel_sniffer.cpp
+  intel_symbols.cpp
+  intel_syntax_boundaries_test.cpp
+  intel_toml_r9_test.cpp
+  intel_tsengine.cpp
+  test_main.cpp
+  npide_mock_lsp_server.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_mock_lsp_server.exe
+  Copying AddressSanitizer runtime next to npide_mock_lsp_server
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_tables_concurrency.vcxproj]
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_tables.vcxproj]
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_fuzz_smoke.vcxproj]
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_tables_concurrency.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_tables_concurrency.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_tables.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_tables.exp
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_mock_acp_agent.vcxproj]
+  ui_shortcut_map_test.cpp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_fuzz_smoke.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_fuzz_smoke.exp
+  ui_snippet_session_test.cpp
+  npide_test_tables.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_tables.exe
+  npide_test_tables_concurrency.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_tables_concurrency.exe
+  ui_tabbar_overflow_test.cpp
+  ui_theme_syntax_contrast_test.cpp
+  Copying AddressSanitizer runtime next to npide_test_tables
+  Copying AddressSanitizer runtime next to npide_test_tables_concurrency
+  npide_mock_acp_agent.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_mock_acp_agent.exe
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_editor.vcxproj]
+  Copying AddressSanitizer runtime next to npide_mock_acp_agent
+  npide_fuzz_smoke.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_fuzz_smoke.exe
+  ui_visual_test.cpp
+  ui_xref_editor_test.cpp
+  ui_xref_interaction_test.cpp
+  ui_xref_signature_test.cpp
+  Copying AddressSanitizer runtime next to npide_fuzz_smoke
+  test_main.cpp
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_mock_live_agent_client.vcxproj]
+  npide_test_editor.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_editor.exe
+  Copying AddressSanitizer runtime next to npide_test_editor
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_toolchain.vcxproj]
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_bench.vcxproj]
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_bench.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_bench.exp
+  npide_mock_live_agent_client.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_mock_live_agent_client.exe
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\NotePadLiteIDE.vcxproj]
+  npide_bench.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_bench.exe
+  Copying AddressSanitizer runtime next to npide_mock_live_agent_client
+  Copying AddressSanitizer runtime next to npide_bench
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_security.vcxproj]
+  npide_test_toolchain.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_toolchain.exe
+  Copying AddressSanitizer runtime next to npide_test_toolchain
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/RelWithDebInfo/NotePadLiteIDE.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/RelWithDebInfo/NotePadLiteIDE.exp
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_core.vcxproj]
+  npide_test_security.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_security.exe
+  Copying AddressSanitizer runtime next to npide_test_security
+  NotePadLiteIDE.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\RelWithDebInfo\NotePadLiteIDE.exe
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_intel.vcxproj]
+  npide_test_core.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_core.exe
+  Copying AddressSanitizer runtime next to npide_test_core
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_intel.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_intel.exp
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_acp.vcxproj]
+  npide_test_intel.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_intel.exe
+  Copying AddressSanitizer runtime next to npide_test_intel
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_acp.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_acp.exp
+  npide_test_acp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_acp.exe
+  Copying AddressSanitizer runtime next to npide_test_acp
+LINK : warning LNK4075: 忽略“/INCREMENTAL”(由于“/OPT:ICF”规范) [D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\npide_test_ui.vcxproj]
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_ui.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/asan/tests/RelWithDebInfo/npide_test_ui.exp
+  npide_test_ui.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\asan\tests\RelWithDebInfo\npide_test_ui.exe
+  Copying AddressSanitizer runtime next to npide_test_ui
+== test (RelWithDebInfo)
+Test project D:/DSh workspace/NotePad-LiteIDE/build/asan
+      Start  1: npide_test_core
+ 1/14 Test  #1: npide_test_core ..................   Passed   14.79 sec
+      Start  2: npide_test_security
+ 2/14 Test  #2: npide_test_security ..............   Passed    1.74 sec
+      Start  3: npide_test_editor
+ 3/14 Test  #3: npide_test_editor ................   Passed    1.80 sec
+      Start  4: npide_test_intel
+ 4/14 Test  #4: npide_test_intel .................   Passed   23.84 sec
+      Start  5: npide_test_tables
+ 5/14 Test  #5: npide_test_tables ................   Passed    0.11 sec
+      Start  6: npide_test_tables_concurrency
+ 6/14 Test  #6: npide_test_tables_concurrency ....   Passed    0.10 sec
+      Start  7: npide_test_toolchain
+ 7/14 Test  #7: npide_test_toolchain .............   Passed    6.49 sec
+      Start  8: npide_test_ui
+ 8/14 Test  #8: npide_test_ui ....................   Passed    7.39 sec
+      Start  9: npide_fuzz_smoke
+ 9/14 Test  #9: npide_fuzz_smoke .................   Passed    4.81 sec
+      Start 10: npide_bench
+10/14 Test #10: npide_bench ......................   Passed   64.50 sec
+      Start 11: npide_test_acp
+11/14 Test #11: npide_test_acp ...................   Passed    7.95 sec
+      Start 12: npide_mock_lsp_server
+12/14 Test #12: npide_mock_lsp_server ............   Passed    0.03 sec
+      Start 13: npide_mock_acp_agent
+13/14 Test #13: npide_mock_acp_agent .............   Passed    0.03 sec
+      Start 14: npide_mock_live_agent_client
+14/14 Test #14: npide_mock_live_agent_client .....   Passed    0.05 sec
+
+100% tests passed, 0 tests failed out of 14
+
+Total Test time (real) = 133.99 sec
+== artifact
+-rwxr-xr-x 1 31162 197609 11302400 Nov 27 19:05 build/asan/RelWithDebInfo/NotePadLiteIDE.exe

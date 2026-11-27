@@ -1,17 +1,51 @@
 # NotePad-LiteIDE（NoteIDE）
 
 > Windows Notepad 级极速启动 + 现代轻量化 IDE 核心能力。
-> 原生 C++20 Win32 + Direct2D/DirectWrite + DWM Mica + 自研 Piece Table + Tree-sitter + 轻量 LSP。
+> 原生 C++20 Win32 + Direct2D/DirectWrite + 自研 Piece Table + Tree-sitter + 轻量 LSP。
 
-- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.4.4`（十三次审查：活体接口 12 项收敛——列偏移/文末哨兵、未打开与新建文件、openTabs 对象契约、栈 UAF、WorkspaceTrust/权限模式、非模态无抢焦点、D:P DACL、生命期、DoS/EOF、令牌/队列）
+- 项目代号：`NotePad-LiteIDE`（简称 `NoteIDE`），版本 `v1.4.5`（十四次审查：半透明 Mica/DirectComposition 彻底舍弃、符号链接逃逸封堵、UI 线程所有权收口、`-32002` 错码与冲突回滚，双 EXE 减脂 63/64 KB 退出体积红线）
 - 目标平台：Windows 10 1903+（Build 18362+）/ Windows 11 x64
-- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）· `...-012`（十三次）
+- 文档基线：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`；整改基线：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）· `...-012`（十三次）· `...-013`（十四次）
 - 许可证：MIT（自有代码）＋ 宽松协议第三方组件（见 [docs/SBOM.md](docs/SBOM.md)）
 - **洁净室声明**：本项目为独立的洁净室（clean-room）自研实现，仅基于 Windows Notepad 的公开黑盒交互行为与公开 Windows API 构建。未对微软任何闭源二进制进行反编译/反汇编，未提取其代码、图标、XAML 或本地化资源；全部图标与视觉资源均为本项目原创。本项目与 Microsoft 无隶属关系。
 
 ---
 
-## 0.0 v1.4.4 十三次审查整改要点（活体接口收敛）
+## 0.0 v1.4.5 十四次审查整改要点（半透明彻底舍弃 + 减脂 + 安全收口）
+
+- **半透明渲染栈彻底移除（`UX-DROP-MICA-01` / `BR-111`）**：删除 `Settings::experimentalMica` 持久化、
+  设置页「半透明」开关、`MainWindow::ShouldRequestComposition()`、`WindowChrome` 的
+  `DWMWA_SYSTEMBACKDROP_TYPE`/`DWMWA_MICA_EFFECT` 以及 `D2DContext` 的 D3D11/DXGI/DirectComposition
+  交换链与预乘 Alpha 通路；回归纯 `ID2D1HwndRenderTarget` 实色渲染，保留暗色标题栏与 Win11 圆角。
+  导入表不再含 `d3d11.dll`/`dcomp.dll`/`dxgi.dll`；历史 `config.json` 残留 `"appearance.experimentalMica"`
+  键静默忽略（不报错、不回写），`NPIDE_RENDERER` 渲染后端切换已删除。
+- **符号链接/联接点逃逸永久封堵（`LIVE-R14-01` / `SR-36`）**：`CanonicalExisting()` 重写为「最长已存在
+  祖先回溯 + `GetFinalPathNameByHandleW` 物理解析」，无法解析即 fail-closed（不再回退词法路径）；
+  `ResolveWorkspacePath()` 拒绝空 canonical 并返回真实物理路径；保存前逐级创建父目录且**每级重建后
+  复核 canonical 边界**（防 TOCTOU）。工作区内指向工作区外的 junction × 4 方法 × 4 路径共 16 次请求
+  实测全部 `-32001` 且工作区外零创建。
+- **UI 线程唯一执行（`LIVE-R14-02` / `SEC`）**：`queueUiTask()` 删除「队列满（>=4096）即在后台工作线程
+  内联执行 UI 回调」的竞态分支；仅 UI 线程可同步执行，其它线程一律入队 + `PostMessage` 唤醒；普通状态
+  刷新走可合并低优通道（饱和时最新覆盖旧），活体桥关键任务永不丢弃。4 线程并发注入 5,200 任务实测
+  0 丢失、0 非 UI 线程执行、ASan 0 报告。
+- **交互精度与协议边界（`LIVE-R14-03/04/05`）**：关闭最后一个标签页不再 `::SetFocus` 抢焦点；单文件
+  启动识别项目根后自动重启活体桥；`readFile` 的 `>16 MiB` 与 `4–16 MiB` 两档均在**拷贝/读盘前**以
+  `-32002` 拒绝（零冗余大块分配）；`expectedRevision` 冲突自动回滚本次开出的未修改标签；状态栏
+  `（可 Ctrl+Z 单步撤销）` 提示单点拥有、不再被覆写；manifest PID 改 `std::from_chars` 防溢出，
+  `Stop()` 先 `SecureZeroMemory` 擦除会话令牌。
+- **减脂达标（`RULE-PERF-SIZE-01` / `RAC-106`）**：内嵌 tree-sitter 查询与声明式语法 JSON 改为构建期
+  LZMS 压缩 + 运行时首次使用懒解压（payload `91,474 B → 19,140 B`，`.rdata -70.8 KB`），双 EXE 相对
+  `v1.4.4` **净缩小 63.0 / 64.0 KB**：standalone `6,354.5 KB`（余量 **145.5 KB**）、portable
+  `6,369.5 KB`（余量 **130.5 KB**），彻底退出「贴红线」状态；前置预审见
+  [docs/PERF-SIZE-AUDIT.md](docs/PERF-SIZE-AUDIT.md)。
+- **验证**：Debug / Release / ASan-RelWithDebInfo 三配置 ctest **14/14 目标 100% PASS**；Release
+  **759 用例 / 1,717,943 断言**（含 fuzz 727,934 随机断言与 bench）；冷启动 8 次中位 **94.6 ms**（8/8 < 150 ms）；
+  导入表 15 个 DLL、`d3d11/dcomp/dxgi` 与网络 DLL 命中 0；打包产物 E2E 由 `tools/live_agent_e2e.sh` 覆盖。
+
+> 验收矩阵见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) §2（`RAC-106`–`RAC-111`），
+> 体积/性能预审与实测回填见 [docs/PERF-SIZE-AUDIT.md](docs/PERF-SIZE-AUDIT.md)。
+
+## 0.0a v1.4.4 十三次审查整改要点（历史里程碑）
 
 - **数据正确性**：修复 UTF-16 列偏移翻倍（`byte = cursor`），ASCII/中文/Emoji 从第 5 列起编辑逐位精确；
   `kLiveAgentEndOfDocument` 映射文末，`fs/write_text_file` 整文覆盖 0 旧末行残留。
@@ -198,6 +232,7 @@
 | [docs/CORE-PERF.md](docs/CORE-PERF.md) | PieceTable 行索引优化与 100 MB 大文件实测 |
 | [docs/BUILD-PERF.md](docs/BUILD-PERF.md) | 零 `vcvars` 缓存直注 vs 传统基线对比实测 |
 | [docs/LSP-VERIFICATION.md](docs/LSP-VERIFICATION.md) | mock LSP 协议/熔断/进程清理端到端验证 |
+| [docs/PERF-SIZE-AUDIT.md](docs/PERF-SIZE-AUDIT.md) | v1.4.5 修订前置体积/性能预审（`RULE-PERF-SIZE-01`）与实测回填 |
 
 ![深色主题与多语言语法高亮](docs/screenshots/v144-demo-cs.png)
 
@@ -210,7 +245,7 @@
 
 | 支柱 | 能力 |
 |---|---|
-| **Notepad 行为基线** | 多标签、毫秒级冷启动、多编码/换行符无损探测、100 MB 大文件秒开、未保存草稿会话恢复、DWM Mica、PerMonitorV2 HiDPI、完整中文 IME 组字 |
+| **Notepad 行为基线** | 多标签、毫秒级冷启动、多编码/换行符无损探测、100 MB 大文件秒开、未保存草稿会话恢复、暗色标题栏 + Win11 圆角、PerMonitorV2 HiDPI、完整中文 IME 组字 |
 | **代码高亮、折叠与面包屑** | 17 门 MIT Tree-sitter 增量语法高亮（C/C++/Lua/JSON/CMake/Markdown/PowerShell/Batch + Python/Go/C#/Bash/Rust/JS/TS/YAML/TOML）与 22 套声明式规则补齐 Shell/SQL/HTML/XML/CSS/Java/INI/Makefile/Dockerfile；真实可点击代码折叠（`⋯ N 行` 摘要、光标绕行）、彩虹括号、双段面包屑（路径 + AST 符号作用域）与弹出快跳 |
 | **自动纠错与补全** | Tree-sitter `ERROR`/`MISSING` 实时语法诊断、L0 安全微纠错（智能括号闭合/缩进）、L1 Quick Fix（缺分号/缺 `end`/JSON 修复，全部可单步撤销）、本地 `< 30 ms` 补全 + Snippet、LSP 语义补全合并 |
 | **上下文关联** | 受控项目根嗅探（≤ 5 层、Symlink 环路熔断）、`#include`/`require` 自动关联主机标准库与 SDK、后台轻量符号索引（`F12` 定义/引用/大纲/全局符号）、编辑区同名符号读写高亮/悬停卡/签名/CodeLens/Peek/Ctrl+Click；**全部快捷键可在 `帮助 → 键盘快捷方式` 中自定义并持久化** |
@@ -256,15 +291,15 @@ ctest --test-dir build/debug -C Debug --output-on-failure
 
 产物：`build/debug/Debug/NotePadLiteIDE.exe`、`build/release/Release/NotePadLiteIDE.exe`。
 
-最终一轮测试结果（2026-11-27，v1.4.4）：Debug / Release / ASan-RelWithDebInfo 三配置
-**14/14 测试目标 100% 通过**（含 `npide_bench`、ACP、活体接口 mock 客户端）。Release 下单元/UI/ACP 共
-**737 个用例、989,745 条断言**（PieceTable 随机一致性对照占 96.8 万条），另有 fuzz 6 用例 727,934 条
-随机断言与 bench 9 用例；合计 752 用例 / 1,717,757 断言。ASan 0 告警，Release `/W4` 零警告。
+最终一轮测试结果（2026-11-27，v1.4.5）：Debug / Release / ASan-RelWithDebInfo 三配置
+**14/14 测试目标 100% 通过**（`docs/evidence/v145_ctest_*.log`，Release 94.5 s / Debug 122.7 s /
+ASan 134.0 s）。Release 下单元/UI/ACP/工具链/bench 共 **759 个用例、1,717,943 条断言**（PieceTable 随机一致性
+对照占 96.8 万条，fuzz 6 用例 727,934 条随机断言）。ASan 0 告警，Release `/W4` 零警告。
 详细数字见 `docs/ACCEPTANCE.md` §6（以该表为准）。
 
 > **体积门禁**：发布产物 `NotePadLiteIDE.exe` 必须 ≤ `6,500 KB`（`SIZE-R8-01`）。该门禁同时由
 > `tests/ui/ui_binary_size_test.cpp`（Release 断言）、`tools/package.ps1`（打包前后双校验）与
-> `tools/verify_all.sh` 强制执行。实测 v1.4.4：standalone `6,417.5 KB` / portable `6,433.5 KB`（余量仅 82.5/66.5 KB，已贴红线）。
+> `tools/verify_v145.sh` 强制执行。实测 v1.4.5：standalone `6,354.5 KB`（余量 145.5 KB）/ portable `6,369.5 KB`（余量 130.5 KB），双 EXE 相对 v1.4.4 净缩小 63.0/64.0 KB。
 
 ### 2.3 双形态打包（Q-05 / `NPIDE_STANDALONE_EMBED_ONLY`）
 
@@ -410,7 +445,7 @@ ctest --test-dir build/debug -C Debug --output-on-failure   # 全量
 ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 ```
 
-验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-105`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
+验收矩阵（`AC-01`~`AC-16`、`RAC-01`~`RAC-111`、`SV-01`~`SV-14`）实测结果记录于 `docs/ACCEPTANCE.md`。
 
 ---
 
@@ -427,6 +462,18 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
   `SR-18`）** 详见 `docs/REMEDIATION-REPORT.md` §12。
 - `tools/capture_v130_matrix.sh` 生成 30+ 张截图，对全部代码截图执行像素色彩断言，并强制校验
   字体下拉/全部标签下拉/快捷键映射弹层/折叠前后差异/设置 4 子页互异等交互证据。
+
+## 5.1 v1.4.5 十四次审查修复要点
+
+- **渲染裁剪（`UX-DROP-MICA-01`/`BR-111`）**：Mica/DirectComposition 与 `experimentalMica` 配置全链路
+  移除，纯 `HwndRenderTarget` + 暗色标题栏/圆角；导入表 `d3d11/dcomp/dxgi` 归零，旧配置静默兼容。
+- **安全（`LIVE-R14-01`/`SR-36`）**：`CanonicalExisting` 祖先回溯 + 物理路径拼接（fail-closed），
+  `ResolveWorkspacePath` 返回真实物理路径，保存期逐级建目录并每级复核边界。
+- **并发（`LIVE-R14-02`）**：`queueUiTask` 严格 UI 线程所有权 + 可合并低优通道，关键任务零丢弃。
+- **交互/协议（`LIVE-R14-03/04/05`）**：末标签零抢焦点、单文件项目自动启桥、双档 `-32002` 预拒、
+  冲突回滚新开标签、`Ctrl+Z` 提示单点拥有、PID 防溢出与会话令牌擦除。
+- **减脂（`RULE-PERF-SIZE-01`/`RAC-106`）**：内嵌查询/语法 bundle 构建期 LZMS 压缩 + 懒解压，
+  `.rdata -70.8 KB`，双 EXE 净缩 63.0/64.0 KB。
 
 ## 5.1 v1.4.4 十三次审查修复要点
 
@@ -516,11 +563,12 @@ ctest --test-dir build/asan  -C RelWithDebInfo -R fuzz      # ASan 压测
 - **解析表懒解压的内存行为**：每种语言首次打开时把其解析表解压进一个堆块（最大 C# 约 7 MB）并常驻，
   **未使用的语言不占内存**——空载私有内存实测 30.3 MB（v1.2.0 为 31.5–34.5 MB），同时打开多种重型
   语言时进程内存随语言数增加。详见 `docs/ARCHITECTURE.md` §14.1。
-- **渲染与内存**：产品默认使用 **HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、
+- **渲染与内存**：产品使用 **不透明 HWND 渲染**（Release 实测启动 67–71 ms、空闲修剪后工作集 16–17 MB、
   私有内存 29–31 MB），并实现「首帧后空闲工作集修剪 + 按需懒加载」以满足 `NFR-01`（启动 < 150 ms、
-  空载工作集 < 30 MB）。**真 Mica**（DirectComposition 透明合成）已实现但作为显式 opt-in：设置环境变量
-  `NPIDE_RENDERER=composition` 启用（实测启动约 214–244 ms、私有内存约 58 MB，故不作为默认，取舍原因：
-  `NFR-01` P0 优先于 `UI-DEF-05` P1 视觉项）。详见 `docs/ACCEPTANCE.md`。
+  空载工作集 < 30 MB）。v1.4.5 已彻底舍弃实验性半透明 Mica / DirectComposition 渲染栈：不再链接
+  `d3d11.lib`/`dxgi.lib`/`dcomp.lib`，`NPIDE_RENDERER` 环境变量不再切换渲染后端，窗口仅保留暗色标题栏
+  （`DWMWA_USE_IMMERSIVE_DARK_MODE`）与 Win11 圆角（`DWMWA_WINDOW_CORNER_PREFERENCE`）。详见
+  `docs/ACCEPTANCE.md`。
 - **LSP**：采用“自动发现主机已装服务器”策略（`Q-03`），不捆绑任何 LSP 二进制；未安装 `clangd` /
   `lua-language-server` 时自动降级为纯本地 Tree-sitter 能力。v1.0.1 已用官方 `lua-language-server 3.19.2`
   完成真实端到端联调（Ready/诊断/补全/进程清理），该二进制仅用于测试，不随产品分发。

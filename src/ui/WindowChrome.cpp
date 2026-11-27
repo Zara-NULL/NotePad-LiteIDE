@@ -27,18 +27,6 @@ constexpr int kDwmwcpRound = 2;
 constexpr int kDwmwcpRound = static_cast<int>(DWMWCP_ROUND);
 #endif
 
-#ifndef DWMWA_SYSTEMBACKDROP_TYPE
-constexpr DWORD kDwmwaSystemBackdropType = 38;
-#else
-constexpr DWORD kDwmwaSystemBackdropType = static_cast<DWORD>(DWMWA_SYSTEMBACKDROP_TYPE);
-#endif
-#ifndef DWMSBT_MAINWINDOW
-constexpr int kDwmsbtMainWindow = 2;  // Mica
-#else
-constexpr int kDwmsbtMainWindow = static_cast<int>(DWMSBT_MAINWINDOW);
-#endif
-
-constexpr DWORD kDwmwaMicaEffect = 1029;  // pre-22H2 fallback attribute
 constexpr const wchar_t* kPersonalizeKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
@@ -46,27 +34,17 @@ constexpr const wchar_t* kPersonalizeKey =
 
 void WindowChrome::attach(HWND window) { window_ = window; }
 
-bool WindowChrome::applyBackdrop(bool darkTheme) {
-    if (window_ == nullptr) return false;
+void WindowChrome::applyBackdrop(bool darkTheme) {
+    if (window_ == nullptr) return;
     dark_ = darkTheme;
     BOOL dark = darkTheme ? TRUE : FALSE;
     ::DwmSetWindowAttribute(window_, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
     const int corner = kDwmwcpRound;
     ::DwmSetWindowAttribute(window_, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
-
-    const int backdrop = kDwmsbtMainWindow;
-    HRESULT hr = ::DwmSetWindowAttribute(window_, kDwmwaSystemBackdropType, &backdrop,
-                                         sizeof(backdrop));
-    if (FAILED(hr)) {
-        // Windows 10 / older Windows 11 fallback: plain solid chrome.
-        micaActive_ = false;
-        return false;
-    }
-    BOOL mica = TRUE;
-    ::DwmSetWindowAttribute(window_, kDwmwaMicaEffect, &mica, sizeof(mica));
-    micaActive_ = true;
+    // The client area is fully painted by the opaque Direct2D render target, so
+    // the one-pixel frame extension is all that is needed for the DWM shadow
+    // and the rounded corners.
     extendFrame();
-    return true;
 }
 
 void WindowChrome::setDarkMode(bool dark) {
@@ -76,9 +54,9 @@ void WindowChrome::setDarkMode(bool dark) {
     ::DwmSetWindowAttribute(window_, kDwmwaUseImmersiveDarkMode, &value, sizeof(value));
 }
 
-void WindowChrome::extendFrame(bool fullWindow) {
+void WindowChrome::extendFrame() {
     if (window_ == nullptr) return;
-    const MARGINS margins = fullWindow ? MARGINS{-1, -1, -1, -1} : MARGINS{1, 1, 1, 1};
+    const MARGINS margins{1, 1, 1, 1};
     ::DwmExtendFrameIntoClientArea(window_, &margins);
 }
 

@@ -219,11 +219,12 @@ void TabBar::ensureIndexVisible(int index) {
 void TabBar::paint(D2DContext& context) {
     if (bounds_.empty()) return;
     const Theme& theme = theme_->theme();
-    // Tab strip background inherits the title bar gradient from the shell; just
-    // paint a subtle translucent tint so the Mica-like gradient shows through.
+    // v1.4.5 (UX-DROP-MICA-01 / BR-111): the tab strip is an opaque band in the
+    // active theme (the old 55% alpha tint only existed to let the removed
+    // backdrop show through the shell).
     updateOverflow();
     const float dim = chromeOpacity_;
-    context.fillRect(bounds_, WithAlpha(theme.tabBarBackground, 0.55f * dim));
+    context.fillRect(bounds_, DimColor(theme.tabBarBackground, dim));
     context.pushClip(bounds_);
 
     const float areaRight = tabAreaRight();

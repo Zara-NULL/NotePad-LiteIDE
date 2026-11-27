@@ -160,7 +160,16 @@ void SyncAnalyzerLanguage(const std::shared_ptr<TextDocument>& document, Documen
 
 // ---------------------------------------------------------------- tabs
 
-void MainWindow::newDocument(const std::string& initialText) {
+// v1.4.5 (T2.1 / BR-112 / RAC-110-①): the single counted ::SetFocus(hwnd_) entry
+// point for the document/tab creation paths. Keeping it in one place lets the UI
+// regression assert that closing the last tab through the live-bridge (quiet)
+// path never steals focus while the interactive GUI path still focuses.
+void MainWindow::focusEditor() {
+    ++focusCallCount_;
+    ::SetFocus(hwnd_);
+}
+
+void MainWindow::newDocument(const std::string& initialText, bool focusWindow) {
     int untitledIndex = 1;
     for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
         const auto& document = tabs_[static_cast<std::size_t>(i)].document;
@@ -185,7 +194,9 @@ void MainWindow::newDocument(const std::string& initialText) {
     updateWindowTitle();
     updateStatusBar();
     relayoutAndPaint();
-    if (initialText.empty()) ::SetFocus(hwnd_);
+    // v1.4.5 (T2.1 / BR-112): background callers (the live-agent close path) pass
+    // focusWindow=false and must never call ::SetFocus(hwnd_).
+    if (focusWindow) focusEditor();
 }
 
 void MainWindow::openFile(const std::filesystem::path& path,
@@ -244,7 +255,11 @@ void MainWindow::openFile(const std::filesystem::path& path,
     updateRecentFiles(absolute);
     if (services_->fileWatcher != nullptr) {
         services_->fileWatcher->watchFile(absolute, [this](const FileWatcher::Event&) {
-            queueUiTask([this]() { pollExternalChanges(); });
+            // v1.4.5 (LIVE-R14-02 / SR-36): an external-change notification is an
+            // ordinary status refresh (pollExternalChanges() re-reads every watched
+            // file), so it collapses through the coalescable channel instead of
+            // queueing one critical task per filesystem event.
+            queueUiTaskCoalescable([this]() { pollExternalChanges(); });
         });
     }
     if (services_->symbolIndex != nullptr && document->language() != LanguageId::PlainText) {
@@ -597,7 +612,7 @@ void MainWindow::saveActiveAs() {
     relayoutAndPaint();
 }
 
-bool MainWindow::closeTab(int index, bool force) {
+bool MainWindow::closeTab(int index, bool force, bool focusWindow) {
     if (settingsVisible_ && index == static_cast<int>(tabs_.size())) { closeSettingsTab(); return true; }
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return false;
     TabState& tab = tabs_[static_cast<std::size_t>(index)];
@@ -643,7 +658,12 @@ bool MainWindow::closeTab(int index, bool force) {
     tabs_.erase(tabs_.begin() + index);
     if (tabs_.empty()) {
         activeTab_ = -1;
-        newDocument();
+        // v1.4.5 (T2.1 / BR-112 / RAC-110-①): rebuild the mandatory blank buffer
+        // with the caller's focus policy. The live-bridge close path passes
+        // focusWindow=false so closing the last tab from a background agent can
+        // never steal the foreground focus; every GUI call site keeps the old
+        // default (focusWindow=true).
+        newDocument({}, focusWindow);
         return true;
     }
     if (activeTab_ > index) {
@@ -1074,6 +1094,15 @@ void MainWindow::scanProjectForFile(const std::filesystem::path& file) {
         fileTree_.setRoot(workspaceRoot_);
     }
     updateTrustBanner();
+    // v1.4.5 (LIVE-R14-03 / BR-112 / RAC-110-②): a single-file launch only learns
+    // its real project root here (after the startup target loop). Rebind the
+    // opt-in live-agent pipe so the external agent interface works for single-file
+    // projects too. restartLiveAgentBridgeForWorkspace() re-checks the opt-in
+    // switch and the workspace trust itself; benchmark mode never starts listeners.
+    if (!options_.benchmarkMode && services_ != nullptr &&
+        services_->settings.acp.externalAgentApi && !workspaceRoot_.empty()) {
+        restartLiveAgentBridgeForWorkspace();
+    }
     if (services_->symbolIndex != nullptr && workspaceTrusted() &&
         services_->settings.enableWorkspaceIndex) {
         ensureWorkspaceIndexStarted();
@@ -1084,6 +1113,61 @@ void MainWindow::scanProjectForFile(const std::filesystem::path& file) {
     }
     applyPreferredDependencyFiles();
     if (TabState* tab = activeTab()) notifyLspDocumentOpen(*tab);
+}
+
+// ---------------------------------------------------------------- v1.4.5 hooks
+// T2.1 / RAC-110: HWND-free hooks that drive the production document/focus/bridge
+// paths above (no re-implementation of the policy in the test).
+
+bool MainWindow::NewDocumentForTest(const std::string& initialText) {
+    const std::size_t before = tabs_.size();
+    newDocument(initialText);
+    return tabs_.size() == before + 1;
+}
+
+bool MainWindow::CloseLastTabForTest() {
+    if (tabs_.empty()) return false;
+    // Interactive GUI semantics: the default focusWindow=true must still focus.
+    return closeTab(static_cast<int>(tabs_.size()) - 1, /*force=*/true);
+}
+
+bool MainWindow::CloseLastTabQuietlyForTest() {
+    if (tabs_.empty()) return false;
+    // Live-bridge semantics: closeTabQuietly() passes focusWindow=false.
+    return closeTabQuietly(static_cast<int>(tabs_.size()) - 1, /*force=*/true, nullptr);
+}
+
+bool MainWindow::TabModifiedForTest(int index) const {
+    if (index < 0 || index >= static_cast<int>(tabs_.size())) return false;
+    const TabState& tab = tabs_[static_cast<std::size_t>(index)];
+    return tab.document && tab.document->modified();
+}
+
+bool MainWindow::IsPathOpenForTest(const std::string& utf8Path) const {
+    if (utf8Path.empty()) return false;
+    const std::filesystem::path absolute =
+        npide::path::AbsolutePath(std::filesystem::path(npide::path::PathFromUtf8(utf8Path)));
+    return findTabForPath(absolute) >= 0;
+}
+
+void MainWindow::SetWorkspaceRootForTest(const std::string& utf8Root) {
+    workspaceRoot_ = utf8Root.empty()
+                         ? std::filesystem::path()
+                         : npide::path::AbsolutePath(
+                               std::filesystem::path(npide::path::PathFromUtf8(utf8Root)));
+    projectScanned_ = true;
+}
+
+std::string MainWindow::WorkspaceRootForTest() const {
+    if (workspaceRoot_.empty()) return {};
+    return npide::path::PathToUtf8(workspaceRoot_);
+}
+
+void MainWindow::ScanProjectForFileForTest(const std::string& utf8File) {
+    if (utf8File.empty()) return;
+    const std::filesystem::path absolute =
+        npide::path::AbsolutePath(std::filesystem::path(npide::path::PathFromUtf8(utf8File)));
+    scanProjectForFile(absolute);
 }
 
 }  // namespace npide::ui

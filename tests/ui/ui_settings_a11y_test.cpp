@@ -59,7 +59,6 @@ public:
         tab_.initialize(&services_.fonts(), &services_.theme(), nullptr);
         (void)context_.initialize(owner_.hwnd(), nullptr);
         AppSettings settings;
-        settings.experimentalMica = false;
         settings.overlayScrollbars = false;
         settings.editor.tabSize = 4;
         settings.editor.fontSize = 12.0f;
@@ -240,30 +239,26 @@ TEST_CASE("SettingsTab filtering is case-insensitive and compact",
     INFO("unfiltered hits=" << unfilteredHits << " maxScroll=" << unfilteredMaxScroll);
     REQUIRE(unfilteredMaxScroll > 0.0f);  // the Appearance page is taller than the viewport
 
-    // lower-case "mica" must match the upper-case Mica label.
-    fixture.tab().setFilterText("mica");
-    const int lowerHits = Paint(fixture, area);
-    const float lowerMaxScroll = fixture.tab().maxScrollForTest();
-    CHECK(lowerHits < unfilteredHits);
-    CHECK(lowerHits >= 6);  // chrome hits are always present
-    CHECK(lowerMaxScroll == 0.0f);  // compact: hidden rows no longer take space
+    // v1.4.5 (UX-DROP-MICA-01): the only surface row left is the overlay
+    // scrollbar switch; filter by its CJK label to prove compact filtering.
+    fixture.tab().setFilterText("滚动条");
+    const int filteredHits = Paint(fixture, area);
+    const float filteredMaxScroll = fixture.tab().maxScrollForTest();
+    CHECK(filteredHits < unfilteredHits);
+    CHECK(filteredHits >= 6);  // chrome hits are always present
+    CHECK(filteredMaxScroll == 0.0f);  // compact: hidden rows no longer take space
 
-    // Upper-case "MICA" behaves identically.
-    fixture.tab().setFilterText("MICA");
-    const int upperHits = Paint(fixture, area);
-    CHECK(upperHits == lowerHits);
-    CHECK(fixture.tab().maxScrollForTest() == 0.0f);
-
-    // The filtered Mica row is still clickable; its compacted position comes
-    // from the real recorded hit region (hidden rows keep no slot).
-    RectF micaRow{};
-    REQUIRE(fixture.tab().hitRectForTest(502 /*ActionMica*/, &micaRow));
-    CHECK_FALSE(micaRow.empty());
-    RectF filteredOverlay{};
-    CHECK_FALSE(fixture.tab().hitRectForTest(403 /*ActionOverlayScrollbars*/, &filteredOverlay));
-    const bool micaBefore = fixture.tab().settingsForTest().experimentalMica;
-    CHECK(ClickLeft(fixture.tab(), CenterOf(UiWidgetKit::switchBox(micaRow))));
-    CHECK(fixture.tab().settingsForTest().experimentalMica != micaBefore);
+    // The filtered row is still clickable; its compacted position comes from the
+    // real recorded hit region (hidden rows keep no slot).
+    RectF overlayRow{};
+    REQUIRE(fixture.tab().hitRectForTest(403 /*ActionOverlayScrollbars*/, &overlayRow));
+    CHECK_FALSE(overlayRow.empty());
+    const bool overlayBefore = fixture.tab().settingsForTest().overlayScrollbars;
+    CHECK(ClickLeft(fixture.tab(), CenterOf(UiWidgetKit::switchBox(overlayRow))));
+    CHECK(fixture.tab().settingsForTest().overlayScrollbars != overlayBefore);
+    // The retired experimental-translucency switch (action id 502) is gone.
+    RectF retiredMicaRow{};
+    CHECK_FALSE(fixture.tab().hitRectForTest(502, &retiredMicaRow));
 
     // "LSP" (upper-case) must match the Intelligence page label and "lsp" too.
     fixture.tab().setFilterText("");
@@ -296,9 +291,10 @@ TEST_CASE("SettingsTab font dropdown never loses a custom font family",
     // Changing an unrelated setting must not reset the custom family.
     fixture.tab().setFilterText("");
     NavigateTo(fixture, area, 0 /*Appearance*/);
-    RectF micaRow{};
-    REQUIRE(fixture.tab().hitRectForTest(502 /*ActionMica*/, &micaRow));
-    (void)ClickLeft(fixture.tab(), CenterOf(UiWidgetKit::switchBox(micaRow)));
+    RectF overlayRow{};
+    REQUIRE(fixture.tab().hitRectForTest(403 /*ActionOverlayScrollbars*/, &overlayRow));
+    CHECK_FALSE(overlayRow.empty());
+    (void)ClickLeft(fixture.tab(), CenterOf(UiWidgetKit::switchBox(overlayRow)));
     CHECK(fixture.tab().settingsForTest().editor.fontFamily == "My Custom Coding Font");
 
     // v1.3.0 BR-57: a mouse click on the dropdown now asks the host for the real

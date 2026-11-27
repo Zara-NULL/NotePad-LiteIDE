@@ -26,17 +26,35 @@ namespace npide::acp {
 //     `node_modules`, ...) or a Win32 reserved device name;
 //   * the canonical (junction-resolved) target never escapes the canonical
 //     root, so a symlink planted inside the workspace cannot reach outside it.
+//     v1.4.5 (T1.1 / SR-36 / RAC-108) is FAIL-CLOSED: when the canonical form
+//     cannot be resolved the request is rejected (never the lexical fallback).
 //
-// `resolved` receives the absolute UTF-8 path. On rejection `error` receives a
+// `resolved` receives the canonical absolute UTF-8 path (the real physical path
+// that must be used for the actual read/write). On rejection `error` receives a
 // short reason that is safe to send back to the agent (it never echoes secrets).
 bool ResolveWorkspacePath(const std::filesystem::path& workspaceRoot,
                           std::string_view requested, std::filesystem::path* resolved,
                           std::string* error);
 
 // True when `path` is inside the workspace root (lexical + canonical check, no
-// component blacklist). Used for cwd validation of terminal/create.
+// component blacklist). v1.4.5: an unresolvable path is never inside.
 bool IsInsideWorkspace(const std::filesystem::path& workspaceRoot,
                        const std::filesystem::path& path);
+
+// v1.4.5 (T1.1 / SR-36 / RAC-108): TOCTOU-safe parent-directory creation for the
+// save/whole-document write path. `targetPath` must resolve below the trusted
+// workspace root; every missing directory is created ONE level at a time and the
+// canonical form of each level is re-resolved and re-checked right after it
+// exists, so a junction planted between the earlier ResolveWorkspacePath() and
+// the actual write is detected before a byte is written. Only the directories
+// created by this call are removed when a level is rejected. On success
+// `resolvedTarget` receives the canonical target path to write to. Boundary
+// failures start with "path escapes the workspace root" or "path resolves
+// outside the workspace root".
+bool CreateWorkspaceParentDirectories(const std::filesystem::path& workspaceRoot,
+                                      const std::filesystem::path& targetPath,
+                                      std::filesystem::path* resolvedTarget,
+                                      std::string* error);
 
 // Workspace-relative display form ("src/main.cpp"); falls back to the absolute
 // UTF-8 path when the file is outside the root.

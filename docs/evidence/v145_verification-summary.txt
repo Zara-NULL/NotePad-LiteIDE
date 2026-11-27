@@ -1,0 +1,31 @@
+NotePad-LiteIDE v1.4.5 - v1.4.5 (十四次审查) verification
+host: Msys / 2026-11-27 18:57:04
+cmake: D:\VS2026\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin
+python: C:\Users\31162\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe
+=== build + ctest: release ===
+
+Total Test time (real) =  94.53 sec
+== artifact
+-rwxr-xr-x 1 31162 197609 6522368 Nov 27 18:58 build/release/Release/NotePadLiteIDE.exe
+=== build + ctest: debug ===
+
+Total Test time (real) = 122.70 sec
+== artifact
+-rwxr-xr-x 1 31162 197609 19727360 Nov 27 19:01 build/debug/Debug/NotePadLiteIDE.exe
+=== build + ctest: asan ===
+
+Total Test time (real) = 133.99 sec
+== artifact
+-rwxr-xr-x 1 31162 197609 11302400 Nov 27 19:05 build/asan/RelWithDebInfo/NotePadLiteIDE.exe
+=== per-target Catch2 counts (Release) ===
+Release totals: 591 test cases / 1708169 assertions
+=== npide_bench (Release) ===
+release bench exit=0 [toolchain-bench] env_bringup_saved_ms=1390.1 [toolchain-bench] total_saved_ms=1367.0 All tests passed (8 assertions in 1 test case) 
+=== npide_bench (ASan) ===
+asan bench exit=0 [toolchain-bench] env_bringup_saved_ms=1369.8 [toolchain-bench] total_saved_ms=1369.5 All tests passed (8 assertions in 1 test case) 
+=== app --benchmark cold start / memory (RAC-106) ===
+cold_start: min=87.77 median=94.63 max=100.49 under150=8/8
+ws_idle_mb: min=17.85 median=19.05 max=19.20 under150=8/8
+private_idle_mb: min=25.38 median=33.96 max=35.56 under150=8/8
+=== SUMMARY ===
+OVERALL: PASS

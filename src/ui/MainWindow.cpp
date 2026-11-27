@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Main window: lifecycle, custom Mica chrome, layout, painting and input route.
+// Main window: lifecycle, custom opaque chrome, layout, painting and input route.
 #include "ui/MainWindow.hpp"
 
 #include "acp/LiveAgentBridge.hpp"
@@ -164,6 +164,10 @@ MainWindow::MainWindow(HINSTANCE instance, const app::CommandLineOptions& option
     : instance_(instance), services_(services), options_(options) {
     ::QueryPerformanceFrequency(reinterpret_cast<LARGE_INTEGER*>(&qpcFrequency_));
     ::QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&qpcStart_));
+    // v1.4.5 (LIVE-R14-02 / SR-36 / RAC-109): the UI thread is the thread that
+    // constructs the window (App creates it on the process's main thread). Only
+    // this thread may ever execute a queued UI callback.
+    uiThreadId_ = ::GetCurrentThreadId();
     if (services_ == nullptr) {
         static UiServices fallback;
         services_ = &fallback;
@@ -216,16 +220,6 @@ bool MainWindow::RouteSystemKeyForTest(UINT virtualKey, bool altDown) {
     return virtualKey == VK_F4 || virtualKey == VK_SPACE || virtualKey == VK_TAB;
 }
 
-bool MainWindow::ShouldRequestComposition(bool experimentalMica,
-                                         const wchar_t* rendererEnvOverride) {
-    if (rendererEnvOverride != nullptr && rendererEnvOverride[0] != L'\0') {
-        const wchar_t first = rendererEnvOverride[0];
-        if (first == L'c' || first == L'C') return true;
-        if (first == L'h' || first == L'H') return false;
-    }
-    return experimentalMica;
-}
-
 int MainWindow::run(int showCommand) {
     if (!registerWindowClass()) return 1;
     if (!createWindow()) return 1;
@@ -268,17 +262,10 @@ bool MainWindow::createWindow() {
     const int workHeight = std::max<LONG>(240, workArea.bottom - workArea.top - 24);
     const int initialWidthPx = std::min(requestedWidthPx, static_cast<int>(workWidth));
     const int initialHeightPx = std::min(requestedHeightPx, static_cast<int>(workHeight));
-    // FUNC-R5-03 / v1.1.1: experimental Mica setting is the default; the
-    // NPIDE_RENDERER environment variable remains the highest-priority override
-    // (composition/hwnd). Only composition needs WS_EX_NOREDIRECTIONBITMAP.
-    wchar_t rendererOverride[32]{};
-    const DWORD rendererLength =
-        ::GetEnvironmentVariableW(L"NPIDE_RENDERER", rendererOverride, 32);
-    const wchar_t* rendererOverridePtr = rendererLength > 0 ? rendererOverride : nullptr;
-    const bool requestComposition = ShouldRequestComposition(
-        services_->settings.experimentalMica, rendererOverridePtr);
-    const DWORD windowExStyle = requestComposition ? WS_EX_NOREDIRECTIONBITMAP : 0;
-    hwnd_ = ::CreateWindowExW(windowExStyle, kWindowClass, L"NotePad-LiteIDE", WS_OVERLAPPEDWINDOW,
+    // v1.4.5 (UX-DROP-MICA-01 / BR-111): the window is a plain opaque HWND; the
+    // former composition back-end needed WS_EX_NOREDIRECTIONBITMAP, and the
+    // NPIDE_RENDERER environment variable must not switch renderers any more.
+    hwnd_ = ::CreateWindowExW(0, kWindowClass, L"NotePad-LiteIDE", WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, initialWidthPx, initialHeightPx,
                               nullptr, nullptr, instance_, this);
     if (hwnd_ == nullptr) return false;
@@ -358,16 +345,8 @@ bool MainWindow::createWindow() {
     }
     fonts_.initialize(d2d_.dwriteFactory(), services_->settings.editor, static_cast<float>(dpi_) / 96.0f);
     icons_.initialize(&d2d_);
-    // If the composition renderer could not be created, drop the extended
-    // window style again so the legacy HwndRenderTarget paints correctly.
-    if (requestComposition && !d2d_.composited()) {
-        const LONG_PTR style = ::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
-        ::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE,
-                            style & ~static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP));
-    }
     chrome_.attach(hwnd_);
     chrome_.applyBackdrop(theme_.effectiveDark());
-    chrome_.extendFrame(d2d_.composited());
     // R1.2 / UI-DEF-02: force a WM_NCCALCSIZE so the native non-client caption
     // is removed (otherwise the system title bar stacks above the custom one).
     ::SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
@@ -513,7 +492,6 @@ void MainWindow::initializeSubsystems() {
         [this](RectF anchor) { showAllTabsMenu(anchor); }});
     menuBar_.initialize(&fonts_, &theme_);
     menuBar_.setIconAssets(&icons_);
-    menuBar_.setTranslucent(d2d_.composited());
     menuBar_.setDelegate(MenuBar::Delegate{
         [this](Command command) { return commands_.isChecked(command); },
         [this](Command command) { return commands_.canExecute(command); },
@@ -826,7 +804,6 @@ void MainWindow::initializeSubsystems() {
     // only after session + command-line targets resolved the real workspace root,
     // so the manifest advertises the folder the user actually opened. Disabled by
     // default (fail-closed).
-    if (!options_.benchmarkMode) startLiveAgentBridge();
     if (skippedTargets > 0) {
         setTransientMessage("已忽略 " + std::to_string(skippedTargets) +
                             " 个无法识别的命令行路径（含空格请用引号包裹）");
@@ -835,6 +812,13 @@ void MainWindow::initializeSubsystems() {
     if (workspaceRoot_.empty() && activeTab_ >= 0 && tabs_[static_cast<std::size_t>(activeTab_)].document) {
         scanProjectForFile(tabs_[static_cast<std::size_t>(activeTab_)].document->path());
     }
+    // v1.4.5 (LIVE-R14-03 / BR-112 / RAC-110-②): start the live-agent interface
+    // AFTER scanProjectForFile() resolved a single-file launch's project root. The
+    // v1.4.4 order started the bridge first, so a single-file startup bound it to
+    // the still-empty root (startLiveAgentBridge() early-returns) and the later
+    // scan never rebound it. scanProjectForFile() also rebinds internally when the
+    // root is discovered; this call is idempotent (early-return while running).
+    if (!options_.benchmarkMode) startLiveAgentBridge();
     updateTabStrip();
     updateWindowTitle();
     updateStatusBar();
@@ -863,8 +847,11 @@ void MainWindow::initializeSubsystems() {
         // v1.4.0 (BR-73 / LSP-R9-03): per-language state changes refresh the status
         // bar and an open diagnostics panel immediately. The callback can fire from
         // a worker thread, so hop back to the UI queue.
+        // v1.4.5 (LIVE-R14-02 / SR-36): this is an ordinary status refresh, so it
+        // uses the coalescable low-priority channel (a burst collapses to the
+        // newest state) instead of the never-dropped critical queue.
         services_->lsp->setStatusChangedCallback([this]() {
-            queueUiTask([this]() {
+            queueUiTaskCoalescable([this]() {
                 updateStatusBar();
                 if (lspPanel_ && lspPanel_->visible()) lspPanel_->refresh();
                 invalidateAll();
@@ -1403,40 +1390,71 @@ void MainWindow::onTimer(UINT_PTR timerId) {
 }
 
 void MainWindow::onQueuedTasks() {
+    // v1.4.5 (LIVE-R14-02 / SR-36): draining is UI-thread-only. Production reaches
+    // here from the window procedure (or the benchmark/self-test on the UI thread);
+    // a defensive non-UI caller re-posts and leaves the queue intact rather than
+    // executing UI callbacks off-thread.
+    if (::GetCurrentThreadId() != uiThreadId_) {
+        if (hwnd_ != nullptr) ::PostMessageW(hwnd_, kMessageQueuedTasks, 0, 0);
+        return;
+    }
     std::vector<std::function<void()>> tasks;
+    std::function<void()> coalescable;
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
         tasks.swap(pendingTasks_);
+        coalescable = std::move(coalescableTask_);
+        coalescableTask_ = nullptr;
     }
     for (auto& task : tasks) {
-        if (quitting_) break;
+        if (quitting_) return;
         if (task) task();
     }
-    if (!tasks.empty() && !quitting_ && hwnd_ != nullptr && ::IsWindow(hwnd_) != 0) {
+    // The coalescable refresh runs after the critical queue so it observes the
+    // final state those callbacks produced.
+    if (coalescable && !quitting_) coalescable();
+    if ((!tasks.empty() || coalescable) && !quitting_ && hwnd_ != nullptr &&
+        ::IsWindow(hwnd_) != 0) {
         relayoutAndPaint();
     }
 }
 
 void MainWindow::queueUiTask(std::function<void()> task) {
     if (!task) return;
-    bool runInline = false;
+    // v1.4.5 (LIVE-R14-02 / SR-36 / RAC-109): synchronous execution is allowed
+    // ONLY on the UI thread. Every other caller - live-agent bridge, LSP, build,
+    // file watcher - is enqueued under taskMutex_ and posted. The queue is never
+    // capped/evicted and the callback is never run on the producer thread (the
+    // v1.4.4 runInline fallback that raced tabs_/PieceTable/D2DContext is gone).
+    if (::GetCurrentThreadId() == uiThreadId_) {
+        if (!quitting_) task();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
-        if (ShouldInlineUiTask(pendingTasks_.size())) {
-            // v1.4.4 (LIVE-R13-12): the v1.4.3 code silently erased the oldest
-            // task once the queue passed 512 entries, which dropped live-agent
-            // host tasks and stalled the JSON-RPC request for the full 30 s
-            // timeout. Never evict: at the cap the producer runs this task
-            // synchronously *outside* the lock so onQueuedTasks()/flushUiTasks()
-            // can keep draining without deadlocking on taskMutex_.
-            runInline = true;
+        pendingTasks_.push_back(std::move(task));
+    }
+    if (hwnd_ != nullptr) ::PostMessageW(hwnd_, kMessageQueuedTasks, 0, 0);
+}
+
+void MainWindow::queueUiTaskCoalescable(std::function<void()> task) {
+    if (!task) return;
+    if (::GetCurrentThreadId() == uiThreadId_) {
+        if (!quitting_) task();
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(taskMutex_);
+        if (coalescableTask_) {
+            // Newest state wins; the replaced callback is only an ordinary refresh.
+            coalescableTask_ = std::move(task);
+        } else if (pendingTasks_.size() >= kCoalescableQueueSoftLimit) {
+            // Saturated: absorb the refresh into the single slot instead of
+            // growing the unbounded critical queue.
+            coalescableTask_ = std::move(task);
         } else {
             pendingTasks_.push_back(std::move(task));
         }
-    }
-    if (runInline) {
-        if (!quitting_) task();
-        return;
     }
     if (hwnd_ != nullptr) ::PostMessageW(hwnd_, kMessageQueuedTasks, 0, 0);
 }
@@ -1450,6 +1468,11 @@ void MainWindow::flushUiTasks() { onQueuedTasks(); }
 // stop->start cycle. The opt-in switch and the "no workspace => no listener"
 // rule are both preserved; when the interface is disabled we only stop.
 void MainWindow::restartLiveAgentBridgeForWorkspace() {
+    // v1.4.5 (LIVE-R14-03 / BR-112 / RAC-110-②): observable rebind counter so the
+    // HWND-free UI regression can prove scanProjectForFile() re-binds the bridge
+    // to the discovered root. Only touched on the UI thread.
+    ++bridgeRestartCount_;
+    if (bridgeStartSuppressedForTest_) return;
     stopLiveAgentBridge();
     if (services_ == nullptr) return;
     if (!services_->settings.acp.externalAgentApi) return;
@@ -1469,6 +1492,20 @@ std::size_t MainWindow::UiTaskQueueSelfTest(std::size_t count) {
     }
     flushUiTasks();
     return ran;
+}
+
+// v1.4.5 (T1.2 / RAC-109): HWND-free queue hooks driving the production paths.
+void MainWindow::QueueUiTaskForTest(std::function<void()> task) {
+    queueUiTask(std::move(task));
+}
+
+void MainWindow::QueueUiTaskCoalescableForTest(std::function<void()> task) {
+    queueUiTaskCoalescable(std::move(task));
+}
+
+std::size_t MainWindow::PendingUiTaskCountForTest() {
+    std::lock_guard<std::mutex> lock(taskMutex_);
+    return pendingTasks_.size() + (coalescableTask_ ? 1u : 0u);
 }
 
 bool MainWindow::AgentHintSurvivesStatusUpdateForTest(const std::string& message) {
@@ -1800,16 +1837,11 @@ void MainWindow::paint() {
     clientHeightDip_ = static_cast<float>(std::max<LONG>(1, client.bottom)) / scale();
     computeLayout();
     const Theme& theme = theme_.theme();
-    // Composition mode keeps the chrome translucent so the DWM Mica material is
-    // visible; the legacy renderer paints an opaque themed background.
-    if (d2d_.composited()) {
-        d2d_.clear(D2D1::ColorF(0, 0.0f));
-        d2d_.fillVerticalGradient(titleBarRect_, WithAlpha(theme.titleBarTop, 0.30f),
-                                  WithAlpha(theme.titleBarBottom, 0.18f));
-    } else {
-        d2d_.clear(theme.windowBackground);
-        d2d_.fillVerticalGradient(titleBarRect_, theme.titleBarTop, theme.titleBarBottom);
-    }
+    // v1.4.5 (UX-DROP-MICA-01 / BR-111): one opaque theme background only - the
+    // translucent title-bar gradient existed solely for the removed
+    // composition path.
+    d2d_.clear(theme.windowBackground);
+    d2d_.fillVerticalGradient(titleBarRect_, theme.titleBarTop, theme.titleBarBottom);
     tabBar_.setChromeOpacity(windowFocusDim());
     d2d_.drawLine({0.0f, kTitleBarHeight - 0.5f}, {clientWidthDip_, kTitleBarHeight - 0.5f},
                   WithAlpha(theme.windowBorder, windowFocusDim()), 1.0f);
@@ -2765,7 +2797,6 @@ void MainWindow::applyTheme() {
     const bool dark = theme_.effectiveDark();
     chrome_.setDarkMode(dark);
     chrome_.applyBackdrop(dark);
-    menuBar_.setTranslucent(d2d_.composited());
     editor_.notifyThemeChanged();
     invalidateAll();
 }
@@ -3050,9 +3081,8 @@ void MainWindow::finishBenchmark() {
     char buffer[512]{};
     std::snprintf(buffer, sizeof(buffer),
                   "NPIDE_BENCHMARK startup_first_frame_ms=%.2f ws_mb_initial=%.2f "
-                  "ws_mb_idle=%.2f private_mb_idle=%.2f renderer=%s\n",
-                  startupMs, benchmarkWsInitialMb_, wsIdleMb, privateIdleMb,
-                  d2d_.composited() ? "composition" : "hwnd");
+                  "ws_mb_idle=%.2f private_mb_idle=%.2f renderer=hwnd\n",
+                  startupMs, benchmarkWsInitialMb_, wsIdleMb, privateIdleMb);
     OutputDebugStringA(buffer);
     if (::AttachConsole(ATTACH_PARENT_PROCESS) || ::AllocConsole()) {
         HANDLE output = ::GetStdHandle(STD_OUTPUT_HANDLE);
@@ -3155,11 +3185,6 @@ void MainWindow::applySettingsFromTab(const AppSettings& settings,
         if (!configJsonDirtyInEditor()) {
             services_->settings.SaveTo(*services_->config);
             services_->config->setString("appearance.themeName", themeName);
-            if (services_->config->getBool("appearance.experimentalMica", false) !=
-                services_->settings.experimentalMica) {
-                services_->config->setBool("appearance.experimentalMica",
-                                           services_->settings.experimentalMica);
-            }
             std::string error;
             services_->config->save(&error);
         } else {

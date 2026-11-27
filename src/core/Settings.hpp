@@ -175,12 +175,14 @@ struct AppSettings {
     std::vector<std::string> manualToolchainPaths;
     // v1.1.0 GUI layout / theme switches (UQ-03 / GUI-NFR-02):
     // persisted as "layout.sidebarWidth" (clamped 200..460),
-    // "layout.panelHeight" (clamped 110..2000), "editor.overlayScrollbars"
-    // and "appearance.experimentalMica".
+    // "layout.panelHeight" (clamped 110..2000) and "editor.overlayScrollbars".
+    // v1.4.5 (UX-DROP-MICA-01 / BR-111): the experimental translucent theme
+    // setting was retired; a legacy config.json that still carries that old key
+    // keeps loading silently (unknown keys are preserved by ConfigStore and
+    // never validated by AppSettings::FromConfig).
     float sidebarWidth = 250.0f;
     float panelHeight = 220.0f;
     bool overlayScrollbars = true;
-    bool experimentalMica = false;
 
     // v1.3.0 (BR-59 / UX-R8-03): user keyboard-shortcut overrides persisted in
     // config.json as the "keybindings" object: stable command ID -> canonical

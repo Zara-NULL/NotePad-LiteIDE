@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Direct2D / DirectWrite device context implementation. Default back-end is a
-// DirectComposition swap chain (premultiplied alpha) so DWM Mica can show
-// through the custom chrome; the legacy HwndRenderTarget stays available via
-// NPIDE_RENDERER=hwnd or automatic fallback (R1.5 / UI-DEF-05).
+// Direct2D / DirectWrite device context implementation: a single opaque
+// ID2D1HwndRenderTarget back-end. v1.4.5 (UX-DROP-MICA-01 / BR-111) removed the
+// experimental translucent composition swap chain, its GPU flip-model pipeline
+// and the NPIDE_RENDERER back-end selector for good.
 #include "ui/D2DContext.hpp"
 
 #include <algorithm>
@@ -11,9 +11,6 @@
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "dcomp.lib")
 
 namespace npide::ui {
 namespace {
@@ -22,14 +19,18 @@ constexpr std::size_t kBrushCacheLimit = 256;
 
 bool IsRecreateTarget(HRESULT hr) { return hr == D2DERR_RECREATE_TARGET; }
 
-// NFR-01 P0 wins over UI-DEF-05 P1: the opaque HwndRenderTarget is the product
-// default (fastest startup / lowest private memory). The DirectComposition Mica
-// back-end is an explicit opt-in: NPIDE_RENDERER=composition.
-bool CompositionRequestedByEnvironment() {
-    wchar_t mode[32]{};
-    const DWORD count = ::GetEnvironmentVariableW(L"NPIDE_RENDERER", mode, 32);
-    if (count == 0) return false;
-    return mode[0] == L'c' || mode[0] == L'C';
+// A Direct2D hwnd render target is an opaque BGRA8 surface. The enum value is
+// pinned numerically (B8G8R8A8_UNORM == 87 in the system pixel-format table)
+// because d2d1.h names it through the swap-chain format header; spelling it out
+// here keeps this renderer free of any Composition pipeline dependency while
+// preserving the exact previous D2D1_ALPHA_MODE_IGNORE behaviour.
+using D2DPixelFormatValue = decltype(D2D1_PIXEL_FORMAT{}.format);
+
+constexpr D2D1_PIXEL_FORMAT OpaquePixelFormat() {
+    D2D1_PIXEL_FORMAT pixelFormat{};
+    pixelFormat.format = static_cast<D2DPixelFormatValue>(87);  // B8G8R8A8_UNORM
+    pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    return pixelFormat;
 }
 
 }  // namespace
@@ -41,7 +42,7 @@ bool D2DContext::initialize(HWND window, std::string* error) {
     if (!factory_) {
         D2D1_FACTORY_OPTIONS options{};
         const HRESULT hr = D2D1CreateFactory(
-            D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &options,
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &options,
             reinterpret_cast<void**>(factory_.GetAddressOf()));
         if (FAILED(hr)) {
             if (error) *error = "D2D1CreateFactory failed";
@@ -57,151 +58,10 @@ bool D2DContext::initialize(HWND window, std::string* error) {
             return false;
         }
     }
-    if (CompositionRequestedByEnvironment()) {
-        if (initializeComposition(window)) return true;
-    }
     if (!createTarget(window)) {
         if (error) *error = "no usable Direct2D render target";
         return false;
     }
-    return true;
-}
-
-bool D2DContext::initializeComposition(HWND window) {
-    releaseTarget();
-    if (!factory_ || !window) return false;
-    RECT client{};
-    ::GetClientRect(window, &client);
-    widthPx_ = static_cast<UINT>(std::max<LONG>(1, client.right - client.left));
-    heightPx_ = static_cast<UINT>(std::max<LONG>(1, client.bottom - client.top));
-    dpi_ = ::GetDpiForWindow(window);
-    if (dpi_ == 0) dpi_ = 96;
-
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-                                        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-    ::Microsoft::WRL::ComPtr<ID3D11DeviceContext> immediateContext;
-    D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_10_0;
-    const UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    HRESULT hr = ::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags,
-                                     levels, static_cast<UINT>(std::size(levels)),
-                                     D3D11_SDK_VERSION, d3dDevice_.GetAddressOf(), &featureLevel,
-                                     immediateContext.GetAddressOf());
-    if (FAILED(hr)) {
-        // Software rasterizer fallback: enough for a text editor and available
-        // on every Windows 10/11 machine (incl. remote sessions).
-        hr = ::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, deviceFlags, levels,
-                                 static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                                 d3dDevice_.GetAddressOf(), &featureLevel,
-                                 immediateContext.GetAddressOf());
-    }
-    if (FAILED(hr) || !d3dDevice_) {
-        releaseCompositionResources();
-        return false;
-    }
-    ::Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
-    hr = d3dDevice_.As(&dxgiDevice);
-    if (FAILED(hr) || !dxgiDevice) {
-        releaseCompositionResources();
-        return false;
-    }
-    ::Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice;
-    if (FAILED(factory_->CreateDevice(dxgiDevice.Get(), d2dDevice.GetAddressOf()))) {
-        releaseCompositionResources();
-        return false;
-    }
-    d2dDevice_ = d2dDevice;
-    if (FAILED(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                                               deviceContext_.GetAddressOf()))) {
-        releaseCompositionResources();
-        return false;
-    }
-    deviceContext_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    // ClearType is only valid on opaque targets; a premultiplied composition
-    // swap chain must use grayscale antialiasing for readable text.
-    deviceContext_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
-    ::Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) || !adapter) {
-        releaseCompositionResources();
-        return false;
-    }
-    ::Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory;
-    if (FAILED(adapter->GetParent(IID_PPV_ARGS(dxgiFactory.GetAddressOf()))) || !dxgiFactory) {
-        releaseCompositionResources();
-        return false;
-    }
-    DXGI_SWAP_CHAIN_DESC1 description{};
-    description.Width = widthPx_;
-    description.Height = heightPx_;
-    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    description.Stereo = FALSE;
-    description.SampleDesc.Count = 1;
-    description.SampleDesc.Quality = 0;
-    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    description.BufferCount = 2;
-    description.Scaling = DXGI_SCALING_STRETCH;
-    description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    description.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    description.Flags = 0;
-    if (FAILED(dxgiFactory->CreateSwapChainForComposition(d3dDevice_.Get(), &description, nullptr,
-                                                          swapChain_.GetAddressOf()))) {
-        releaseCompositionResources();
-        return false;
-    }
-    ::Microsoft::WRL::ComPtr<IDCompositionDevice> compositionDevice;
-    if (FAILED(::DCompositionCreateDevice(dxgiDevice.Get(), __uuidof(IDCompositionDevice),
-                                          reinterpret_cast<void**>(
-                                              compositionDevice.GetAddressOf())))) {
-        releaseCompositionResources();
-        return false;
-    }
-    compositionDevice_ = compositionDevice;
-    if (FAILED(compositionDevice_->CreateTargetForHwnd(window, TRUE,
-                                                       compositionTarget_.GetAddressOf())) ||
-        FAILED(compositionDevice_->CreateVisual(compositionVisual_.GetAddressOf()))) {
-        releaseCompositionResources();
-        return false;
-    }
-    if (FAILED(compositionVisual_->SetContent(swapChain_.Get())) ||
-        FAILED(compositionTarget_->SetRoot(compositionVisual_.Get())) ||
-        FAILED(compositionDevice_->Commit())) {
-        releaseCompositionResources();
-        return false;
-    }
-    composited_ = true;
-    target_ = deviceContext_;
-    if (!createSwapChainTargets(widthPx_, heightPx_)) {
-        releaseTarget();
-        return false;
-    }
-    brushCache_.clear();
-    gradientCache_.clear();
-    return true;
-}
-
-bool D2DContext::createSwapChainTargets(UINT widthPx, UINT heightPx) {
-    if (!composited_ || !deviceContext_ || !swapChain_) return false;
-    widthPx_ = std::max<UINT>(1, widthPx);
-    heightPx_ = std::max<UINT>(1, heightPx);
-    if (swapChainBitmap_) {
-        deviceContext_->SetTarget(nullptr);
-        swapChainBitmap_.Reset();
-    }
-    ::Microsoft::WRL::ComPtr<IDXGISurface> surface;
-    if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(surface.GetAddressOf()))) || !surface) {
-        return false;
-    }
-    const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        static_cast<float>(dpi_), static_cast<float>(dpi_));
-    if (FAILED(deviceContext_->CreateBitmapFromDxgiSurface(surface.Get(), &properties,
-                                                           swapChainBitmap_.GetAddressOf()))) {
-        return false;
-    }
-    deviceContext_->SetTarget(swapChainBitmap_.Get());
-    deviceContext_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-    deviceContext_->SetTransform(D2D1::Matrix3x2F::Identity());
     return true;
 }
 
@@ -225,10 +85,8 @@ bool D2DContext::createTarget(HWND window) {
         else if (n > 0 && mode[0] == L'd') targetType = D2D1_RENDER_TARGET_TYPE_DEFAULT;
     }
     const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        targetType,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-        static_cast<float>(dpi_), static_cast<float>(dpi_), D2D1_RENDER_TARGET_USAGE_NONE,
-        D2D1_FEATURE_LEVEL_DEFAULT);
+        targetType, OpaquePixelFormat(), static_cast<float>(dpi_), static_cast<float>(dpi_),
+        D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
     const D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
         window, D2D1::SizeU(widthPx_, heightPx_), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
     ::Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> hwndTarget;
@@ -239,7 +97,6 @@ bool D2DContext::createTarget(HWND window) {
     }
     hwndTarget_ = hwndTarget;
     target_ = hwndTarget;
-    composited_ = false;
     target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     brushCache_.clear();
@@ -247,26 +104,10 @@ bool D2DContext::createTarget(HWND window) {
     return true;
 }
 
-void D2DContext::releaseCompositionResources() {
-    if (deviceContext_) {
-        deviceContext_->SetTarget(nullptr);
-    }
-    swapChainBitmap_.Reset();
-    compositionVisual_.Reset();
-    compositionTarget_.Reset();
-    compositionDevice_.Reset();
-    swapChain_.Reset();
-    deviceContext_.Reset();
-    d2dDevice_.Reset();
-    d3dDevice_.Reset();
-    composited_ = false;
-}
-
 void D2DContext::releaseTarget() {
     brushCache_.clear();
     ellipsisSignCache_.clear();
     gradientCache_.clear();
-    releaseCompositionResources();
     hwndTarget_.Reset();
     target_.Reset();
 }
@@ -281,27 +122,12 @@ void D2DContext::shutdown() {
 void D2DContext::onSize(UINT widthPx, UINT heightPx) {
     widthPx_ = std::max<UINT>(1, widthPx);
     heightPx_ = std::max<UINT>(1, heightPx);
-    if (composited_ && swapChain_ && deviceContext_) {
-        deviceContext_->SetTarget(nullptr);
-        swapChainBitmap_.Reset();
-        if (FAILED(swapChain_->ResizeBuffers(0, widthPx_, heightPx_, DXGI_FORMAT_UNKNOWN, 0))) {
-            return;
-        }
-        createSwapChainTargets(widthPx_, heightPx_);
-        return;
-    }
     if (hwndTarget_) hwndTarget_->Resize(D2D1::SizeU(widthPx_, heightPx_));
 }
 
 bool D2DContext::onDpiChanged(float dpi, UINT widthPx, UINT heightPx) {
     const UINT newDpi = static_cast<UINT>(std::lround(dpi));
     dpi_ = newDpi == 0 ? 96 : newDpi;
-    if (composited_) {
-        if (widthPx != widthPx_ || heightPx != heightPx_) onSize(widthPx, heightPx);
-        deviceContext_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-        createSwapChainTargets(widthPx_, heightPx_);
-        return valid();
-    }
     widthPx_ = std::max<UINT>(1, widthPx);
     heightPx_ = std::max<UINT>(1, heightPx);
     if (!hwndTarget_) return createTarget(window_);
@@ -312,15 +138,6 @@ bool D2DContext::onDpiChanged(float dpi, UINT widthPx, UINT heightPx) {
 
 void D2DContext::forceDpi(UINT dpi) {
     dpi_ = dpi == 0 ? 96 : dpi;
-    if (composited_ && deviceContext_) {
-        if (swapChainBitmap_) {
-            deviceContext_->SetTarget(nullptr);
-            swapChainBitmap_.Reset();
-        }
-        deviceContext_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-        createSwapChainTargets(widthPx_, heightPx_);
-        return;
-    }
     if (hwndTarget_) {
         hwndTarget_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     }
@@ -334,34 +151,10 @@ bool D2DContext::beginDraw() {
     return true;
 }
 
-void D2DContext::presentCompositionFrame() {
-    if (!composited_ || !swapChain_) return;
-    const HRESULT hr = swapChain_->Present(0, 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        // Drop the composition path; the caller will fall back next frame.
-        releaseCompositionResources();
-        return;
-    }
-    if (compositionDevice_) compositionDevice_->Commit();
-}
-
 bool D2DContext::endDraw() {
     if (!target_ || !drawing_) return false;
     drawing_ = false;
     const HRESULT hr = target_->EndDraw();
-    if (composited_) {
-        if (FAILED(hr)) {
-            if (hr == D2DERR_RECREATE_TARGET) return createSwapChainTargets(widthPx_, heightPx_);
-            return false;
-        }
-        presentCompositionFrame();
-        if (!composited_ && hwndTarget_ == nullptr) {
-            // Composition device lost: rebuild the legacy target so rendering
-            // continues instead of going permanently black.
-            return createTarget(window_);
-        }
-        return true;
-    }
     if (SUCCEEDED(hr)) return true;
     if (IsRecreateTarget(hr)) return createTarget(window_);
     return false;

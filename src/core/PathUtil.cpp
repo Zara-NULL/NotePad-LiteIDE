@@ -104,6 +104,44 @@ std::string JoinComponents(const std::vector<std::string>& parts, std::size_t fi
     return out;
 }
 
+// One CreateFileW + GetFinalPathNameByHandleW round-trip on an existing entry
+// (file, directory, junction or symlink): returns the real physical path with
+// the "\\?\" device prefix stripped and all separators normalized. False when
+// the path does not exist or the volume does not resolve it.
+bool ResolveFinalPath(std::string_view path, std::string* out) {
+    if (out == nullptr || path.empty()) {
+        return false;
+    }
+    const std::wstring wide = Utf8ToWide(path);
+    ScopedHandle handle(::CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!handle.valid()) {
+        return false;
+    }
+    const DWORD required =
+        ::GetFinalPathNameByHandleW(handle.get(), nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (required == 0) {
+        return false;
+    }
+    std::wstring buffer(static_cast<std::size_t>(required) + 1u, L'\0');
+    const DWORD written = ::GetFinalPathNameByHandleW(
+        handle.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (written == 0 || written >= buffer.size()) {
+        return false;
+    }
+    buffer.resize(static_cast<std::size_t>(written));
+    std::string result = WideToUtf8(buffer);
+    if (result.rfind("\\\\?\\UNC\\", 0) == 0) {
+        result = "\\\\" + result.substr(8);
+    } else if (result.rfind("\\\\?\\", 0) == 0) {
+        result = result.substr(4);
+    }
+    *out = Normalize(result);
+    return true;
+}
+
 }  // namespace
 
 std::string PathToUtf8(const fs::path& path) {
@@ -221,31 +259,52 @@ std::string CanonicalExisting(std::string_view path) {
     if (path.empty()) {
         return {};
     }
-    const std::wstring wide = Utf8ToWide(path);
-    ScopedHandle handle(::CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-    if (!handle.valid()) {
-        return Absolute(path);
+    // v1.4.5 (LIVE-R14-01 / SR-36 / RAC-108): fast path - the target itself
+    // exists, so one handle round-trip resolves every junction/symlink on it.
+    std::string resolved;
+    if (ResolveFinalPath(path, &resolved)) {
+        return resolved;
     }
-    const DWORD required =
-        ::GetFinalPathNameByHandleW(handle.get(), nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (required == 0) {
-        return Absolute(path);
+    // The target does not exist yet (typical for editor/open + applyEdits +
+    // fs/write_text_file creating a brand-new file or a brand-new in-workspace
+    // sub-directory). Walk parent_path() upwards to the LONGEST existing
+    // ancestor, resolve that physical prefix through the same handle API and
+    // append the missing tail lexically. A junction planted inside the existing
+    // prefix is therefore followed to its real location BEFORE the tail is
+    // appended, which is exactly what lets ResolveWorkspacePath() reject an
+    // escape to the outside. Typical cost: 1 GetFullPathNameW + 1-3 CreateFileW.
+    //
+    // Fail-Closed: when not even the volume root can be opened/resolved this
+    // returns an empty string. The old implementation fell back to the lexical
+    // Absolute(path), which silently re-opened the symlink escape.
+    const std::string absolute = Absolute(path);
+    if (absolute.empty()) {
+        return {};
     }
-    std::wstring buffer(static_cast<std::size_t>(required) + 1u, L'\0');
-    const DWORD written = ::GetFinalPathNameByHandleW(
-        handle.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
-        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (written == 0 || written >= buffer.size()) {
-        return Absolute(path);
+    fs::path current = Utf8ToNativePath(absolute);
+    std::vector<std::string> missing;  // deepest missing component first
+    std::string resolvedAncestor;
+    for (;;) {
+        const fs::path parent = current.parent_path();
+        if (parent.empty() || parent == current) {
+            // current is the volume/drive/UNC root itself: resolve it directly.
+            if (!ResolveFinalPath(PathToUtf8(current), &resolvedAncestor)) {
+                return {};
+            }
+            break;
+        }
+        missing.push_back(PathToUtf8(current.filename()));
+        current = parent;
+        if (ResolveFinalPath(PathToUtf8(current), &resolvedAncestor)) {
+            break;
+        }
     }
-    buffer.resize(static_cast<std::size_t>(written));
-    std::string result = WideToUtf8(buffer);
-    if (result.rfind("\\\\?\\UNC\\", 0) == 0) {
-        result = "\\\\" + result.substr(8);
-    } else if (result.rfind("\\\\?\\", 0) == 0) {
-        result = result.substr(4);
+    std::string result = std::move(resolvedAncestor);
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        if (!result.empty() && result.back() != '\\') {
+            result.push_back('\\');
+        }
+        result.append(*it);
     }
     return Normalize(result);
 }

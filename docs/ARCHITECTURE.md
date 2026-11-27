@@ -467,11 +467,12 @@ flowchart LR
   - `release-portable`：`NPIDE_STANDALONE_EMBED_ONLY=OFF`，`binaryDir=build/release-portable`，允许外置可覆盖 `themes/` 与 `portable.flag`。
   - 构建预设 `:79-85` 分别对应两者；`release` 为 legacy alias（继承 portable）。两者配置不同 → 产物哈希不同，`tools/package.ps1` 与 `PE-HARDENING-REPORT.txt` 随产物生成。
 
-### 13.4 渲染通路与回退（R1.5 / UI-DEF-05）
+### 13.4 渲染通路（v1.4.5：单一 HwndRenderTarget 后端）
 
-- 默认渲染为 **DirectComposition swap chain + 预乘 Alpha**（`D2DContext.cpp:3-5`），使 `WS_EX_NOREDIRECTIONBITMAP` 窗口可由 DWM 合成 Mica 背景；`MainWindow.cpp:156-166` 创建窗口时使用该扩展样式，`D2DContext::initializeComposition`（`D2DContext.cpp:67`）失败时**自动回退** `HwndRenderTarget`（`createTarget`）。
-- 兼容开关：环境变量 `NPIDE_RENDERER=hwnd` 强制 legacy opaque 路径（`D2DContext.cpp:25-58`；同时用于 DPI-aware `PrintWindow` 截图）；回退时 `MainWindow.cpp:187` 移除 `WS_EX_NOREDIRECTIONBITMAP`。
-- DWM Mica：`WindowChrome.cpp:30-41` 使用 `DWMWA_SYSTEMBACKDROP_TYPE=38`（Win11 22H2+），旧系统回退 `DWMWA_MICA_EFFECT=1029`；标题栏/标签区以半透明合成让 Mica 透出（`MainWindow.cpp:946`、`TabBar.cpp:106`）。不支持的版本自动退回纯色 chrome（视觉等价）。
+- **v1.4.5（十四次审查 `UX-DROP-MICA-01` / `BR-111`）起，实验性半透明主题（Mica / `DirectComposition`）已被永久移除**：`D2DContext` 只保留 `ID2D1HwndRenderTarget` 实色渲染（`D2DContext.cpp`），不再链接/导入 `d3d11.dll`、`dxgi.dll`、`dcomp.dll`；`WindowChrome` 只做暗色标题栏（`DWMWA_USE_IMMERSIVE_DARK_MODE`）与 Win11 圆角（`DWMWA_WINDOW_CORNER_PREFERENCE`），不再设置 `DWMWA_SYSTEMBACKDROP_TYPE` / `DWMWA_MICA_EFFECT`。
+- `Settings::experimentalMica`、设置页「半透明」开关、`MainWindow::ShouldRequestComposition()`、`NPIDE_RENDERER` 渲染后端切换全部已删除；历史 `config.json` 中的 `"appearance.experimentalMica"` 键被静默忽略（不报错、不回写、不影响启动）。
+- `NPIDE_D2D_MODE`（`software` / `hardware` 渲染目标选择）与该裁剪无关，仍然保留。
+- 实测收益（`v1.4.4` → `v1.4.5`）：导入表 `d3d11.dll`/`dcomp.dll` 消失、双 EXE 体积净下降、冷启动不再创建 D3D11 设备与合成交换链（详见 `docs/PERF-SIZE-AUDIT.md` 与 `docs/evidence/v145-*`）。
 
 ### 13.5 安全结构增补（v1.0.1）
 

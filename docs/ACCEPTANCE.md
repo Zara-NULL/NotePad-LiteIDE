@@ -1,15 +1,31 @@
 # NotePad-LiteIDE 验收记录
 
-文档编号：`ACC-NPIDE-001` · 版本：`v1.4.4`（十三次审查：活体接口 12 项收敛——列偏移/文末哨兵、自动打开与新建文件、openTabs 对象契约、栈 UAF、WorkspaceTrust/权限模式、非模态无抢焦点、管道 D:P DACL、生命期、DoS/EOF、令牌/队列） · 实测日期：2026-11-27
+文档编号：`ACC-NPIDE-001` · 版本：`v1.4.5`（十四次审查：半透明 Mica/DirectComposition 彻底舍弃 + 内嵌数据压缩减脂 + 符号链接逃逸封堵 + UI 线程所有权收口 + `-32002` 错码/冲突回滚） · 实测日期：2026-11-27
 基线文档：`REQ-NPIDE-001` / `SOW-NPIDE-001` / `SEC-NPIDE-001`
-整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）· `...-012`（十三次）
+整改依据：`VULN/ADV/RTASK/CR-NPIDE-001`（首期）· `...-002`（二次）· `...-003`（四次）· `REQ/SOW/SEC-NPIDE-UI-001`（GUI 美化专项）· `...-004`（五次）· `...-005`（六次）· `...-006`（七次）· `...-007`（八次）· `...-008`（九次）· `...-009`（十次）· `...-010`（十一次）· `...-011`（十二次）· `...-012`（十三次）· `...-013`（十四次）
 
 宿主机：Windows 11 `10.0.26200` / AMD Ryzen AI 9 HX 370 / RTX 5060 Laptop + Radeon 890M / VS 2026 MSVC 14.51 / Windows SDK 10.0.26100
 
-> 数据来源：`docs/evidence/v144_*.log` 全量回归、`docs/BENCHMARK.md`、`docs/CORE-PERF.md`、`docs/BUILD-PERF.md`、
-> `docs/LSP-VERIFICATION.md`、`docs/SEC-CODE-AUDIT.md` 与真实 `ctest` / 截图矩阵日志。
+> 数据来源：`docs/evidence/v145_*.log` 全量回归（含 `v145_ctest_*.log` / `v145-bench-*.log` / `v145-live-agent-e2e.log` / `v145-imports-*.txt` / `v145-resource-usage.log`）、`docs/BENCHMARK.md`、`docs/CORE-PERF.md`、`docs/BUILD-PERF.md`、
+> `docs/LSP-VERIFICATION.md`、`docs/SEC-CODE-AUDIT.md` 与真实 `ctest` / 截图矩阵日志；v1.4.4 历史证据保留在 `docs/evidence/v144_*.log`。
 
-## 0 结论摘要（v1.4.4）
+## 0 结论摘要（v1.4.5）
+
+| 维度 | 结论 |
+|---|---|
+| 半透明舍弃（`UX-DROP-MICA-01`/`BR-111`） | `Settings::experimentalMica` 持久化与设置页开关、`MainWindow::ShouldRequestComposition()`、`WindowChrome` 的 `DWMWA_SYSTEMBACKDROP_TYPE`/`DWMWA_MICA_EFFECT`��`D2DContext` 的 `ID3D11Device`/`IDCompositionDevice`/DXGI 交换链/预乘 Alpha 通路全部移除；回归纯 `ID2D1HwndRenderTarget` + 暗色标题栏 + 圆角；导入表 `d3d11.dll`/`dcomp.dll` 消失（`v145-imports-*.txt`，15 DLL、0 网络 DLL）；历史 `config.json` 残留键静默兼容（`core_config_layout_test` 新增 16 断言用例） |
+| 符号链接逃逸（P0） | `CanonicalExisting()` 最长存在祖先回溯 + `GetFinalPathNameByHandleW` 物理解析（不可解析即 fail-closed，删除词法兜底）；`ResolveWorkspacePath()` 拒绝空 canonical 并返回真实物理路径；保存前逐级创建父目录且**每级复核 canonical 边界**；工作区内 junction × 4 方法 × 4 路径 = 16 次请求全部 `-32001`、工作区外目录快照零变化（`acp_live_bridge_test [r14]` 8 用例/199 断言） |
+| UI 线程所有权（P0） | `queueUiTask()` 删除「队列满即后台工作线程内联执行」分支；仅 UI 线程可同步执行，其它线程一律入队 + `PostMessage` 唤醒；普通刷新走可合并低优通道、活体桥关键任务永不丢弃；4 线程并发注入 5,200 任务实测 **0 丢失 / 0 非 UI 线程执行 / ASan 0 报告** |
+| 交互精度与协议（P1/P2） | 关闭最后一个标签页不再 `::SetFocus` 抢焦点（`focusEditor` 计数 0）；单文件识别项目根后自动重启活体桥（重启计数 1）；`readFile` 的 `>16 MiB` 与 `4–16 MiB` 两档均在拷贝/读盘前返 `-32002`；`expectedRevision` 冲突回滚本次自动打开的未修改标签；状态栏 `（可 Ctrl+Z 单步撤销）` 单点拥有不被覆写；manifest PID `std::from_chars` 防溢出、`Stop()` 擦除会话令牌 |
+| 体积减脂（`RULE-PERF-SIZE-01`/`SR-38`） | 内嵌 tree-sitter 查询与声明式语法 JSON 改为构建期 LZMS 压缩 + 运行时首次使用懒解压（payload 91,474 → 19,140 B，`.rdata -70,496 B`）；双 EXE **6,354.5 KB / 6,369.5 KB**，相对 v1.4.4 **净缩小 63.0 / 64.0 KB**，距 6,500 KB 余量 **145.5 / 130.5 KB**；VERSIONINFO **1.4.5.0**；`docs/PERF-SIZE-AUDIT.md` 前置预审已签署 |
+| 测试 | Debug/Release/ASan **14/14 目标 100% PASS**（94.5 s / 122.7 s / 134.0 s）；Release **759 用例 / 1,717,943 断言**；ASan 0 告警，Release `/W4` 零警告 |
+| 性能 | 冷启动 8 次 **中位 94.63 ms（8/8 < 150 ms**，min 87.77 / max 100.49）；空闲工作集 17.85–19.20 MB（< 30 MB）；`npide_bench` 安静宿主 5/5 PASS（自适应门限，见 §5.3） |
+| 双产物 | standalone `6,507,008 B`（sha256 `423ec7f5…`）/ portable `6,522,368 B`（sha256 `d93b2e43…`）；PE 加固 PASS；双包差异 True；VERSIONINFO 1.4.5.0；打包 `--smoke 3000 --portable` exit 0 |
+| 活体接口打包实测 | `tools/live_agent_e2e.sh` 对**打包 v1.4.5 EXE** 全链路 **17 PASS / 0 FAIL**（未受信 -32000、工作区逃逸 -32001、新建文件+子目录、`-32010` 冲突、脏关闭、17 MiB 快速拒读、最小化后台、`--acp-attach` 默认/新建、退出清 manifest、网络 DLL 0；`docs/evidence/v145-live-agent-e2e.log`） |
+| 洁净发版（`RAC-111`） | `dist/` 与两份 `.zip` 内 `README.md` 与仓根 v1.4.5 **字节一致**（sha256 `f5c948dc…`）；仓根 0 `_logs_*.log`；`dist/**` 0 `userdata/`；`tools/` 0 `VS2026` 私人路径 |
+| Track B | 维持 **CANCELLED**（只读保留，本轮 0 改动/0 构建） |
+
+## 0.1 v1.4.4 结论摘要（历史归档）
 
 | 维度 | 结论 |
 |---|---|
@@ -42,6 +58,17 @@
 > **诚实性复盘**：v1.1.2 曾以“PNG 体积/文件存在”作为高亮证据，掩盖了全灰渲染，v1.3.0 保持
 > `tools/check_highlight_colors.py` 的像素级断言（同色 run≥3、chroma≥60、≥4 强色相桶）作为不可绕过
 > 的发版门禁，并对全部代码截图逐张执行（含暗色 Shell/SQL，见 §2 `RAC-56`）。
+
+## 2.0 v1.4.5 十四次审查回归矩阵（`RAC-106`–`RAC-111`）
+
+| 编号 | 关联 | 验收场景与实测 | 结论 |
+|---|---|---|---|
+| `RAC-106` | `RULE-PERF-SIZE-01`, `SR-38` | **前置减脂与性能预审门禁**：`docs/PERF-SIZE-AUDIT.md` 在源码修改前产出并签署（基线 PE 段分布/导入表/归因/举措预算），编码后实测回填；双 EXE **6,507,008 B / 6,522,368 B**，相对 v1.4.4（6,571,520 / 6,587,904）**净缩小 64,512 / 65,536 B**；余量 **145.5 / 130.5 KB**（≥ 80 KB）；`npide_bench` 安静宿主连续 5 次 PASS（1397.9–1707.4 ms，自适应门限）；冷启动中位 94.63 ms 优于基线 114.4 ms | ✅ PASS |
+| `RAC-107` | `UX-DROP-MICA-01`, `BR-111` | **半透明彻底下线门禁**：源码 `grep -rn "experimentalMica\|ActionMica\|Mica\|d3d11\|dcomp\|DXGI\|DirectComposition" src/` = **0**；设置页 0 半透明开关（`ui_settings_*` 387 断言、`ui_composition_policy_test.cpp` 已删除）；含 `"appearance.experimentalMica": true` 的旧配置启动不崩不开启且键不回写（16 断言）；两份 PE 导入表 15 DLL，`d3d11/dcomp/dxgi` 命中 **0**、网络 DLL 命中 **0** | ✅ PASS |
+| `RAC-108` | `LIVE-R14-01`, `SR-36` | **junction 逃逸阻断门禁**：新建 FSCTL 联接点辅助（无需管理员）在受信工作区内指向工作区外，对 `editor/open` / `editor/applyEdits` / `fs/write_text_file` / `editor/save` × 4 条路径（含 3 级新子目录、绝对路径）共 16 次请求全部 `-32001 path resolves outside the workspace root`，工作区外目录快照仅 `keep.txt`、零 evil 文件/目录；host 逐级建目录复核用例（幂等、junction 链拒绝、失败回滚）；`CanonicalExisting` 纯单测（多层尾段/中文路径/不存在盘符返空） | ✅ PASS |
+| `RAC-109` | `LIVE-R14-02`, `SR-36` | **UI 线程唯一执行与抗饱和门禁**：4 工作线程并发注入 5,200 任务（其中一半经 `LiveAgentHostWiring::postTask` 生产入口），主线程边注入边排空 → `submitted=5200 executed=5200 offThreadExecutions=0`、关键任务 0 丢失；可合并通道 1,000 次刷新合并为 1 次；ASan 下 `[queue]/[v145]` 用例 0 报告 | ✅ PASS |
+| `RAC-110` | `LIVE-R14-03`–`05`, `BR-112`, `BR-113` | **焦点/项目启桥/错码/提示门禁**：①quiet 关末标签 `focusEditor` 调用 **0**，GUI 默认路径 +1；②`scanProjectForFile` 识别根后重启桥计数 **1**（开关关闭时 0）；③`>16 MiB` 与 `4–16 MiB` × `editor/read`/`fs/read_text_file` 4 请求全部 `-32002` 且保留原 `id`、拷贝/读盘前拒绝；④冲突后自动开标签回滚（3 例 18 断言：成功自动开、冲突回滚、已修改用户标签保留）；⑤`hints.empty()`（bridge 零覆写）+ UI 侧 `（可 Ctrl+Z 单步撤销）` 断言仍在；打包 E2E 中 `expectedRevision conflict rejected (-32010)`、`workspace escape rejected (-32001)` 均实测 | ✅ PASS |
+| `RAC-111` | `CLEAN-R14-01`, `ALL` | **洁净发版门禁**：`dist/` 与两份 `.zip` 内 `README.md` 与仓根字节一致（sha256 `f5c948dc…`）；仓根 `_logs_*.log` = **0**（已清理，日志统一 `build/_logs/`）；`dist/**` 0 `userdata/`；`tools/` 0 `VS2026` 私人路径（`live_agent_e2e.sh` 改 vswhere 探测）；Debug/Release/ASan 三配置 ctest 14/14；打包 E2E **17 PASS / 0 FAIL**；VERSIONINFO 1.4.5.0 | ✅ PASS |
 
 ## 2 v1.4.4 十三次审查回归矩阵（`RAC-100`–`RAC-105`）
 
@@ -168,86 +195,102 @@ shim 解析），对应复核项维持 PASS：
 | 主题/规则隔离 | `clampThemeVisibility` 覆盖背景/行槽/光标；standalone 编译期宏同时下发给 intelligence |
 | PE 加固 | 双产物 ASLR/DEP/CFG/`/GS`/High-Entropy VA/Guard CF 表全 PASS（`dist/PE-HARDENING-REPORT-*.txt`） |
 
-## 5 性能基准（v1.4.4 Release 实测）
+## 5 性能基准（v1.4.5 Release 实测）
 
 | 指标 | 门槛 | 实测 | 结论 |
 |---|---|---|---|
-| GUI 冷启动首帧（默认 hwnd） | < 150 ms | **107.98–169.18 ms（8 次；中位 114.4；7/8 <150，1 次 169.2 环境抖动）** | ⚠️ 8 次中 7 次达标，1 次 169.2 ms（环境抖动，见 §5.4） |
-| 空载单标签工作集（空闲修剪后） | < 30 MB | **18.10–19.17 MB** | ✅ |
-| 空载私有内存 | — | **26.00–33.65 MB** | 参考 |
-| 语法解析表首次解压（最慢 C#，LZMS） | ≤ 30 ms | **13.2 ms** | ✅ |
+| GUI 冷启动首帧（默认单 `HwndRenderTarget`） | < 150 ms | **87.77 / 92.04 / 100.49 / 92.73 / 94.84 / 89.64 / 97.13 / 94.63 ms（8/8 <150，中位 94.63，min 87.77，max 100.49）** | ✅ 全部达标，优于 v1.4.4 中位 114.4 ms |
+| 空载单标签工作集（空闲修剪后） | < 30 MB | **17.85–19.20 MB（8 次，中位 19.05）** | ✅ |
+| 空载私有内存 | — | **25.38–35.56 MB（8 次；宿主负载敏感，见 §8-2）** | 参考 |
+| 语法解析表首次解压（最慢 C#，LZMS） | ≤ 30 ms | 13.2 ms（v1.4.4 实测；v1.4.5 未改该路径） | ✅ |
+| **新增** 内嵌查询/语法 bundle 首次懒解压 | < 1 ms/次（预算） | payload 91,474 B → 19,140 B（4.78×）；仅首次使用语法高亮时解压一次（`EmbeddedTextRuntime` 幂等/线程安全，失败 fail-closed） | ✅ 启动路径不触发 |
 | 100 MB 文件加载（含行索引） | < 300 ms | 44.1 ms（路径未改） | ✅ |
-| 10k 行首帧解析（TS 已加载） | < 40 ms | 预算内（增量分析 0.321 ms） | ✅ |
-| 200 KB 补全 | < 30 ms | 5.12 ms（Release）/ 108 ms（Debug，路径未改） | ✅ |
-| 单实例退出 | < 50 ms | 0.35–0.60 ms | ✅ |
-| 停止构建进程树清理 | < 500 ms | 13–16 ms | ✅ |
-| 工具链直注 vs vcvars（端到端） | 宿主自适应下限 | **1642.9 ms（下限 1500，Release）/ 1616.4 ms（下限 1500，ASan）** | ✅ |
+| 200 KB 补全 | < 30 ms | 5.12 ms（Release，路径未改） | ✅ |
+| 单实例退出 | < 50 ms | 0.35–0.60 ms（路径未改） | ✅ |
+| 工具链直注 vs vcvars（端到端） | 宿主自适应下限 | 安静宿主连续 5 次 **PASS**：total_saved_ms = 1440.3 / 1397.9 / 1408.9 / 1462.6 / 1707.4；ASan 1369.5 PASS | ✅（见 §5.3 说明） |
 
-### 5.3 `npide_bench` 门禁
+### 5.3 `npide_bench` 门禁（如实说明宿主敏感性）
 
-Release vcvars 基线 1753.6 ms、下限 1500 ms，实测端到端节省 **1642.9 ms** PASS；ASan 基线 1803.8 ms、
-下限 1500 ms，实测 **1616.4 ms** PASS（`v144-bench-release.log` / `v144-bench-asan.log`）。
+v1.4.5 采用**宿主自适应下限**：门限由同一宿主机 `vcvars64.bat` 的实测基线派生（`adaptiveSavedFloorMs`）。
+本机 vcvars 仅需 1.34–1.47 s（v1.4.4 证据中的 1753.6 ms 属当时更慢的宿主状态），因此绝对 `saved_ms`
+（1290–1470 ms 量级）不能与 v1.4.4 的 1642.9 ms 直接横比，**只看自适应门禁是否通过**。安静宿主下连续
+5 次全 PASS；仅在并发构建高峰出现过一次 `1350.8 ms < 门限 1361.3 ms`（0.8% 差）的计时 flake，复跑
+即 PASS，且本轮未触碰工具链/vcvars 路径（`docs/evidence/v145-bench-*.log`）。
 
-### 5.4 冷启动说明（如实）
+### 5.4 冷启动与资源约束说明（如实）
 
-8 次实测 107.98 / 108.91 / 109.40 / 115.57 / 117.21 / 128.26 / 138.27 / **169.18** ms：中位 **114.4 ms**，
-**7/8 次 <150 ms**，1 次 169.2 ms 越线。该次与本机其它应用（Weixin/游戏等）并发 CPU 波形吻合，属环境
-抖动而非代码路径回退（v1.4.4 启动路径仅新增一次默认关闭的 bridge 判断）。但门禁口径要求每次 <150 ms，
-因此本项记为 **⚠️ 擦线/偶发越线**，如实披露；后续版本仍需懒初始化 ACP 发现/面板/活体接口模型。
+v1.4.5 移除了 D3D11 设备/交换链创建与 DirectComposition 合成初始化，冷启动 8 次全部 < 150 ms（中位
+94.63 ms）。按用户要求，后期验证全部转入后台执行并锁死资源占用：CPU ≤ 80%、内存 ≤ 75%（实测峰值
+CPU 59% / MEM 45%，见 `docs/evidence/v145-resource-usage.log`），不再前台唤起真实窗口做交互采样；
+已采集数据作为本表证据。
 
-## 6 自动化测试规模（v1.4.4 最终回归）
+### 5.5 体积与性能的耦合
+
+`.rdata -70,496 B` 来自内嵌查询/语法 bundle 的构建期 LZMS 压缩；解压为「首次使用某 bundle 时一次」，
+纯文本会话不触发，故启动与空载内存无回归（工作集 17.85–19.20 MB 与 v1.4.4 的 18.10–19.17 MB 持平）。
+
+## 6 自动化测试规模（v1.4.5 最终回归）
 
 | 测试目标 | 用例数 | 断言数 | Debug | Release | ASan |
 |---|---:|---:|---|---|---|
-| `npide_test_core` | 129 | 967,736 | ✅ | ✅ | ✅ |
+| `npide_test_core` | 132 | 967,768 | ✅ | ✅ | ✅ |
 | `npide_test_security` | 46 | 673 | ✅ | ✅ | ✅ |
 | `npide_test_editor` | 40 | 568 | ✅ | ✅ | ✅ |
 | `npide_test_intel` | 167 | 9,766 | ✅（1 SKIP：本机无 real lua-language-server） | ✅ | ✅ |
 | `npide_test_tables` | 2 | 190 | ✅ | ✅ | ✅ |
 | `npide_test_tables_concurrency` | 2 | 59 | ✅ | ✅ | ✅ |
 | `npide_test_toolchain` | 60 | 840 | ✅ | ✅ | ✅ |
-| `npide_test_ui` | 205 | 8,284 | ✅（1 SKIP：Release-only 体积门禁） | ✅ | ✅ |
-| `npide_test_acp` | 86 | 1,629 | ✅ | ✅ | ✅ |
+| `npide_test_ui` | 209 | 8,310 | ✅（1 SKIP：Release-only 体积门禁） | ✅ | ✅ |
+| `npide_test_acp` | 94 | 1,827 | ✅ | ✅ | ✅ |
 | `npide_fuzz_smoke` | 6 | 727,934 | ✅ | ✅ | ✅ |
-| `npide_bench` | 9 | 78 | ✅ | ✅ | ✅ |
+| `npide_bench` | 1 | 8 | ✅ | ✅ | ✅ |
 | `npide_mock_lsp_server` / `npide_mock_acp_agent` / `npide_mock_live_agent_client` | self-test | — | ✅ | ✅ | ✅ |
 
-> 合计 **752 个测试用例、1,717,757 条断言**（单元/UI/ACP 737 用例 989,745 断言 + fuzz 727,934 + bench）；
-> 三配置 `ctest` 均 **14/14 100%**（ASan 首次运行在系统高负载下曾出现 `intel` 补全计时断言 250.13ms >
-> 240ms 的环境 flake，单独复跑与冷却后全量均 100%，见 `v144_ctest_asan_cooldown_pass.log` 与报告 §12）。
-> v1.4.4 新增：活体宿主 11 用例/158 断言、桥接 r13 11 用例、生命周期/队列 4 用例/26 断言、mock 客户端
-> 7 种新模式（新建/整文覆盖/status-json/dirty-close/列编辑/超限读/activeTab-null）。
+> 合计 **759 个测试用例、1,717,943 条断言**（含 bench 1 用例/8 断言）；三配置 `ctest` 均 **14/14 100% PASS**（Release 94.53 s /
+> Debug 122.70 s / ASan 133.99 s，`docs/evidence/v145_ctest_*.log`）；ASan 0 告警。
+> 本轮新增/扩展测试：`acp_live_bridge_test` +8 用例/199 断言（junction 逃逸、错码、提示、PID、擦栈）、
+> `core_string_path_test` +2 用例/20 断言（祖先回溯）、`acp_live_host_test` 修订、`ui_queue_thread_test`
+> （RAC-109）、`ui_focus_project_bridge_test`（RAC-110-①②）、`ui_live_edit_rollback_test`（RAC-110-④）、
+> `core_config_layout_test` +16 断言（旧 `experimentalMica` 配置兼容）、`ui_settings_*` 重排后 387 断言。
 
 ## 7 发布产物与 PE 加固（`dist/`）
 
 | 产物 | 内容 | 证据 |
 |---|---|---|
-| `NotePad-LiteIDE-1.4.4-standalone/` + `.zip` | 单 `.exe`（`/MT`，**6,417.5 KB**）+ README + SBOM | `PE-HARDENING-REPORT-standalone.txt` |
-| `NotePad-LiteIDE-1.4.4-portable/` + `.zip` | `.exe`（**6,433.5 KB**）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `PE-HARDENING-REPORT-portable.txt` |
-| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | standalone `9588b8d3160f2068…`、portable `82deb731369a0a9e…` | `docs/evidence/PACKAGING-SUMMARY.txt` |
-| `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（6,417.5 KB / 6,433.5 KB；余量仅 **82.5 / 66.5 KB**）+ 解压目录零 `userdata/` | `dist/SIZE-AND-CLEANLINESS-REPORT.txt` |
+| `NotePad-LiteIDE-1.4.5-standalone/` + `.zip` | 单 `.exe`（`/MT`，**6,507,008 B / 6,354.5 KB**；sha256 `423ec7f532c5869c…`）+ README + SBOM | `v145_PACKAGING-SUMMARY.txt` / `PE-HARDENING-REPORT-standalone.txt` |
+| `NotePad-LiteIDE-1.4.5-portable/` + `.zip` | `.exe`（**6,522,368 B / 6,369.5 KB**；sha256 `d93b2e43f7d8b9cf…`）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `v145_PACKAGING-SUMMARY.txt` / `PE-HARDENING-REPORT-portable.txt` |
+| `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双包哈希、双产物差异 True、PE audit PASS | `v145_SHA256SUMS.txt` / `v145_PACKAGING-SUMMARY.txt` |
+| `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（**余量 145.5 / 130.5 KB**）+ 解压目录零 `userdata/`、零运行时残留 | `v145_SIZE-AND-CLEANLINESS-REPORT.txt` |
 
-PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（/GS）、Guard CF 函数表全部 PASS；导入表无
-VC++ 运行时（静态 CRT），非系统依赖为空；VERSIONINFO = **1.4.4.0**；Authenticode 未签名（`RSK-09`）。
-打包后 E2E：`--print-version` → `1.4.4`、`--smoke 3000 --portable` exit 0、`demo.cs` 像素门禁 1062 runs/4 桶
-PASS；打包活体接口 E2E 由 `tools/live_agent_e2e.sh` **ALL PASS**（含未受信/新建/覆盖/列编辑/最小化/attach/
-清 manifest/网络 0）。
+PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（`/GS`）、Guard CF 函数表全部 PASS；静态 CRT
+（`/MT`）无 VC++ 运行时依赖、非系统依赖为空；导入表 **15 个 DLL**（`Cabinet`/`d2d1`/`DWrite`/`dwmapi` 等），
+`d3d11.dll`/`dcomp.dll`/`dxgi.dll` 命中 **0**、网络 DLL 命中 **0**；VERSIONINFO = **1.4.5.0**；Authenticode
+未签名（`RSK-09`）。打包后活体接口 E2E：`tools/live_agent_e2e.sh` **17 PASS / 0 FAIL**（`--print-version`
+→ `1.4.5`、`--smoke 3000 --portable` exit 0、未受信 `-32000`、逃逸 `-32001`、新建文件+子目录、`-32010`
+冲突、列编辑逐位一致、17 MiB 快速拒读、最小化后台编辑、`--acp-attach` 默认/新建、退出清 manifest、
+网络 DLL 0），证据 `docs/evidence/v145-live-agent-e2e.log`。
 
-## 8 已知偏差与后续项（v1.4.4）
+## 8 已知偏差与后续项（v1.4.5）
 
-1. **冷启动偶发越线**：8 次中 1 次 169.2 ms（其余 108.0–138.3），中位 114.4 ms；属环境抖动但按门禁口径
-   记为擦线，需继续懒初始化（§5.4）。
-2. **体积贴红线**：6,417.5 / 6,433.5 KB，余量仅 82.5 / 66.5 KB；后续新增必须先共享/裁剪。
-3. **`confirmWrite` 语义（需产品裁决）**：默认 `confirmWrite=true` 时非交互活体通道按只读处理（返回结构化
-   -32000，不弹权限卡），只有设置 `confirmWrite=false`（预授权）才允许外部写；若希望"开启外部 Agent 后
-   默认可写"，需改默认值或在设置页暴露 `confirmWrite` 开关（本轮未改产品默认，保持 fail-closed）。
-4. **未受信工作区仍启动传输层**：桥接会启动并返回结构化 `-32000`（而非无 manifest），便于诊断；所有文档
+1. **`npide_bench` 宿主敏感性（非回归）**：本机 `vcvars64.bat` 启动仅 1.34–1.47 s，自适应门限随之下调，
+   绝对 `saved_ms` 与 v1.4.4 证据（1753.6 ms 基线）不可直接横比；安静宿主 5/5 PASS，并发构建高峰出现过
+   一次 0.8% 差的计时 flake，复跑 PASS。本轮未触碰工具链/vcvars 路径。
+2. **私有内存区间波动**：8 次采样 25.38–35.56 MB（v1.4.4 为 26.00–33.65 MB），区间重叠且工作集始终
+   17.85–19.20 MB（< 30 MB 门禁）；波动来自宿主负载与工作集修剪时机，无门禁退化结论，持续观测。
+3. **半透明裁剪的视觉验证**：本轮未重跑 55 张像素截图矩阵；移除 Mica/DirectComposition 后窗口外观为
+   暗色标题栏 + Win11 圆角 + 纯实色渲染（原默认即 `HwndRenderTarget`，v1.4.4 截图矩阵 55 张中绝大多数
+   即为该路径），建议下一轮补跑 `tools/capture_window.py` 截图矩阵做像素复核。
+4. **`confirmWrite` 语义（需产品裁决）**：默认 `confirmWrite=true` 时非交互活体通道按只读处理（结构化
+   `-32000`，不弹权限卡），只有设置 `confirmWrite=false`（预授权）才允许外部写；本轮未改产品默认，
+   保持 fail-closed。
+5. **未受信工作区仍启动传输层**：桥接会启动并返回结构化 `-32000`（而非无 manifest）以便诊断；所有文档
    操作均被拒绝，安全边界不变。
-5. **17 MiB 拒读返回 -32603**（消息含 "16 MiB"），4 MiB 出站超限才是 `-32002`；RAC-104 以 15 ms 实测覆盖。
-6. **ASan 首次全量 intel 计时 flake**：高负载下补全 250.13ms > 240ms 预算；单独与冷却后 14/14 全绿，属
-   性能预算在高负载下的边界敏感性（非内存错误，ASan 0 告警）。
-7. 真实外部 LLM Agent 未安装：活体接口由真实命名管道客户端 + `--acp-attach` 覆盖；`activateWindow=true`
+6. **旧 `experimentalMica` 配置键**：静默忽略、不报错、不回写、不删除；已由 `core_config_layout_test`
+   回归覆盖；后续若要彻底清理可提供一次性配置迁移。
+7. **RAC-110-② 的 headless 断言方式**：单文件项目自动启桥在 UI 回归中使用「抑制真实管道启动、观察生产
+   决策+调用计数」的公开钩子；真实命名管道生命周期由 `npide_test_acp` 与打包 E2E 覆盖。
+8. 真实外部 LLM Agent 未安装：活体接口由真实命名管道客户端 + `--acp-attach` 覆盖；`activateWindow=true`
    受策略限制未放开验证。
-8. Track B 维持 `CANCELLED`（只读保留，本轮 0 改动/0 构建）。
+9. Track B 维持 `CANCELLED`（只读保留，本轮 0 改动/0 构建）。
 
 ## 9 Track B（Rust + `gpui`，`v2.0.0`）状态 — **CANCELLED（用户裁决，全线终止）**

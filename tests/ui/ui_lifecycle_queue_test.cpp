@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: MIT
 // v1.4.4 十三次审查 T2.1 regression (LIVE-R13-08 / LIVE-R13-12 / SR-35 /
-// RAC-104 / RAC-105):
+// RAC-104 / RAC-105) plus the v1.4.5 LIVE-R14-02 / SR-36 rework:
 //
 //   1. MainWindow::queueUiTask() must never silently drop a task. v1.4.3 erased
 //      the oldest entry once the pending queue exceeded 512, which dropped
 //      live-agent host tasks and stalled the JSON-RPC request for the full 30 s
-//      timeout. Every task must still run past 512 and across the new 4096 cap.
-//   2. The live-agent "外部 Agent 已编辑 …（可 Ctrl+Z 单步撤销）" status hint must
+//      timeout. Every task must still run past 512 and across the 4096 soft limit.
+//   2. v1.4.5 removed the v1.4.4 "run the task inline on the producer thread"
+//      fallback (LIVE-R14-02): the critical queue is uncapped and UI callbacks
+//      only ever run on the UI thread (see ui_queue_thread_test.cpp for the
+//      concurrent cross-thread proof). The 4096 budget now belongs to the
+//      coalescable low-priority refresh channel only.
+//   3. The live-agent "外部 Agent 已编辑 …（可 Ctrl+Z 单步撤销）" status hint must
 //      not be cleared by the save/close status refresh (updateStatusBar()) or by
 //      the ordinary 4 s transient that immediately follows applyEdits().
 //
-// Both cases run through the production MainWindow paths (public test hooks) and
+// All cases run through the production MainWindow paths (public test hooks) and
 // need no HWND: the window is constructed but never shown / messaged.
 #include <cstdint>
 #include <string>
@@ -38,28 +43,25 @@ TEST_CASE("LIVE-R13-12: queueUiTask never evicts pending tasks",
     CHECK(window.UiTaskQueueSelfTest(513) == 513);
     // Well past the old 512 hard-coded limit.
     CHECK(window.UiTaskQueueSelfTest(600) == 600);
-    // Exact cap: 4096 queued, none dropped, all drained.
-    CHECK(window.UiTaskQueueSelfTest(MainWindow::kMaxPendingUiTasks) ==
-          MainWindow::kMaxPendingUiTasks);
-    // Two full caps: the overflow runs inline outside the queue lock, so the
-    // total number of executed tasks still matches the number submitted.
-    CHECK(window.UiTaskQueueSelfTest(MainWindow::kMaxPendingUiTasks * 2) ==
-          MainWindow::kMaxPendingUiTasks * 2);
+    // Exact soft limit: 4096 queued, none dropped, all drained.
+    CHECK(window.UiTaskQueueSelfTest(MainWindow::kCoalescableQueueSoftLimit) ==
+          MainWindow::kCoalescableQueueSoftLimit);
+    // Two full soft limits: the critical queue has NO cap. Called on the UI
+    // thread, queueUiTask() executes each task synchronously (never inline on a
+    // worker thread - that v1.4.4 fallback was deleted by LIVE-R14-02).
+    CHECK(window.UiTaskQueueSelfTest(MainWindow::kCoalescableQueueSoftLimit * 2) ==
+          MainWindow::kCoalescableQueueSoftLimit * 2);
+    // Nothing may stay stuck in the queue after the self-test drained it.
+    CHECK(window.PendingUiTaskCountForTest() == 0);
 }
 
-TEST_CASE("LIVE-R13-12: queue admission cap policy", "[ui][lifecycle][queue][v144]") {
-    // The cap must sit far above the old 512 threshold so ordinary bursty
-    // callbacks (build/LSP/search) never trip the fallback.
-    CHECK(MainWindow::kMaxPendingUiTasks >= 1024);
-    CHECK(MainWindow::kMaxPendingUiTasks == 4096);
-
-    CHECK_FALSE(MainWindow::ShouldInlineUiTask(0));
-    CHECK_FALSE(MainWindow::ShouldInlineUiTask(1));
-    CHECK_FALSE(MainWindow::ShouldInlineUiTask(512));
-    CHECK_FALSE(MainWindow::ShouldInlineUiTask(MainWindow::kMaxPendingUiTasks - 1));
-    // At the cap the producer must run the task synchronously (never evict).
-    CHECK(MainWindow::ShouldInlineUiTask(MainWindow::kMaxPendingUiTasks));
-    CHECK(MainWindow::ShouldInlineUiTask(MainWindow::kMaxPendingUiTasks + 1));
+TEST_CASE("LIVE-R14-02: uncapped critical queue + coalescable limit policy",
+          "[ui][lifecycle][queue][v145]") {
+    // The coalescable low-priority channel's soft limit must sit far above the old
+    // 512 threshold so ordinary bursty refreshes (LSP status, external change
+    // polling) normally queue in order; only a saturated refresh storm collapses.
+    CHECK(MainWindow::kCoalescableQueueSoftLimit >= 1024);
+    CHECK(MainWindow::kCoalescableQueueSoftLimit == 4096);
 }
 
 TEST_CASE("LIVE-R13-12: agent hint 8 s lifetime policy", "[ui][lifecycle][hint][v144]") {

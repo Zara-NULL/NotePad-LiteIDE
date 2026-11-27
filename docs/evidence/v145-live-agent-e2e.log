@@ -1,0 +1,206 @@
+
+=== v1.4.5 packaged live-agent E2E (exe=dist/NotePad-LiteIDE-1.4.5-standalone/NotePadLiteIDE.exe) ===
+version=NotePad-LiteIDE 1.4.5 (C++20 Win32 / Direct2D / DirectWrite)
+trustedRoot=d:/dsh workspace/notepad-liteide/_logs/live-e2e-v144/ws
+
+=== Phase A: untrusted workspace (externalAgentApi=true, no trust entry) ===
+[manifest] {
+  "capabilities": [
+    "liveEditorOps",
+    "supportsBackgroundEdit",
+    "expectedRevisionGuard",
+    "singleStepUndo"
+  ],
+  "pid": 44200,
+  "pipeName": "\\\\.\\pipe\\NotePadLiteIDE-Agent-v1-44200",
+  "protocolVersion": 1,
+  "startedAt": "2026-11-27T11:20:48Z",
+  "token": "5c452c9d9751420a40f721a2fff54be2bd663cf2c40fd884eb4255eb270ea219",
+  "workspaceRoot": "D:\\DSh workspace\\NotePad-LiteIDE\\_logs\\live-e2e-v144\\ws-untrusted"
+}
+---- client: --untrusted --file probe.md ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-44200
+[step] initialize OK (pid=44200)
+[step] untrusted -32000 OK
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] untrusted workspace rejected (-32000)
+---- client: --status-json ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-44200
+[step] initialize OK (pid=44200)
+{"activeTab":null,"foreground":true,"minimized":false,"openTabs":[],"pid":44200,"workspaceRoot":"D:\\DSh workspace\\NotePad-LiteIDE\\_logs\\live-e2e-v144\\ws-untrusted"}
+[step] status-json OK (0 tabs, activeTab=null)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] untrusted ide/status answers structurally
+
+=== Phase B: trusted workspace (confirmWrite=false -> writes allowed) ===
+[manifest] {
+  "capabilities": [
+    "liveEditorOps",
+    "supportsBackgroundEdit",
+    "expectedRevisionGuard",
+    "singleStepUndo"
+  ],
+  "pid": 52404,
+  "pipeName": "\\\\.\\pipe\\NotePadLiteIDE-Agent-v1-52404",
+  "protocolVersion": 1,
+  "startedAt": "2026-11-27T11:20:52Z",
+  "token": "0c38cbec982c09939458309922f61159911215b56a4a0ac6cbb58b92ae8842ec",
+  "workspaceRoot": "D:\\DSh workspace\\NotePad-LiteIDE\\_logs\\live-e2e-v144\\ws"
+}
+
+=== B0: manifest owner-only ACL (RAC-103) ===
+_logs\live-e2e-v144\app\userdata\run OWNER RIGHTS:(F)
+                                     Mandatory Label\Low Mandatory Level:(I)(OI)(CI)(NW)
+
+
+=== B1: activeTab explicit null + openTabs object contract (RAC-101) ===
+---- client: --active-tab-null ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] activeTab null OK
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] active-tab-null
+---- client: --status-json ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+{"activeTab":null,"foreground":false,"minimized":false,"openTabs":[],"pid":52404,"workspaceRoot":"D:\\DSh workspace\\NotePad-LiteIDE\\_logs\\live-e2e-v144\\ws"}
+[step] status-json OK (0 tabs, activeTab=null)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] status-json (folder only)
+status-json python check OK (2 sample(s))
+
+=== B2: create a brand-new file in brand-new sub-directories (RAC-100) ===
+---- client: --new-file agent-probe/sub/new.md ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] new-file saved OK (agent-probe/sub/new.md, 44 bytes, parentDir=yes)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] new-file create+edit+save
+[PASS] new file exists on disk: # live-agent new file
+第二行 中文 😀
+
+=== B3: fs/write_text_file whole-document overwrite, 0 stale last line (RAC-100) ===
+---- client: --fs-overwrite agent-probe-original.md --content-file _logs/live-e2e-v144/content.txt ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] fs-overwrite OK opened/unopened
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] fs-overwrite opened+unopened
+[PASS] no stale line residue
+
+=== B4: dirty close refused with -32000 dirty buffer (RAC-101) ===
+---- client: --dirty-close agent-probe-original.md ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] dirty-close -32000 OK
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] dirty-close -32000
+
+=== B5: UTF-16 column edits from column >= 5, CJK+emoji byte-exact (RAC-100) ===
+---- client: --column-edit src/columns.md ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] column-edit OK (3 edits from column 5, 41 bytes verified)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] column-edit byte-exact
+[disk] 0123中A文中😀a😀bcdef
+second line
+
+=== B6: default sequence (read/apply/revision conflict/save/close/escape) (RAC-100) ===
+---- client: --file src/demo.cpp --keep-open ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] ide/status OK (foreground=0, minimized=0, tabs=0, activeTab=null)
+[step] editor/open OK (revision=1)
+[step] editor/read OK (29 bytes)
+[step] editor/applyEdits OK (newRevision=2, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] workspace escape rejected (-32001) OK
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] default sequence
+
+=== B7: >16 MiB read rejected from metadata in milliseconds (RAC-104) ===
+---- client: --read-over-limit agent-probe/oversize.bin ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] over-limit read rejected fast (15ms, code=-32002)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] over-limit read fast reject
+
+=== B8: minimised / background edit still completes and never steals focus (RAC-103) ===
+ 
+---- client: --file src/demo.cpp ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] ide/status OK (foreground=0, minimized=0, tabs=1, activeTab=null)
+[step] editor/open OK (revision=2)
+[step] editor/read OK (48 bytes)
+[step] editor/applyEdits OK (newRevision=3, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] editor/close OK
+[step] workspace escape rejected (-32001) OK
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] background/minimised edit
+
+=== B8b: close the kept-open dirty buffer so the GUI can exit cleanly (RAC-105) ===
+---- client: --file src/demo.cpp ----
+[info] connected to \\.\pipe\NotePadLiteIDE-Agent-v1-52404
+[step] initialize OK (pid=52404)
+[step] ide/status OK (foreground=0, minimized=0, tabs=0, activeTab=null)
+[step] editor/open OK (revision=1)
+[step] editor/read OK (67 bytes)
+[step] editor/applyEdits OK (newRevision=2, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] editor/close OK
+[step] workspace escape rejected (-32001) OK
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] save+close kept-open buffer
+
+=== B9: --acp-attach child-process stdio bridge (RAC-100/105) ===
+---- client: --attach _logs/live-e2e-v144/app/NotePadLiteIDE.exe --attach-portable --file src/demo.cpp ----
+[info] using --acp-attach child bridge
+[step] initialize OK (pid=52404)
+[step] ide/status OK (foreground=0, minimized=0, tabs=0, activeTab=null)
+[step] editor/open OK (revision=1)
+[step] editor/read OK (86 bytes)
+[step] editor/applyEdits OK (newRevision=2, dirty=1)
+[step] expectedRevision conflict rejected (-32010) OK
+[step] editor/save OK
+[step] editor/close OK
+[step] workspace escape rejected (-32001) OK
+[step] --acp-attach child exited cleanly (0)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] attach default sequence
+---- client: --attach _logs/live-e2e-v144/app/NotePadLiteIDE.exe --attach-portable --new-file agent-probe/attach/new2.md ----
+[info] using --acp-attach child bridge
+[step] initialize OK (pid=52404)
+[step] new-file saved OK (agent-probe/attach/new2.md, 44 bytes, parentDir=yes)
+[step] --acp-attach child exited cleanly (0)
+mock_live_agent_client E2E OK
+[client exit=0]
+[PASS] attach new-file mode
+
+=== B10: clean exit removes the manifest (RAC-105) ===
+[PASS] run/ cleaned after clean exit
+
+=== B11: packaged exe network DLL imports (RED-11) ===
+network_dll_hits=0
+
+=== Summary ===
+V1.4.5 LIVE-AGENT E2E: ALL PASS

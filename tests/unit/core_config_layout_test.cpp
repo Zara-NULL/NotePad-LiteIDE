@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
-// v1.1.0 GUI layout settings (UQ-03 / GUI-NFR-02): sidebar width, panel height,
-// overlay scrollbars and the experimental Mica switch. This file also locks the
-// ConfigStore::save() contract the SettingsTab relies on: save() serialises the
-// whole in-memory root_, so unknown keys (customNote, unknownSection) and
-// recentFiles survive an AppSettings::SaveTo() round trip untouched.
+// v1.1.0 GUI layout settings (UQ-03 / GUI-NFR-02): sidebar width, panel height
+// and overlay scrollbars. This file also locks the ConfigStore::save() contract
+// the SettingsTab relies on: save() serialises the whole in-memory root_, so
+// unknown keys (customNote, unknownSection) and recentFiles survive an
+// AppSettings::SaveTo() round trip untouched.
+//
+// v1.4.5 (UX-DROP-MICA-01 / BR-111): "appearance.experimentalMica" was retired.
+// A legacy config.json that still contains it (even with true) must load
+// silently, must not be re-written by SaveTo, and must never crash.
 #include <windows.h>
 
 #include <cstddef>
@@ -83,13 +87,11 @@ TEST_CASE("layout settings round trip with defaults",
     CHECK(defaults.sidebarWidth == Catch::Approx(250.0f));
     CHECK(defaults.panelHeight == Catch::Approx(220.0f));
     CHECK(defaults.overlayScrollbars);
-    CHECK_FALSE(defaults.experimentalMica);
 
     AppSettings custom;
     custom.sidebarWidth = 321.5f;
     custom.panelHeight = 456.0f;
     custom.overlayScrollbars = false;
-    custom.experimentalMica = true;
     custom.SaveTo(config);
     CHECK(config.dirty());
     REQUIRE(config.save(&error));
@@ -101,7 +103,6 @@ TEST_CASE("layout settings round trip with defaults",
     CHECK(raw["layout"]["sidebarWidth"].get<double>() == Catch::Approx(321.5));
     CHECK(raw["layout"]["panelHeight"].get<double>() == Catch::Approx(456.0));
     CHECK(raw["editor"]["overlayScrollbars"].get<bool>() == false);
-    CHECK(raw["appearance"]["experimentalMica"].get<bool>() == true);
 
     ConfigStore reloaded(paths);
     REQUIRE(reloaded.load(&error));
@@ -109,7 +110,6 @@ TEST_CASE("layout settings round trip with defaults",
     CHECK(loaded.sidebarWidth == Catch::Approx(321.5f));
     CHECK(loaded.panelHeight == Catch::Approx(456.0f));
     CHECK_FALSE(loaded.overlayScrollbars);
-    CHECK(loaded.experimentalMica);
 
     // Saving an unchanged snapshot must not dirty the document.
     const AppSettings same = AppSettings::FromConfig(reloaded);
@@ -134,12 +134,10 @@ TEST_CASE("layout settings are clamped and tolerate malformed types",
     document["layout"]["sidebarWidth"] = 9999;
     document["layout"]["panelHeight"] = -42;
     document["editor"]["overlayScrollbars"] = "definitely-not-a-bool";
-    document["appearance"]["experimentalMica"] = nullptr;
     AppSettings clamped = AppSettings::FromConfig(config);
     CHECK(clamped.sidebarWidth == Catch::Approx(460.0f));
     CHECK(clamped.panelHeight == Catch::Approx(110.0f));
-    CHECK(clamped.overlayScrollbars);          // malformed -> default
-    CHECK_FALSE(clamped.experimentalMica);     // null -> default
+    CHECK(clamped.overlayScrollbars);  // malformed -> default
 
     // Numeric strings are accepted (type tolerance of ConfigStore::getDouble).
     document["layout"]["sidebarWidth"] = "300.5";
@@ -190,7 +188,7 @@ TEST_CASE("SaveTo preserves unknown keys and recentFiles",
         "  \"recentFiles\": [\"D:\\\\a.cpp\", \"D:\\\\b.cpp\"],\n"
         "  \"layout\": {\"sidebarWidth\": 300.0, \"panelHeight\": 220.0},\n"
         "  \"editor\": {\"fontSize\": 20.0, \"overlayScrollbars\": true},\n"
-        "  \"appearance\": {\"theme\": \"dark\", \"experimentalMica\": false}\n"
+        "  \"appearance\": {\"theme\": \"dark\", \"experimentalMica\": true}\n"
         "}\n";
     WriteTextFile(paths.configFile, fixture);
 
@@ -208,7 +206,6 @@ TEST_CASE("SaveTo preserves unknown keys and recentFiles",
     AppSettings updated = loaded;
     updated.sidebarWidth = 400.0f;
     updated.overlayScrollbars = false;
-    updated.experimentalMica = true;
     updated.SaveTo(config);
     REQUIRE(config.save(&error));
 
@@ -228,6 +225,8 @@ TEST_CASE("SaveTo preserves unknown keys and recentFiles",
     CHECK(raw["layout"]["panelHeight"].get<double>() == Catch::Approx(220.0));
     CHECK(raw["editor"]["fontSize"].get<double>() == Catch::Approx(20.0));
     CHECK(raw["appearance"]["theme"].get<std::string>() == "dark");
+    // Retired key: preserved verbatim (never re-written, never dropped).
+    CHECK(raw["appearance"]["experimentalMica"].get<bool>() == true);
 
     ConfigStore reloaded(paths);
     REQUIRE(reloaded.load(&error));
@@ -240,7 +239,68 @@ TEST_CASE("SaveTo preserves unknown keys and recentFiles",
     const AppSettings roundTripped = AppSettings::FromConfig(reloaded);
     CHECK(roundTripped.sidebarWidth == Catch::Approx(400.0f));
     CHECK_FALSE(roundTripped.overlayScrollbars);
-    CHECK(roundTripped.experimentalMica);
+
+    std::error_code removeError;
+    std::filesystem::remove_all(root, removeError);
+}
+
+TEST_CASE("legacy appearance.experimentalMica is silently ignored",
+          "[core][settings][layout][v145][legacy-mica]") {
+    const std::filesystem::path root = MakeScratch();
+    REQUIRE_FALSE(root.empty());
+    const AppPaths paths = MakePaths(root);
+
+    // Exactly the v1.4.4-era document: the retired translucent-theme key is
+    // still true. Loading it must succeed and never resurrect the feature.
+    const std::string legacy =
+        "{\n"
+        "  \"appearance\": {\"theme\": \"dark\", \"themeName\": \"IDE Dark\",\n"
+        "                 \"experimentalMica\": true},\n"
+        "  \"editor\": {\"overlayScrollbars\": false},\n"
+        "  \"layout\": {\"sidebarWidth\": 280.0}\n"
+        "}\n";
+    WriteTextFile(paths.configFile, legacy);
+
+    ConfigStore config(paths);
+    std::string error;
+    REQUIRE(config.load(&error));
+    CHECK(error.empty());
+    const AppSettings loaded = AppSettings::FromConfig(config);
+    CHECK(loaded.theme == ThemeMode::Dark);
+    CHECK_FALSE(loaded.overlayScrollbars);
+    CHECK(loaded.sidebarWidth == Catch::Approx(280.0f));
+    // The retired flag is not part of the settings model any more: there is no
+    // way for it to switch a renderer back on.
+    const nlohmann::json rawAfterLoad = config.root();
+    CHECK(rawAfterLoad["appearance"]["experimentalMica"].get<bool>() == true);
+
+    // A normal settings save works on top of the legacy document, keeps the
+    // user's other values and leaves the retired key byte-for-byte untouched.
+    AppSettings updated = loaded;
+    updated.sidebarWidth = 300.0f;
+    updated.SaveTo(config);
+    REQUIRE(config.save(&error));
+
+    const nlohmann::json raw =
+        nlohmann::json::parse(ReadTextFile(paths.configFile), nullptr, false);
+    REQUIRE_FALSE(raw.is_discarded());
+    CHECK(raw["appearance"]["experimentalMica"].get<bool>() == true);
+    CHECK(raw["appearance"]["theme"].get<std::string>() == "dark");
+    CHECK(raw["layout"]["sidebarWidth"].get<double>() == Catch::Approx(300.0));
+    CHECK(raw["editor"]["overlayScrollbars"].get<bool>() == false);
+
+    // Fresh installs must not gain the retired key back.
+    const std::filesystem::path fresh = root / L"fresh";
+    AppPaths freshPaths = MakePaths(fresh);
+    ConfigStore freshConfig(freshPaths);
+    REQUIRE(freshConfig.load(&error));
+    AppSettings::materializeConfig(freshConfig, &error);
+    const nlohmann::json freshRaw =
+        nlohmann::json::parse(ReadTextFile(freshPaths.configFile), nullptr, false);
+    REQUIRE_FALSE(freshRaw.is_discarded());
+    if (freshRaw.contains("appearance")) {
+        CHECK_FALSE(freshRaw["appearance"].contains("experimentalMica"));
+    }
 
     std::error_code removeError;
     std::filesystem::remove_all(root, removeError);

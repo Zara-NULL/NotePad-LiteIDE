@@ -130,7 +130,19 @@ std::string UntrustedWorkspaceMessage() {
 }
 
 std::string ReadPrecheckMessage() {
-    return "file exceeds the 16 MiB live-agent read limit";
+    // v1.4.5 (LIVE-R14-04 / BR-113 / RAC-110-③): the >16 MiB refusal must carry
+    // the kPayloadTooLargeError prefix so the bridge answers -32002 (limit
+    // exceeded) instead of a generic -32603 internal error.
+    return std::string(npide::acp::kPayloadTooLargeError) +
+           ": file exceeds the 16 MiB live-agent read limit";
+}
+
+std::string InlineReadLimitMessage() {
+    // v1.4.5: the whole 4-16 MiB band is refused BEFORE any copy/read, with the
+    // same -32002 mapping (previously the file was fully copied and rejected
+    // afterwards - a redundant multi-MiB allocation per request).
+    return std::string(npide::acp::kPayloadTooLargeError) +
+           ": file is larger than the 4 MiB in-frame read limit";
 }
 
 std::int64_t RevisionOf(const std::shared_ptr<TextDocument>& document) {
@@ -265,6 +277,33 @@ bool MainWindow::saveTabQuietly(int index, std::string* error) {
             if (!trimEdits.empty()) tab.document->applyEdits(trimEdits, true);
         }
     }
+    // v1.4.5 (T1.1 / SR-36 / RAC-108): the save must not trust a path that was
+    // resolved earlier. Re-create the parent chain ONE level at a time and
+    // re-canonicalize every level (and the final target) immediately before the
+    // write, so a junction planted inside the workspace after
+    // editor/open/applyEdits cannot redirect this save outside the trusted root.
+    // A boundary violation is reported through `error` only - nothing is written.
+    if (workspaceRoot_.empty()) {
+        if (error != nullptr) *error = "no trusted workspace is open";
+        return false;
+    }
+    const std::string targetUtf8 = npide::path::PathToUtf8(target);
+    std::filesystem::path canonicalTarget;
+    std::string chainError;
+    if (!npide::acp::CreateWorkspaceParentDirectories(workspaceRoot_, target, &canonicalTarget,
+                                                      &chainError)) {
+        if (error != nullptr) {
+            *error = chainError.empty() ? std::string("path escapes the workspace root")
+                                        : std::move(chainError);
+        }
+        return false;
+    }
+    if (!npide::path::EqualI(npide::path::PathToUtf8(canonicalTarget), targetUtf8)) {
+        // The physical target of the document changed under us (junction swapped
+        // in after it was opened): fail closed instead of writing elsewhere.
+        if (error != nullptr) *error = "path resolves outside the workspace root";
+        return false;
+    }
     std::string saveError;
     // TextDocument::save()/saveAs() create missing in-workspace parent
     // directories recursively (LIVE-R13-01), report failures through `error`
@@ -320,7 +359,10 @@ bool MainWindow::closeTabQuietly(int index, bool force, std::string* error) {
     // closeTab(index, /*force=*/true) is the dialog-free branch: it skips the
     // dirty prompt entirely and keeps the file-watcher/LSP/session cleanup in the
     // one existing implementation. The caller already decided force above.
-    if (!closeTab(index, true)) {
+    // v1.4.5 (T2.1 / BR-112 / RAC-110-①): this is the non-interactive live-bridge
+    // path, so it must never steal the foreground focus when the closed tab was the
+    // last one (closeTab() would otherwise focus the rebuilt blank buffer).
+    if (!closeTab(index, true, /*focusWindow=*/false)) {
         if (error != nullptr) *error = "close failed";
         return false;
     }
@@ -399,17 +441,23 @@ std::optional<std::pair<std::string, std::int64_t>> LiveAgentHostWiring::readFil
         const MainWindow::TabState& tab = window_.tabs_[static_cast<std::size_t>(index)];
         if (tab.document) {
             // Size checks run against the live buffer length BEFORE copying it.
+            // v1.4.5 (LIVE-R14-04 / BR-113 / RAC-110-③): BOTH oversized bands
+            // (>16 MiB and the whole 4-16 MiB range) are refused from
+            // document->length() alone - never after buffer().text() - and both
+            // answer with the kPayloadTooLargeError prefix (bridge -> -32002).
             const std::uint64_t length =
                 static_cast<std::uint64_t>(tab.document->length());
             if (npide::acp::LiveAgentReadSizeExceedsPrecheck(length)) {
                 if (error != nullptr) *error = ReadPrecheckMessage();
                 return std::nullopt;
             }
+            if (npide::acp::LiveAgentReadSizeExceedsFrame(length)) {
+                if (error != nullptr) *error = InlineReadLimitMessage();
+                return std::nullopt;
+            }
             std::string text = tab.document->buffer().text();
             if (npide::acp::LiveAgentReadSizeExceedsFrame(text.size())) {
-                if (error != nullptr) {
-                    *error = std::string(npide::acp::kPayloadTooLargeError);
-                }
+                if (error != nullptr) *error = InlineReadLimitMessage();
                 return std::nullopt;
             }
             return std::make_pair(std::move(text), RevisionOf(tab.document));
@@ -418,6 +466,8 @@ std::optional<std::pair<std::string, std::int64_t>> LiveAgentHostWiring::readFil
     // Disk fallback for files that are not open. LIVE-R13-09 / RAC-104: check the
     // metadata size first so a 200 MB file is rejected in microseconds instead of
     // being read into memory and only then compared against the limit.
+    // v1.4.5 (RAC-110-③): the 4 MiB frame limit is enforced on the SAME metadata
+    // value, so a 4-16 MiB file is never read into a throw-away buffer.
     std::error_code sizeError;
     const std::uintmax_t fileSize = std::filesystem::file_size(target, sizeError);
     if (sizeError) {
@@ -428,6 +478,10 @@ std::optional<std::pair<std::string, std::int64_t>> LiveAgentHostWiring::readFil
         if (error != nullptr) *error = ReadPrecheckMessage();
         return std::nullopt;
     }
+    if (npide::acp::LiveAgentReadSizeExceedsFrame(static_cast<std::uint64_t>(fileSize))) {
+        if (error != nullptr) *error = InlineReadLimitMessage();
+        return std::nullopt;
+    }
     std::ifstream input(target, std::ios::binary);
     if (!input.is_open()) {
         if (error != nullptr) *error = "file cannot be read";
@@ -436,7 +490,7 @@ std::optional<std::pair<std::string, std::int64_t>> LiveAgentHostWiring::readFil
     std::string bytes((std::istreambuf_iterator<char>(input)),
                       std::istreambuf_iterator<char>());
     if (npide::acp::LiveAgentReadSizeExceedsFrame(bytes.size())) {
-        if (error != nullptr) *error = std::string(npide::acp::kPayloadTooLargeError);
+        if (error != nullptr) *error = InlineReadLimitMessage();
         return std::nullopt;
     }
     return std::make_pair(std::move(bytes), std::int64_t{0});
@@ -497,11 +551,13 @@ bool LiveAgentHostWiring::applyEdits(const std::string& path,
     if (!ensureTrustedWorkspace(error)) return false;
     if (!ensureWriteAllowed(error)) return false;
     int index = window_.findTabForPath(ToPath(path));
+    bool autoOpenedTab = false;
     if (index < 0) {
         // LIVE-R13-01 / BR-108: fs/write_text_file (and a plain editor/applyEdits)
         // must work on files that are not visible in a tab yet. The auto-open also
         // creates brand-new in-workspace files, so external agents can create
         // new code/text files (including new sub-directories on save).
+        autoOpenedTab = true;
         std::string openError;
         if (!openFile(path, false, false, nullptr, &openError)) {
             if (error != nullptr) *error = std::move(openError);
@@ -527,6 +583,13 @@ bool LiveAgentHostWiring::applyEdits(const std::string& path,
         if (error != nullptr) {
             *error = "revision conflict: expected " + std::to_string(expectedRevision) +
                      ", current " + std::to_string(currentRevision);
+        }
+        // v1.4.5 (LIVE-R14-04 / BR-113 / RAC-110-④): a tab that was auto-opened
+        // by THIS very request must not survive a revision conflict - otherwise a
+        // stale agent turn leaves a stray empty tab behind. Only an unmodified
+        // tab is rolled back (never a tab the user already typed into).
+        if (autoOpenedTab && !tab.document->modified()) {
+            window_.closeTabQuietly(index, /*force=*/true, nullptr);
         }
         return false;
     }
@@ -586,28 +649,46 @@ bool LiveAgentHostWiring::saveFile(const std::string& path, std::string* error) 
     if (error != nullptr) error->clear();
     if (!ensureTrustedWorkspace(error)) return false;
     if (!ensureWriteAllowed(error)) return false;
-    int index = window_.findTabForPath(ToPath(path));
+    const std::filesystem::path root =
+        npide::path::PathFromUtf8(cachedWorkspaceRootUtf8_);
+    // v1.4.5 (T1.1 / SR-36 / RAC-108): canonicalise the request before any
+    // filesystem work. A junction inside the workspace now resolves to its real
+    // physical location here, so writing below it is refused with the
+    // workspace-boundary error instead of silently escaping the sandbox.
+    std::filesystem::path resolved;
+    std::string resolveReason;
+    if (!npide::acp::ResolveWorkspacePath(root, path, &resolved, &resolveReason)) {
+        if (error != nullptr) {
+            *error = resolveReason.empty() ? std::string("path escapes the workspace root")
+                                           : std::move(resolveReason);
+        }
+        return false;
+    }
+    const std::string savePath = npide::path::PathToUtf8(resolved);
+    int index = window_.findTabForPath(ToPath(savePath));
     if (index < 0) {
         // LIVE-R13-01: explicit load->save behaviour for a file that exists on
         // disk but is not open in a tab. A path that does not exist and was never
         // created through applyEdits has nothing to save (never silently create an
         // empty file from a bare save miss).
         std::error_code existsError;
-        if (!std::filesystem::exists(ToPath(path), existsError) || existsError) {
+        if (!std::filesystem::exists(ToPath(savePath), existsError) || existsError) {
             if (error != nullptr) *error = "file is not open in the editor";
             return false;
         }
         std::string openError;
-        if (!openFile(path, false, false, nullptr, &openError)) {
+        if (!openFile(savePath, false, false, nullptr, &openError)) {
             if (error != nullptr) *error = std::move(openError);
             return false;
         }
-        index = window_.findTabForPath(ToPath(path));
+        index = window_.findTabForPath(ToPath(savePath));
         if (index < 0) {
             if (error != nullptr) *error = "file is not open in the editor";
             return false;
         }
     }
+    // saveTabQuietly() re-creates the parent chain level by level and re-checks
+    // the canonical boundary immediately before the atomic write (TOCTOU guard).
     return window_.saveTabQuietly(index, error);
 }
 

@@ -11,6 +11,8 @@
 #include "core/LanguageId.hpp"
 #include "core/PathUtil.hpp"
 #include "core/StringUtil.hpp"
+#include "../security/junction_test_support.hpp"  // RAC-108 junctions
+#include "sec_test_support.hpp"                 // npide::test::TryCreateDirectoryLink
 
 using namespace npide;
 
@@ -235,6 +237,85 @@ TEST_CASE("Path absolute and canonical resolution", "[core][path]") {
     CHECK_FALSE(path::CanonicalExisting(WideToUtf8((temp / L"missing.txt").wstring())).empty());
 
     std::error_code error;
+    std::filesystem::remove_all(temp, error);
+}
+
+// v1.4.5 (十四次审查 T1.1 / LIVE-R14-01 / SR-36 / RAC-108): the canonical form
+// must backtrack to the LONGEST EXISTING ancestor (so the physical prefix is
+// resolved through the handle API BEFORE a not-yet-existing tail is appended),
+// and must Fail-Closed (empty) when even the volume root cannot be resolved. The
+// old implementation returned the lexical Absolute() path for every missing
+// target, which is exactly the junction-escape hole.
+TEST_CASE("CanonicalExisting backtracks to the longest existing ancestor", "[core][path][canonical]") {
+    const std::filesystem::path temp = MakeTempDirectory("canonical-ancestor");
+    REQUIRE_FALSE(temp.empty());
+    std::error_code error;
+    const std::filesystem::path nested =
+        temp / Utf8ToWide("nested/\xE5\xAD\x90\xE7\x9B\xAE\xE5\xBD\x95/deep");
+    std::filesystem::create_directories(nested, error);
+    REQUIRE_FALSE(error);
+
+    // 1) Existing nested directory: the real physical path is returned.
+    const std::string canonicalNested = path::CanonicalExisting(WideToUtf8(nested.wstring()));
+    REQUIRE_FALSE(canonicalNested.empty());
+    CHECK(path::IsSamePath(canonicalNested, WideToUtf8(nested.wstring())));
+
+    // 2) Missing multi-level tail: appended to the REAL ancestor, never lexical.
+    const std::filesystem::path missing = nested / Utf8ToWide("missing/sub/new.txt");
+    const std::string canonicalMissing =
+        path::CanonicalExisting(WideToUtf8(missing.wstring()));
+    REQUIRE_FALSE(canonicalMissing.empty());
+    CHECK(path::IsSamePath(canonicalMissing, WideToUtf8(missing.wstring())));
+    CHECK(str::EndsWithI(canonicalMissing, "\\missing\\sub\\new.txt"));
+
+    // 3) A directory junction inside the workspace is resolved BEFORE the
+    //    missing tail is appended: the canonical form points outside. This is
+    //    the assertion AcpWorkspace::ResolveWorkspacePath() relies on.
+    const std::filesystem::path outside =
+        temp.parent_path() / (temp.filename().wstring() + L"-outside");
+    std::filesystem::create_directories(outside, error);
+    REQUIRE_FALSE(error);
+    const std::filesystem::path link = nested / L"link_out";
+    if (npide::test::TryCreateDirectoryEscapeLink(link, outside)) {
+        const std::string canonicalLink = path::CanonicalExisting(WideToUtf8(link.wstring()));
+        REQUIRE_FALSE(canonicalLink.empty());
+        CHECK(path::IsSamePath(canonicalLink, WideToUtf8(outside.wstring())));
+
+        const std::filesystem::path escaped =
+            link / Utf8ToWide("new_sub/\xE6\x81\xB6\xE6\x84\x8F.txt");
+        const std::string canonicalEscaped =
+            path::CanonicalExisting(WideToUtf8(escaped.wstring()));
+        REQUIRE_FALSE(canonicalEscaped.empty());
+        CHECK(path::IsSamePath(canonicalEscaped,
+                               WideToUtf8((outside / Utf8ToWide("new_sub/\xE6\x81\xB6\xE6\x84\x8F.txt"))
+                                              .wstring())));
+        const std::string canonicalTemp = path::CanonicalExisting(WideToUtf8(temp.wstring()));
+        CHECK_FALSE(path::IsUnder(canonicalEscaped, canonicalTemp));
+    } else {
+        WARN("host cannot create directory links; junction-ancestor case skipped");
+    }
+
+    // 4) Fail-Closed: a volume root that does not exist returns an empty string.
+    char freeLetter = '\0';
+    for (char candidate = 'A'; candidate <= 'Z'; ++candidate) {
+        std::error_code existsError;
+        const std::string rootPath = std::string(1, candidate) + ":\\";
+        if (!std::filesystem::exists(std::filesystem::path(Utf8ToWide(rootPath)),
+                                     existsError) ||
+            existsError) {
+            freeLetter = candidate;
+            break;
+        }
+    }
+    if (freeLetter != '\0') {
+        const std::string bogus =
+            std::string(1, freeLetter) + ":\\npide-r14-missing\\child\\file.txt";
+        CHECK(path::CanonicalExisting(bogus).empty());
+    } else {
+        WARN("every drive letter is in use; Fail-Closed root case skipped");
+    }
+
+    std::filesystem::remove_all(outside, error);
     std::filesystem::remove_all(temp, error);
 }
 

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Custom window chrome for the Mica main window (UI-01 / UI-04):
-// DWM Mica backdrop + rounded corners + immersive dark title bar, native
-// resize borders on a client-area-only window (WM_NCCALCSIZE) and
-// monitor-work-area aware maximization.
+// Custom window chrome for the main window (UI-01 / UI-04): rounded corners +
+// immersive dark title bar, native resize borders on a client-area-only window
+// (WM_NCCALCSIZE) and monitor-work-area aware maximization.
+//
+// v1.4.5 (UX-DROP-MICA-01 / BR-111): the system-backdrop attributes and their
+// cached "active" state are gone. The chrome itself is painted opaque by
+// Direct2D; the window keeps only the mature dark title-bar hint and the
+// Windows 11 corner preference.
 #pragma once
 
 #include <windows.h>
@@ -20,10 +24,10 @@ public:
     void attach(HWND window);
     HWND window() const { return window_; }
 
-    // Applies Windows 11 Mica (falling back silently on Windows 10) and the
-    // DWM dark-mode title bar hint. Returns true when Mica was accepted.
-    bool applyBackdrop(bool darkTheme);
-    bool micaActive() const { return micaActive_; }
+    // Applies the DWM dark-mode title-bar hint and the Windows 11 rounded
+    // corners (silently ignored on Windows 10 builds without those
+    // attributes). The chrome body itself is opaque Direct2D output.
+    void applyBackdrop(bool darkTheme);
     bool darkMode() const { return dark_; }
     void setDarkMode(bool dark);
 
@@ -37,10 +41,9 @@ public:
     // Maximized windows fill the monitor work area (no gap above the taskbar).
     static void handleGetMinMaxInfo(HWND window, MINMAXINFO* info);
 
-    // Extends the DWM frame so shadows / rounded corners are drawn correctly.
-    // fullWindow=true is used by the composition (Mica) path so the system
-    // backdrop is visible across the whole client area.
-    void extendFrame(bool fullWindow = false);
+    // Extends the DWM frame by one pixel so the standard shadow and the rounded
+    // corners are drawn correctly around the client-area-only window.
+    void extendFrame();
 
     static bool systemUsesDarkTheme();
     // Resize grip width in DIPs.
@@ -48,7 +51,6 @@ public:
 
 private:
     HWND window_ = nullptr;
-    bool micaActive_ = false;
     bool dark_ = false;
 };
 

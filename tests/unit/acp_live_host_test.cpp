@@ -19,6 +19,7 @@
 //     (LIVE-R13-01 / LIVE-R13-09).
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -28,11 +29,13 @@
 #include <string_view>
 #include <vector>
 
+#include "acp/AcpWorkspace.hpp"
 #include "acp/LiveAgentHost.hpp"
 #include "catch_amalgamated.hpp"
 #include "core/PathUtil.hpp"
 #include "core/PieceTable.hpp"
 #include "editor/TextDocument.hpp"
+#include "../security/junction_test_support.hpp"  // RAC-108 junctions
 
 namespace fs = std::filesystem;
 using npide::acp::BuildActiveTabJson;
@@ -464,4 +467,146 @@ TEST_CASE("live host applyEdits at end-of-document still notifies listeners",
     invalid.push_back(beyond);
     document->applyEdits(invalid, true);
     CHECK(changes == 2);
+}
+
+// ===========================================================================
+// v1.4.5 十四次审查 T1.1 (LIVE-R14-01 / SR-36 / RAC-108):
+// workspace canonical resolution is Fail-Closed and junction-aware
+// ===========================================================================
+
+TEST_CASE("workspace resolution is canonical and rejects junction escapes (RAC-108)",
+          "[live][host][workspace][r14]") {
+    const fs::path base = MakeScratchDirectory(L"wsresolve");
+    const fs::path workspace = base / L"workspace";
+    const fs::path outside = base / L"outside";
+    std::error_code ec;
+    fs::create_directories(workspace / L"src", ec);
+    fs::create_directories(workspace / L".ssh", ec);
+    fs::create_directories(outside, ec);
+    REQUIRE_FALSE(ec);
+    {
+        std::ofstream mainSource(workspace / L"src" / L"main.cpp", std::ios::binary | std::ios::trunc);
+        mainSource << "int main() {}\n";
+    }
+    std::string error;
+
+    // An existing in-workspace file resolves to the REAL physical (canonical) path.
+    std::filesystem::path resolved;
+    REQUIRE(npide::acp::ResolveWorkspacePath(workspace, "src/main.cpp", &resolved, &error));
+    const std::string expectedCanonical = npide::path::CanonicalExisting(
+        npide::path::PathToUtf8(workspace / L"src" / L"main.cpp"));
+    CHECK_FALSE(expectedCanonical.empty());
+    CHECK(npide::path::PathToUtf8(resolved) == expectedCanonical);
+
+    // A brand-new multi-level file is accepted, and NOTHING is created yet.
+    REQUIRE(npide::acp::ResolveWorkspacePath(workspace, "agent-probe/新目录/deep/new.md",
+                                             &resolved, &error));
+    CHECK(npide::path::IsUnder(npide::path::PathToUtf8(resolved),
+                               npide::path::PathToUtf8(workspace)));
+    CHECK_FALSE(fs::exists(workspace / npide::path::PathFromUtf8("agent-probe")));
+
+    // Lexical escapes, sensitive directories and reserved device names.
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(workspace, "../outside/evil.txt", &resolved,
+                                                 &error));
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(
+        workspace, npide::path::PathToUtf8(outside / L"evil.txt"), &resolved, &error));
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(workspace, ".ssh/id_rsa", &resolved, &error));
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(workspace, "CON", &resolved, &error));
+
+    // A directory junction inside the workspace: + tail / absolute forms / the
+    // junction itself are all rejected and the outside directory stays empty.
+    const fs::path link = workspace / L"link_out";
+    if (!npide::test::TryCreateDirectoryEscapeLink(link, outside)) {
+        WARN("host cannot create directory links; junction escape case skipped");
+        fs::remove_all(base, ec);
+        return;
+    }
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(workspace, "link_out/evil.txt", &resolved,
+                                                 &error));
+    CHECK(error.find("resolves outside") != std::string::npos);
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(workspace, "link_out/new_sub/deep/evil.txt",
+                                                 &resolved, &error));
+    CHECK(error.find("resolves outside") != std::string::npos);
+    CHECK_FALSE(npide::acp::ResolveWorkspacePath(
+        workspace, npide::path::PathToUtf8(link / L"abs_evil.txt"), &resolved, &error));
+    CHECK_FALSE(npide::acp::IsInsideWorkspace(workspace, link));
+    CHECK_FALSE(npide::acp::IsInsideWorkspace(workspace, link / L"new_sub"));
+    std::error_code emptyError;
+    CHECK(fs::is_empty(outside, emptyError));
+
+    fs::remove_all(base, ec);
+}
+
+TEST_CASE("workspace parent creation re-checks the canonical boundary (RAC-108)",
+          "[live][host][workspace][r14]") {
+    const fs::path base = MakeScratchDirectory(L"wschain");
+    const fs::path workspace = base / L"workspace";
+    const fs::path outside = base / L"outside";
+    std::error_code ec;
+    fs::create_directories(workspace, ec);
+    fs::create_directories(outside, ec);
+    REQUIRE_FALSE(ec);
+    {
+        std::ofstream keep(outside / L"keep.txt", std::ios::binary | std::ios::trunc);
+        keep << "keep\n";
+    }
+    const auto snapshot = [](const fs::path& directory) {
+        std::vector<std::string> names;
+        std::error_code listError;
+        for (fs::directory_iterator it(directory, listError), end;
+             !listError && it != end; it.increment(listError)) {
+            names.push_back(npide::path::PathToUtf8(it->path().filename()));
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const std::vector<std::string> outsideBefore = snapshot(outside);
+
+    // 1) Missing multi-level parents inside the workspace are created one level at
+    //    a time and the canonical target stays below the trusted root.
+    std::filesystem::path target;
+    std::string error;
+    REQUIRE(npide::acp::CreateWorkspaceParentDirectories(
+        workspace,
+        workspace / npide::path::PathFromUtf8("agent-probe/子目录/deeper/new.md"),
+        &target, &error));
+    INFO("error: " << error);
+    CHECK(fs::is_directory(workspace / npide::path::PathFromUtf8("agent-probe/子目录/deeper")));
+    CHECK(npide::path::IsUnder(npide::path::PathToUtf8(target),
+                               npide::path::PathToUtf8(workspace)));
+    CHECK_FALSE(fs::exists(target));  // directories only, never the file itself
+
+    // 2) An absolute target outside the root is rejected before any creation.
+    CHECK_FALSE(npide::acp::CreateWorkspaceParentDirectories(
+        workspace, outside / L"evil.txt", &target, &error));
+    CHECK(error.find("escapes the workspace root") != std::string::npos);
+    CHECK(snapshot(outside) == outsideBefore);
+
+    // 3) A junction planted inside the workspace is detected by the per-level
+    //    canonical re-check: zero creation outside and no stray tree inside.
+    const fs::path link = workspace / L"link_out";
+    if (npide::test::TryCreateDirectoryEscapeLink(link, outside)) {
+        CHECK_FALSE(npide::acp::CreateWorkspaceParentDirectories(
+            workspace, link / npide::path::PathFromUtf8("new_sub/deep/evil.txt"), &target,
+            &error));
+        INFO("error: " << error);
+        CHECK((error.find("resolves outside") != std::string::npos ||
+               error.find("escapes the workspace root") != std::string::npos));
+        CHECK(snapshot(outside) == outsideBefore);
+        CHECK_FALSE(fs::exists(link / L"new_sub"));
+        CHECK_FALSE(fs::exists(outside / L"new_sub"));
+    } else {
+        WARN("host cannot create directory links; junction chain case skipped");
+    }
+
+    // 4) Re-running the same creation is idempotent (existing levels are reused).
+    REQUIRE(npide::acp::CreateWorkspaceParentDirectories(
+        workspace,
+        workspace / npide::path::PathFromUtf8("agent-probe/子目录/deeper/second.md"),
+        &target, &error));
+    CHECK(fs::is_directory(workspace / npide::path::PathFromUtf8("agent-probe/子目录/deeper")));
+    CHECK(npide::path::IsUnder(npide::path::PathToUtf8(target),
+                               npide::path::PathToUtf8(workspace)));
+
+    fs::remove_all(base, ec);
 }

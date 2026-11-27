@@ -1,0 +1,8 @@
+﻿NotePad-LiteIDE v1.4.4 - size & cleanliness gates
+
+standalone exe:    6417.5 KB (   6571520 bytes)  gate 6500 KB  -> PASS
+portable   exe:    6433.5 KB (   6587904 bytes)  gate 6500 KB  -> PASS
+NotePad-LiteIDE-1.4.4-standalone: no runtime residue -> PASS
+NotePad-LiteIDE-1.4.4-portable: no runtime residue -> PASS
+
+RESULT: PASS

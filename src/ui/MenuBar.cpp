@@ -58,8 +58,10 @@ void MenuBar::paint(D2DContext& context) {
         padding_ = chosen;
     }
     const Theme& theme = theme_->theme();
-    context.fillRect(bounds_, translucent_ ? WithAlpha(theme.menuBarBackground, 0.45f)
-                                           : theme.menuBarBackground);
+    // v1.4.5 (UX-DROP-MICA-01 / BR-111): the menu strip is fully opaque; the
+    // former translucent tint existed only to let the removed backdrop show
+    // through.
+    context.fillRect(bounds_, theme.menuBarBackground);
     context.drawLine({bounds_.left, bounds_.bottom - 0.5f},
                      {bounds_.right, bounds_.bottom - 0.5f}, theme.menuSeparator, 1.0f);
     for (std::size_t i = 0; i < menus_.size(); ++i) {

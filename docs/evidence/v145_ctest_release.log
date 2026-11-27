@@ -1,0 +1,407 @@
+== generator : Visual Studio 18 2026
+== cmake     : \VS2026\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin/cmake
+== cmake ver : cmake version 4.3.1-msvc1
+== python    : C:\Users\31162\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe
+== configure (release-tests)
+-- Selecting Windows SDK version 10.0.26100.0 to target Windows 10.0.26300.
+-- grammar tables : compressed + lazily inflated (Python: C:/Users/31162/AppData/Local/hermes/hermes-agent/venv/Scripts/python.exe)
+-- Could NOT find BZip2 (missing: BZIP2_LIBRARIES BZIP2_INCLUDE_DIR) 
+-- Could NOT find ZLIB (missing: ZLIB_LIBRARY ZLIB_INCLUDE_DIR) 
+-- Could NOT find Readline (missing: READLINE_INCLUDE_DIR READLINE_LIBRARY) 
+-- Could NOT find Editline (missing: EDITLINE_INCLUDE_DIR EDITLINE_LIBRARY) 
+-- 
+-- 
+-- PCRE2-10.45 configuration summary:
+-- 
+--   Install prefix .................... : C:/Program Files/NotePadLiteIDE
+--   C compiler ........................ : D:/VS2026/VS2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe
+--   C compiler flags (Release) ........ : /DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG
+-- 
+--   Build configurations .............. : Release
+--   Build 8 bit PCRE2 library ......... : ON
+--   Build 16 bit PCRE2 library ........ : OFF
+--   Build 32 bit PCRE2 library ........ : OFF
+--   Include debugging code ............ : IfDebugBuild
+--   Enable JIT compiling support ...... : OFF
+--   Use SELinux allocator in JIT ...... : IGNORE
+--   Enable Unicode support ............ : ON
+--   Newline char/sequence ............. : LF
+--   \R matches only ANYCRLF ........... : OFF
+--   \C is disabled .................... : OFF
+--   EBCDIC coding ..................... : OFF
+--   EBCDIC coding with NL=0x25 ........ : OFF
+--   Rebuild char tables ............... : OFF
+--   Internal link size ................ : 2
+--   Maximum variable lookbehind ....... : 255
+--   Parentheses nest limit ............ : 250
+--   Heap limit ........................ : 20000000
+--   Match limit ....................... : 10000000
+--   Match depth limit ................. : MATCH_LIMIT
+--   Build shared libs ................. : OFF
+--   Build static libs ................. : ON
+--      with PIC enabled ............... : OFF
+--   Build pcre2grep ................... : OFF
+--   Enable JIT in pcre2grep ........... : ON
+--   Enable callouts in pcre2grep ...... : ON
+--   Enable callout fork in pcre2grep .. : ON
+--   Buffer size for pcre2grep ......... : 20480
+--   Build tests (implies pcre2test .... : OFF
+--                and pcre2grep)
+--   Link pcre2grep with libz .......... : Library not found
+--   Link pcre2grep with libbz2 ........ : Library not found
+--   Link pcre2test with libeditline ... : Library not found
+--   Link pcre2test with libreadline ... : Library not found
+--   Support Valgrind .................. : OFF
+--   Use %zu and %td ................... : AUTO
+--   Install MSVC .pdb files ........... : OFF
+-- 
+-- dual-product: PORTABLE (external themes/ overrides enabled)
+-- NFR-09 boundary check: non-UI layers clean
+-- 
+-- NotePad-LiteIDE 1.4.5
+--   generator         : Visual Studio 18 2026
+--   tests             : ON
+--   ASan              : OFF
+--   LTO Release       : ON
+--   source dir        : D:/DSh workspace/NotePad-LiteIDE
+-- 
+-- Configuring done (2.5s)
+-- Generating done (2.0s)
+-- Build files have been written to: D:/DSh workspace/NotePad-LiteIDE/build/release
+== build (Release)
+适用于 .NET Framework MSBuild 版本 18.10.1-1.26427.6+3cd27c13e
+
+  Checking File Globs
+  npide_treesitter.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_treesitter.lib
+  npide_grammar_rt.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_grammar_rt.lib
+  npide_generated_pack.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_generated_pack.exe
+  pcre2-8-static.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\_deps\pcre2\Release\pcre2-8-static.lib
+  npide_core_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_core_obj.dir\Release\npide_core_obj.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-bash.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-cpp.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-python.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-cmake.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-lua.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-markdown.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-go.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-rust.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-typescript.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-javascript.vcxproj]
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-c.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-yaml.vcxproj]
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-json.vcxproj]
+  npide_core.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_core.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-powershell.vcxproj]
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-toml.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-c-sharp.vcxproj]
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_dump_wrapper.c
+  npide_security_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_security_obj.dir\Release\npide_security_obj.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_gtab_tree-sitter-batch.vcxproj]
+  npide_dump_wrapper.c
+  npide_security.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_security.lib
+  npide_platform_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_platform_obj.dir\Release\npide_platform_obj.lib
+  npide_platform.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_platform.lib
+  npide_editor_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_editor_obj.dir\Release\npide_editor_obj.lib
+  npide_toolchain_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_toolchain_obj.dir\Release\npide_toolchain_obj.lib
+  npide_editor.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_editor.lib
+  npide_toolchain.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_toolchain.lib
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-json.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-json.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-yaml.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-yaml.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-lua.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-lua.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-c.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-c.exp
+  npide_gtab_tree-sitter-json.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-json.exe
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-cmake.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-cmake.exp
+  npide_gtab_tree-sitter-yaml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-yaml.exe
+  npide_gtab_tree-sitter-lua.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-lua.exe
+  Dumping compressed Tree-sitter tables (tree-sitter-json)
+  Dumping compressed Tree-sitter tables (tree-sitter-yaml)
+  npide dump: tree-sitter-json             tables=12 payload=    2352 B compressed=     582 B ratio= 4.04x
+  npide_gtab_tree-sitter-c.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-c.exe
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-batch.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-batch.exp
+  Generating lazily inflated grammar sources (tree-sitter-json)
+  Dumping compressed Tree-sitter tables (tree-sitter-lua)
+  npide_gtab_tree-sitter-cmake.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-cmake.exe
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-go.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-go.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-markdown.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-markdown.exp
+  npide dump: tree-sitter-yaml             tables=12 payload=  150576 B compressed=   19164 B ratio= 7.86x
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-toml.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-toml.exp
+  Generating lazily inflated grammar sources (tree-sitter-yaml)
+  Dumping compressed Tree-sitter tables (tree-sitter-c)
+  npide dump: tree-sitter-lua              tables=15 payload=   39840 B compressed=    5658 B ratio= 7.04x
+  Generating lazily inflated grammar sources (tree-sitter-lua)
+  Dumping compressed Tree-sitter tables (tree-sitter-cmake)
+  grammar-tables: tree-sitter-json: 12 tables, payload 2352 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-json/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-json/tables_blob.c
+  npide_gtab_tree-sitter-batch.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-batch.exe
+  npide_gtab_tree-sitter-go.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-go.exe
+  npide_gtab_tree-sitter-markdown.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-markdown.exe
+  npide dump: tree-sitter-cmake            tables=10 payload=   59944 B compressed=    7034 B ratio= 8.52x
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-python.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-python.exp
+  Generating lazily inflated grammar sources (tree-sitter-cmake)
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-json.vcxproj]
+  Dumping compressed Tree-sitter tables (tree-sitter-go)
+  npide_gtab_tree-sitter-toml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-toml.exe
+  Dumping compressed Tree-sitter tables (tree-sitter-batch)
+  parser_tables.c
+  grammar-tables: tree-sitter-lua: 15 tables, payload 39840 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-lua/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-lua/tables_blob.c
+  Dumping compressed Tree-sitter tables (tree-sitter-markdown)
+  npide dump: tree-sitter-c                tables=15 payload=  531752 B compressed=   41396 B ratio=12.85x
+  tables_blob.c
+  Generating lazily inflated grammar sources (tree-sitter-c)
+  npide dump: tree-sitter-batch            tables=10 payload=   45288 B compressed=    9016 B ratio= 5.02x
+  正在生成代码...
+  npide dump: tree-sitter-go               tables=16 payload=  184616 B compressed=   20762 B ratio= 8.89x
+  Generating lazily inflated grammar sources (tree-sitter-batch)
+  Generating lazily inflated grammar sources (tree-sitter-go)
+  npide dump: tree-sitter-markdown         tables=12 payload=  224560 B compressed=   18536 B ratio=12.11x
+  Dumping compressed Tree-sitter tables (tree-sitter-toml)
+  Generating lazily inflated grammar sources (tree-sitter-markdown)
+  npide_gtab_tree-sitter-python.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-python.exe
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-lua.vcxproj]
+  grammar-tables: tree-sitter-cmake: 10 tables, payload 59944 B, 10 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-cmake/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-cmake/tables_blob.c
+  parser_tables.c
+  npide dump: tree-sitter-toml             tables=10 payload=   12120 B compressed=    2150 B ratio= 5.64x
+  Generating lazily inflated grammar sources (tree-sitter-toml)
+  Dumping compressed Tree-sitter tables (tree-sitter-python)
+  tables_blob.c
+  grammar-tables: tree-sitter-yaml: 12 tables, payload 150576 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-yaml/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-yaml/tables_blob.c
+  正在生成代码...
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-cmake.vcxproj]
+  parser_tables.c
+  npide_g_tree-sitter-json.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-json.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-yaml.vcxproj]
+  tables_blob.c
+  grammar-tables: tree-sitter-toml: 10 tables, payload 12120 B, 10 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-toml/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-toml/tables_blob.c
+  parser_tables.c
+  正在生成代码...
+  npide dump: tree-sitter-python           tables=16 payload=  417856 B compressed=   40914 B ratio=10.21x
+  Generating lazily inflated grammar sources (tree-sitter-python)
+  grammar-tables: tree-sitter-batch: 10 tables, payload 45288 B, 10 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-batch/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-batch/tables_blob.c
+  tables_blob.c
+  正在生成代码...
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-toml.vcxproj]
+  parser_tables.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-batch.vcxproj]
+  tables_blob.c
+  parser_tables.c
+  正在生成代码...
+  npide_g_tree-sitter-lua.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-lua.lib
+  tables_blob.c
+  grammar-tables: tree-sitter-go: 16 tables, payload 184616 B, 16 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-go/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-go/tables_blob.c
+  正在生成代码...
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-bash.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-bash.exp
+  npide_g_tree-sitter-yaml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-yaml.lib
+  grammar-tables: tree-sitter-markdown: 12 tables, payload 224560 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-markdown/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-markdown/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-go.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  npide_gtab_tree-sitter-bash.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-bash.exe
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-markdown.vcxproj]
+  parser_tables.c
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-cpp.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-cpp.exp
+  Dumping compressed Tree-sitter tables (tree-sitter-bash)
+  tables_blob.c
+  正在生成代码...
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-powershell.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-powershell.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-rust.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-rust.exp
+  npide_g_tree-sitter-cmake.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-cmake.lib
+  npide_g_tree-sitter-toml.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-toml.lib
+  npide_gtab_tree-sitter-cpp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-cpp.exe
+  npide_g_tree-sitter-batch.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-batch.lib
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-typescript.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-typescript.exp
+  Dumping compressed Tree-sitter tables (tree-sitter-cpp)
+  grammar-tables: tree-sitter-c: 15 tables, payload 531752 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-c/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-c/tables_blob.c
+  npide_gtab_tree-sitter-powershell.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-powershell.exe
+  npide_gtab_tree-sitter-rust.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-rust.exe
+  npide dump: tree-sitter-bash             tables=15 payload= 1154952 B compressed=  120532 B ratio= 9.58x
+  Generating lazily inflated grammar sources (tree-sitter-bash)
+  grammar-tables: tree-sitter-python: 16 tables, payload 417856 B, 16 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-python/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-python/tables_blob.c
+  Dumping compressed Tree-sitter tables (tree-sitter-powershell)
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-c.vcxproj]
+  Dumping compressed Tree-sitter tables (tree-sitter-rust)
+  parser_tables.c
+  npide_gtab_tree-sitter-typescript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-typescript.exe
+  tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-python.vcxproj]
+  Dumping compressed Tree-sitter tables (tree-sitter-typescript)
+  parser_tables.c
+  正在生成代码...
+  tables_blob.c
+  npide dump: tree-sitter-powershell       tables=12 payload=  615584 B compressed=   40718 B ratio=15.12x
+  Generating lazily inflated grammar sources (tree-sitter-powershell)
+  正在生成代码...
+  npide_g_tree-sitter-markdown.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-markdown.lib
+  npide_g_tree-sitter-go.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-go.lib
+  npide dump: tree-sitter-rust             tables=15 payload= 1066016 B compressed=   76588 B ratio=13.92x
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-javascript.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-javascript.exp
+  Generating lazily inflated grammar sources (tree-sitter-rust)
+  npide_g_tree-sitter-c.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-c.lib
+  npide dump: tree-sitter-cpp              tables=12 payload= 3273848 B compressed=  210490 B ratio=15.55x
+  Generating lazily inflated grammar sources (tree-sitter-cpp)
+  npide_gtab_tree-sitter-javascript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-javascript.exe
+  npide dump: tree-sitter-typescript       tables=12 payload= 1373704 B compressed=  100596 B ratio=13.66x
+  Generating lazily inflated grammar sources (tree-sitter-typescript)
+  Dumping compressed Tree-sitter tables (tree-sitter-javascript)
+  npide dump: tree-sitter-javascript       tables=16 payload=  376064 B compressed=   29702 B ratio=12.66x
+  Generating lazily inflated grammar sources (tree-sitter-javascript)
+  npide_g_tree-sitter-python.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-python.lib
+  grammar-tables: tree-sitter-powershell: 12 tables, payload 615584 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-powershell/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-powershell/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-powershell.vcxproj]
+  parser_tables.c
+  grammar-tables: tree-sitter-javascript: 16 tables, payload 376064 B, 16 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-javascript/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-javascript/tables_blob.c
+  tables_blob.c
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-c-sharp.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/npide_gtab_tree-sitter-c-sharp.exp
+  正在生成代码...
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-javascript.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  grammar-tables: tree-sitter-rust: 15 tables, payload 1066016 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-rust/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-rust/tables_blob.c
+  npide_gtab_tree-sitter-c-sharp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_gtab_tree-sitter-c-sharp.exe
+  Dumping compressed Tree-sitter tables (tree-sitter-c-sharp)
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-rust.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  grammar-tables: tree-sitter-bash: 15 tables, payload 1154952 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-bash/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-bash/tables_blob.c
+  grammar-tables: tree-sitter-typescript: 12 tables, payload 1373704 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-typescript/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-typescript/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-bash.vcxproj]
+  parser_tables.c
+  tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-typescript.vcxproj]
+  parser_tables.c
+  正在生成代码...
+  tables_blob.c
+  正在生成代码...
+  npide_g_tree-sitter-powershell.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-powershell.lib
+  npide_g_tree-sitter-bash.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-bash.lib
+  npide dump: tree-sitter-c-sharp          tables=15 payload= 7085480 B compressed=  329632 B ratio=21.50x
+  Generating lazily inflated grammar sources (tree-sitter-c-sharp)
+  npide_g_tree-sitter-rust.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-rust.lib
+  grammar-tables: tree-sitter-cpp: 12 tables, payload 3273848 B, 12 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-cpp/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-cpp/tables_blob.c
+  npide_g_tree-sitter-typescript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-typescript.lib
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-cpp.vcxproj]
+  npide_g_tree-sitter-javascript.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-javascript.lib
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  npide_g_tree-sitter-cpp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-cpp.lib
+  grammar-tables: tree-sitter-c-sharp: 15 tables, payload 7085480 B, 15 pointer patches -> D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-c-sharp/parser_tables.c, D:/DSh workspace/NotePad-LiteIDE/build/release/gen/grammars/tree-sitter-c-sharp/tables_blob.c
+cl : 命令行  warning D9025: 正在重写“/W1”(用“/w”) [D:\DSh workspace\NotePad-LiteIDE\build\release\npide_g_tree-sitter-c-sharp.vcxproj]
+  parser_tables.c
+  tables_blob.c
+  正在生成代码...
+  npide_g_tree-sitter-c-sharp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_g_tree-sitter-c-sharp.lib
+  npide_generated_lsp_manifest.cpp
+  npide_generated_queries.cpp
+  npide_generated_syntax_data.cpp
+  LanguageRegistry.cpp
+  LspManager.cpp
+  SyntaxRuleEngine.cpp
+  TsEngine.cpp
+  npide_intel_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_intel_obj.dir\Release\npide_intel_obj.lib
+  npide_intel.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_intel.lib
+  npide_generated_acp_manifest.cpp
+  AcpDiscovery.cpp
+  npide_acp_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_acp_obj.dir\Release\npide_acp_obj.lib
+  npide_acp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_acp.lib
+  npide_ui_obj.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\npide_ui_obj.dir\Release\npide_ui_obj.lib
+  npide_catch2.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_catch2.lib
+  npide_mock_lsp_server.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_mock_lsp_server.exe
+  npide_test_toolchain.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_toolchain.exe
+  npide_test_editor.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_editor.exe
+  npide_test_security.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_security.exe
+  npide_test_core.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_core.exe
+  npide_ui.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\npide_ui.lib
+  ui_focus_project_bridge_test.cpp
+  ui_live_edit_rollback_test.cpp
+  ui_queue_thread_test.cpp
+  正在生成代码
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_tables.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_tables.exp
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_tables_concurrency.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_tables_concurrency.exp
+  正在生成代码
+  正在生成代码
+  正在生成代码
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_fuzz_smoke.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_fuzz_smoke.exp
+  正在生成代码
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_acp.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_acp.exp
+  正在生成代码
+  已完成代码的生成
+  已完成代码的生成
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_bench.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_bench.exp
+  正在生成代码
+  已完成代码的生成
+  npide_test_tables.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_tables.exe
+  npide_test_tables_concurrency.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_tables_concurrency.exe
+  npide_mock_acp_agent.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_mock_acp_agent.exe
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_intel.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_intel.exp
+  正在生成代码
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/NotePadLiteIDE.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/Release/NotePadLiteIDE.exp
+  正在生成代码
+  已完成代码的生成
+  npide_fuzz_smoke.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_fuzz_smoke.exe
+  已完成代码的生成
+  已完成代码的生成
+  npide_mock_live_agent_client.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_mock_live_agent_client.exe
+  npide_test_acp.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_acp.exe
+    正在创建库 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_ui.lib 和对象 D:/DSh workspace/NotePad-LiteIDE/build/release/tests/Release/npide_test_ui.exp
+  正在生成代码
+  已完成代码的生成
+  npide_bench.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_bench.exe
+  已完成代码的生成
+  npide_test_ui.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_ui.exe
+  已完成代码的生成
+  npide_test_intel.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\tests\Release\npide_test_intel.exe
+  已完成代码的生成
+  NotePadLiteIDE.vcxproj -> D:\DSh workspace\NotePad-LiteIDE\build\release\Release\NotePadLiteIDE.exe
+== test (Release)
+Test project D:/DSh workspace/NotePad-LiteIDE/build/release
+      Start  1: npide_test_core
+ 1/14 Test  #1: npide_test_core ..................   Passed    8.18 sec
+      Start  2: npide_test_security
+ 2/14 Test  #2: npide_test_security ..............   Passed    0.91 sec
+      Start  3: npide_test_editor
+ 3/14 Test  #3: npide_test_editor ................   Passed    0.77 sec
+      Start  4: npide_test_intel
+ 4/14 Test  #4: npide_test_intel .................   Passed    9.55 sec
+      Start  5: npide_test_tables
+ 5/14 Test  #5: npide_test_tables ................   Passed    0.13 sec
+      Start  6: npide_test_tables_concurrency
+ 6/14 Test  #6: npide_test_tables_concurrency ....   Passed    0.14 sec
+      Start  7: npide_test_toolchain
+ 7/14 Test  #7: npide_test_toolchain .............   Passed    5.64 sec
+      Start  8: npide_test_ui
+ 8/14 Test  #8: npide_test_ui ....................   Passed    5.70 sec
+      Start  9: npide_fuzz_smoke
+ 9/14 Test  #9: npide_fuzz_smoke .................   Passed    0.59 sec
+      Start 10: npide_bench
+10/14 Test #10: npide_bench ......................   Passed   50.04 sec
+      Start 11: npide_test_acp
+11/14 Test #11: npide_test_acp ...................   Passed   11.55 sec
+      Start 12: npide_mock_lsp_server
+12/14 Test #12: npide_mock_lsp_server ............   Passed    0.01 sec
+      Start 13: npide_mock_acp_agent
+13/14 Test #13: npide_mock_acp_agent .............   Passed    0.01 sec
+      Start 14: npide_mock_live_agent_client
+14/14 Test #14: npide_mock_live_agent_client .....   Passed    0.08 sec
+
+100% tests passed, 0 tests failed out of 14
+
+Total Test time (real) =  94.53 sec
+== artifact
+-rwxr-xr-x 1 31162 197609 6522368 Nov 27 18:58 build/release/Release/NotePadLiteIDE.exe

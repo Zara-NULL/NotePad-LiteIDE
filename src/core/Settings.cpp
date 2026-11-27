@@ -1204,8 +1204,6 @@ AppSettings AppSettings::FromConfig(const ConfigStore& config) {
         ClampPanelHeight(config.getDouble("layout.panelHeight", settings.panelHeight));
     settings.overlayScrollbars =
         config.getBool("editor.overlayScrollbars", settings.overlayScrollbars);
-    settings.experimentalMica =
-        config.getBool("appearance.experimentalMica", settings.experimentalMica);
     return settings;
 }
 
@@ -1262,7 +1260,6 @@ void AppSettings::SaveTo(ConfigStore& config) const {
     SetDoubleIfChanged(config, "layout.panelHeight",
                        static_cast<double>(ClampPanelHeight(panelHeight)));
     SetBoolIfChanged(config, "editor.overlayScrollbars", overlayScrollbars);
-    SetBoolIfChanged(config, "appearance.experimentalMica", experimentalMica);
 }
 
 bool AppSettings::materializeConfig(ConfigStore& config, std::string* error) {

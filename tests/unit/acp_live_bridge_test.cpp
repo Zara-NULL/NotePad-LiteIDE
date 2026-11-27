@@ -53,6 +53,7 @@
 #include "core/ConfigStore.hpp"
 #include "core/Encoding.hpp"
 #include "core/PathUtil.hpp"
+#include "../security/junction_test_support.hpp"  // RAC-108 junctions
 #include "security/Limits.hpp"
 
 namespace fs = std::filesystem;
@@ -212,6 +213,15 @@ public:
             if (error != nullptr) *error = std::string(kPayloadTooLargeError);
             return std::nullopt;
         }
+        // v1.4.5 (RAC-110-③): simulate the >16 MiB metadata pre-check refusal -
+        // it must map to -32002 exactly like the 4-16 MiB frame refusal.
+        if (failReadPrecheck_.load(std::memory_order_acquire)) {
+            if (error != nullptr) {
+                *error = std::string(kPayloadTooLargeError) +
+                         ": file exceeds the 16 MiB live-agent read limit";
+            }
+            return std::nullopt;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         const auto found = documents_.find(path);
         if (found != documents_.end()) {
@@ -298,6 +308,10 @@ public:
 
     bool saveFile(const std::string& path, std::string* error) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!forcedSaveError_.empty()) {  // v1.4.5: anti-TOCTOU host re-check simulation
+            if (error != nullptr) *error = forcedSaveError_;
+            return false;
+        }
         auto found = documents_.find(path);
         if (found == documents_.end()) {
             if (error != nullptr) *error = "file is not open";
@@ -368,6 +382,12 @@ public:
     bool lastActivateWindow = true;
     std::vector<std::string> hints;
     std::atomic<bool> failReadPayloadTooLarge_{false};
+    std::atomic<bool> failReadPrecheck_{false};
+
+    void setForcedSaveError(std::string message) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        forcedSaveError_ = std::move(message);
+    }
 
 private:
     struct FakeDocument {
@@ -407,6 +427,7 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, FakeDocument> documents_;
     std::string workspaceRoot_;
+    std::string forcedSaveError_;
     std::atomic<bool> deferTasks_{false};
     std::mutex deferredMutex_;
     std::vector<std::function<void()>> deferredTasks_;
@@ -1139,8 +1160,11 @@ TEST_CASE("live-agent editing protocol applies a single-undo batch and guards re
     CHECK(result["newRevision"].get<std::int64_t>() == 1);
     CHECK(result["dirty"].get<bool>());
     CHECK(fixture.host().undoTransactions == 1);
-    REQUIRE(fixture.host().hints.size() == 1);
-    CHECK(fixture.host().hints.front().find("外部 Agent 已编辑") != std::string::npos);
+    // v1.4.5 (LIVE-R14-05 / BR-113 / RAC-110-⑤): the bridge no longer publishes
+    // a second status hint that would overwrite the GUI host's own
+    // "外部 Agent 已编辑 …（可 Ctrl+Z 单步撤销）" agent hint. The hint is owned by
+    // the host applyEdits() path (asserted by tests/ui/ui_lifecycle_queue_test).
+    CHECK(fixture.host().hints.empty());
 
     response = SendExpectResponse(client, Request(14, "editor/read", Json{{"path", "src/main.cpp"}}));
     result = ResultOf(response);
@@ -1795,3 +1819,237 @@ TEST_CASE("--acp-attach child exits cleanly across repeated rounds", "[acp][live
 }
 
 }  // namespace
+
+// ===========================================================================
+// v1.4.5 十四次审查 (RTASK-NPIDE-013 T1.1 / T2.2; LIVE-R14-01/04/05;
+// SR-36 / BR-113; RAC-108 / RAC-110-③④⑤)
+// ===========================================================================
+
+TEST_CASE("live-agent rejects junction escapes with zero outside creation (RAC-108)",
+          "[acp][live][r14]") {
+    BridgeFixture fixture;
+    const fs::path outsideDir = fixture.base() / "outside-dir";
+    std::error_code ec;
+    fs::create_directories(outsideDir, ec);
+    REQUIRE_FALSE(ec);
+    WriteTextFile(outsideDir / "keep.txt", "outside workspace content\n");
+    const auto snapshot = [](const fs::path& directory) {
+        std::vector<std::string> names;
+        std::error_code listError;
+        for (fs::directory_iterator it(directory, listError), end;
+             !listError && it != end; it.increment(listError)) {
+            names.push_back(PathToUtf8(it->path().filename()));
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const std::vector<std::string> outsideBefore = snapshot(outsideDir);
+    const fs::path link = fixture.workspace() / "link_out";
+    if (!npide::test::TryCreateDirectoryEscapeLink(link, outsideDir)) {
+        WARN("host cannot create directory links; junction escape case skipped");
+        return;
+    }
+
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+    const std::size_t openCallsBefore = fixture.host().openCalls;
+
+    const std::vector<std::string> escaped = {
+        "link_out/evil.txt",
+        "link_out/new_sub/evil.txt",
+        "link_out/new_a/new_b/new_c/evil.txt",
+        PathToUtf8(link / "abs_evil.txt"),
+    };
+    Json edits = Json::array();
+    edits.push_back(Json{{"startLine", 0},
+                         {"startColumn", 0},
+                         {"endLine", 0},
+                         {"endColumn", 0},
+                         {"newText", "pwned"}});
+    int id = 700;
+    for (const std::string& path : escaped) {
+        Json response =
+            SendExpectResponse(client, Request(id++, "editor/open", Json{{"path", path}}));
+        INFO("editor/open path: " << path << " response: " << response.dump());
+        CHECK(ErrorCodeOf(response) == kWorkspaceViolation);
+        response = SendExpectResponse(
+            client, Request(id++, "editor/applyEdits",
+                            Json{{"path", path}, {"expectedRevision", 0}, {"edits", edits}}));
+        CHECK(ErrorCodeOf(response) == kWorkspaceViolation);
+        response = SendExpectResponse(
+            client, Request(id++, "fs/write_text_file",
+                            Json{{"path", path}, {"content", "pwned"}}));
+        CHECK(ErrorCodeOf(response) == kWorkspaceViolation);
+        response =
+            SendExpectResponse(client, Request(id++, "editor/save", Json{{"path", path}}));
+        CHECK(ErrorCodeOf(response) == kWorkspaceViolation);
+        // Every rejection names the real physical boundary, never a lexical pass.
+        CHECK(response["error"]["message"].get<std::string>().find("resolves outside") !=
+              std::string::npos);
+    }
+    // The host was never reached and the outside directory is byte-for-byte
+    // unchanged: no file and no sub-directory was created there.
+    CHECK(fixture.host().openCalls == openCallsBefore);
+    CHECK(snapshot(outsideDir) == outsideBefore);
+    CHECK_FALSE(fs::exists(outsideDir / "evil.txt"));
+    CHECK_FALSE(fs::exists(outsideDir / "new_sub"));
+    CHECK_FALSE(fs::exists(outsideDir / "new_a"));
+
+    const Json accepted = SendExpectResponse(
+        client, Request(id++, "editor/open", Json{{"path", "src/main.cpp"}}));
+    CHECK(ResultOf(accepted)["revision"].get<std::int64_t>() == 0);
+}
+
+TEST_CASE("live-agent maps both oversized read bands to -32002 (RAC-110-3)",
+          "[acp][live][r14]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    const auto expectPayloadTooLarge = [&client](int id, const char* method) {
+        const Json response =
+            SendExpectResponse(client, Request(id, method, Json{{"path", "src/main.cpp"}}));
+        INFO(method << " response: " << response.dump());
+        CHECK(ErrorCodeOf(response) == kLimitExceeded);  // -32002
+        REQUIRE(response.contains("id"));
+        CHECK(response["id"].get<std::int64_t>() == id);
+        // Zero redundant transfer: the error frame is tiny, never a multi-MiB body.
+        CHECK(response.dump().size() < 4096);
+    };
+
+    // >16 MiB band: refused from the host size pre-check (metadata only).
+    fixture.host().failReadPrecheck_.store(true);
+    expectPayloadTooLarge(740, "editor/read");
+    expectPayloadTooLarge(741, "fs/read_text_file");
+
+    // 4-16 MiB band: the 4 MiB frame-limit refusal maps to the same -32002.
+    fixture.host().failReadPrecheck_.store(false);
+    fixture.host().failReadPayloadTooLarge_.store(true);
+    expectPayloadTooLarge(742, "editor/read");
+    expectPayloadTooLarge(743, "fs/read_text_file");
+    fixture.host().failReadPayloadTooLarge_.store(false);
+
+    const Json after =
+        SendExpectResponse(client, Request(744, "editor/read", Json{{"path", "src/main.cpp"}}));
+    CHECK(after.contains("result"));
+}
+
+TEST_CASE("live-agent never overwrites the host Ctrl+Z agent hint (RAC-110-5)",
+          "[acp][live][r14]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    Json edits = Json::array();
+    edits.push_back(Json{{"startLine", 0},
+                         {"startColumn", 0},
+                         {"endLine", 0},
+                         {"endColumn", 0},
+                         {"newText", "// agent\n"}});
+    Json response = SendExpectResponse(
+        client, Request(750, "editor/applyEdits",
+                        Json{{"path", "src/main.cpp"},
+                             {"expectedRevision", 0},
+                             {"edits", edits}}));
+    INFO("applyEdits response: " << response.dump());
+    CHECK(response.contains("result"));
+    // FakeHost: zero showStatusHint() calls means the bridge no longer overwrites
+    // the host's own "外部 Agent 已编辑 <file>（可 Ctrl+Z 单步撤销）" hint.
+    CHECK(fixture.host().hints.empty());
+
+    response = SendExpectResponse(
+        client, Request(751, "fs/write_text_file",
+                        Json{{"path", "src/main.cpp"},
+                             {"content", "int main() { return 0; }\n"}}));
+    INFO("fs/write response: " << response.dump());
+    CHECK(response.contains("result"));
+    CHECK(fixture.host().hints.empty());
+}
+
+TEST_CASE("live-agent host workspace-boundary error maps to -32001 (RAC-108)",
+          "[acp][live][r14]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    PipeClient client = fixture.connect();
+    REQUIRE(client.valid());
+    REQUIRE(Initialize(client, fixture.bridge().SessionToken()).has_value());
+
+    // The GUI host re-checks the canonical boundary immediately before a write
+    // (anti-TOCTOU). Such a late failure must be a workspace violation -32001,
+    // never the generic -32603.
+    fixture.host().setForcedSaveError("path resolves outside the workspace root: junction race");
+    const Json response =
+        SendExpectResponse(client, Request(760, "editor/save", Json{{"path", "src/main.cpp"}}));
+    INFO("save response: " << response.dump());
+    CHECK(ErrorCodeOf(response) == kWorkspaceViolation);
+    CHECK(response["error"]["message"].get<std::string>().find("resolves outside") !=
+          std::string::npos);
+}
+
+
+TEST_CASE("live-agent cleanup rejects overflowing and malformed manifest PIDs (RAC-110)",
+          "[acp][live][r14]") {
+    BridgeFixture fixture;
+    std::string manifestError;
+    // Manifests are created through the same owner-only atomic writer the bridge
+    // uses (a raw file in the secured run directory inherits an empty DACL).
+    // `2^32 + <live pid>` used to wrap onto the live PID with the hand-rolled
+    // `pid = pid * 10 + digit` loop, so the stale manifest survived cleanup.
+    const std::uint64_t wrapped =
+        (1ull << 32) + static_cast<std::uint64_t>(::GetCurrentProcessId());
+    const fs::path overflowPath =
+        fixture.runDir() / ("live-agent-" + std::to_string(wrapped) + ".json");
+    REQUIRE(LiveAgentBridge::WriteManifestAtomically(overflowPath, Json::object(),
+                                                     &manifestError));
+    const fs::path garbagePath = fixture.runDir() /
+                                 ("live-agent-" + std::to_string(::GetCurrentProcessId()) +
+                                  "abc.json");
+    REQUIRE(LiveAgentBridge::WriteManifestAtomically(garbagePath, Json::object(),
+                                                     &manifestError));
+    const std::uint64_t tooLarge = 9999999999999999999ull;
+    const fs::path tooLargePath =
+        fixture.runDir() / ("live-agent-" + std::to_string(tooLarge) + ".json");
+    REQUIRE(LiveAgentBridge::WriteManifestAtomically(tooLargePath, Json::object(),
+                                                     &manifestError));
+    // A manifest that names the live process must survive.
+    LiveAgentManifest live;
+    live.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    live.pipeName = "\\\\.\\pipe\\r14-pid-test";
+    live.token = LiveAgentBridge::GenerateSessionToken();
+    live.workspaceRoot = PathToUtf8(fixture.workspace());
+    const fs::path livePath =
+        fixture.runDir() / ("live-agent-" + std::to_string(live.pid) + ".json");
+    REQUIRE(LiveAgentBridge::WriteManifestAtomically(
+        livePath, LiveAgentBridge::ManifestToJson(live), &manifestError));
+    INFO("manifest error: " << manifestError);
+
+    CHECK(LiveAgentBridge::CleanupDeadManifests(fixture.runDir()) >= 3);
+    CHECK_FALSE(fs::exists(overflowPath));
+    CHECK_FALSE(fs::exists(garbagePath));
+    CHECK_FALSE(fs::exists(tooLargePath));
+    CHECK(fs::exists(livePath));
+
+    std::error_code ec;
+    fs::remove(livePath, ec);
+}
+
+TEST_CASE("live-agent Stop wipes the session token from memory (RAC-110)",
+          "[acp][live][r14]") {
+    BridgeFixture fixture;
+    std::string error;
+    REQUIRE(fixture.start(&error));
+    REQUIRE(fixture.bridge().SessionToken().size() == kLiveAgentTokenHexChars);
+    fixture.bridge().Stop();
+    CHECK(fixture.bridge().SessionToken().empty());
+    CHECK(fixture.bridge().SessionTokenPrefix(8).empty());
+}

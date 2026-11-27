@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -528,6 +529,15 @@ struct LiveAgentBridge::Impl {
             message.find("not trusted") != std::string::npos) {
             return MakeError(id, kPermissionDenied, message);
         }
+        // v1.4.5 (T1.1 / SR-36 / RAC-108): the host re-checks the workspace
+        // boundary immediately before a write (anti-TOCTOU). A late junction must
+        // still be answered as a workspace violation (-32001), never -32603.
+        if (message.find("path escapes the workspace root") != std::string::npos ||
+            message.find("path resolves outside the workspace root") != std::string::npos ||
+            message.find("path cannot be resolved inside the workspace root") !=
+                std::string::npos) {
+            return MakeError(id, kWorkspaceViolation, message);
+        }
         return MakeError(id, kInternalError, message);
     }
 
@@ -727,8 +737,6 @@ struct LiveAgentBridge::Impl {
             edits.push_back(std::move(edit));
         }
         const std::string pathUtf8 = path::PathToUtf8(resolved);
-        const std::string displayPath =
-            WorkspaceRelativePath(fs::path(path::PathFromUtf8(workspaceRoot)), resolved);
         struct ApplyHostValue {
             LiveAgentApplyResult applied;
         };
@@ -737,16 +745,18 @@ struct LiveAgentBridge::Impl {
         // LIVE-R13-04: `edits` is moved into the lambda's value capture and the
         // result is written into the shared state - a timed-out UI task owns
         // everything it touches and the worker stack frame is irrelevant.
+        // v1.4.5 (LIVE-R14-05 / BR-113 / RAC-110-⑤): no status-bar call here.
+        // The host's own applyEdits() already publishes the ONE complete hint
+        // ("外部 Agent 已编辑 <file>（可 Ctrl+Z 单步撤销）") through the dedicated
+        // 8 s agent slot; this second hint used to overwrite it immediately.
         if (!RunHostTask<ApplyHostValue>(
                 state,
-                [host = host, pathUtf8, displayPath, edits = std::move(edits), expectedRevision,
+                [host = host, pathUtf8, edits = std::move(edits), expectedRevision,
                  state](std::string* error) {
                     if (!host->applyEdits(pathUtf8, edits, expectedRevision,
                                           &state->value.applied, error)) {
                         return false;
                     }
-                    host->showStatusHint(std::string("外部 Agent 已编辑 ") +
-                                         (displayPath.empty() ? pathUtf8 : displayPath));
                     return true;
                 },
                 &hostError)) {
@@ -860,8 +870,6 @@ struct LiveAgentBridge::Impl {
                              "the content exceeds the 8 MiB transfer limit");
         }
         const std::string pathUtf8 = path::PathToUtf8(resolved);
-        const std::string displayPath =
-            WorkspaceRelativePath(fs::path(path::PathFromUtf8(workspaceRoot)), resolved);
         // Whole-document replacement in ONE undo transaction: the live buffer
         // wins over the disk copy, so an external write can never be silently
         // overwritten by a stale in-memory buffer (or vice versa).
@@ -878,16 +886,14 @@ struct LiveAgentBridge::Impl {
         };
         auto state = std::make_shared<HostTaskState<ApplyHostValue>>();
         std::string hostError;
+        // v1.4.5 (LIVE-R14-05 / BR-113 / RAC-110-⑤): same as editor/applyEdits -
+        // the host publishes the one complete Ctrl+Z hint; do not overwrite it.
         if (!RunHostTask<ApplyHostValue>(
                 state,
-                [host = host, pathUtf8, displayPath, edits = std::move(edits),
+                [host = host, pathUtf8, edits = std::move(edits),
                  state](std::string* error) {
-                    if (!host->applyEdits(pathUtf8, edits, -1, &state->value.applied, error)) {
-                        return false;
-                    }
-                    host->showStatusHint(std::string("外部 Agent 已写入 ") +
-                                         (displayPath.empty() ? pathUtf8 : displayPath));
-                    return true;
+                    return host->applyEdits(pathUtf8, edits, -1, &state->value.applied,
+                                            error);
                 },
                 &hostError)) {
             return HostFailure(id, hostError, "cannot write the file");
@@ -1356,6 +1362,12 @@ void LiveAgentBridge::Stop() {
         ::CloseHandle(impl.failedEvent);
         impl.failedEvent = nullptr;
     }
+    // v1.4.5 (LIVE-R14-05 / BR-113): wipe the session token from the heap before
+    // releasing its (possibly reused) storage - clear() alone leaves the secret
+    // behind in the freed allocator block. Same pattern as GenerateSessionToken.
+    if (!impl.token.empty()) {
+        ::SecureZeroMemory(impl.token.data(), impl.token.size());
+    }
     impl.token.clear();
     impl.pipeNameUtf8.clear();
     impl.pipeNameWide.clear();
@@ -1582,14 +1594,20 @@ std::size_t LiveAgentBridge::CleanupDeadManifests(const fs::path& directory) {
         }
         const std::string pidText =
             name.substr(kPrefix.size(), name.size() - kPrefix.size() - kSuffix.size());
+        // v1.4.5 (LIVE-R14-05 / BR-113): parse with std::from_chars instead of a
+        // hand-rolled `pid = pid * 10 + digit` loop, which silently wrapped beyond
+        // UINT32_MAX (a manifest named live-agent-<2^32 + a live PID>.json used to
+        // wrap onto that live PID and survive cleanup). Overflow / trailing
+        // garbage / zero are rejected explicitly and the file is treated as stale.
         std::uint32_t filePid = 0;
         bool validPid = !pidText.empty();
-        for (const char ch : pidText) {
-            if (ch < '0' || ch > '9') {
+        if (validPid) {
+            const char* const begin = pidText.data();
+            const char* const end = begin + pidText.size();
+            const std::from_chars_result parsed = std::from_chars(begin, end, filePid);
+            if (parsed.ec != std::errc() || parsed.ptr != end || filePid == 0) {
                 validPid = false;
-                break;
             }
-            filePid = filePid * 10 + static_cast<std::uint32_t>(ch - '0');
         }
         std::string readError;
         const std::optional<LiveAgentManifest> manifest =
