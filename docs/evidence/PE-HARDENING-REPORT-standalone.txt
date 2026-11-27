@@ -1,5 +1,5 @@
 ﻿PE hardening audit - NotePad-LiteIDE v1.4.5 (standalone)
-generated: 2026-11-27T19:23:11.9000830+08:00
+generated: 2026-11-27T20:24:06.2159083+08:00
 binary: D:\DSh workspace\NotePad-LiteIDE\dist\NotePad-LiteIDE-1.4.5-standalone\NotePadLiteIDE.exe
 sha256: 423ec7f532c5869cf6b88ff431a6be33dd51e5738243d2ae98ed7eb484238ebc
 file_version: 1.4.5.0 / product_version: 1.4.5.0

@@ -1,11 +1,11 @@
 ﻿423ec7f532c5869cf6b88ff431a6be33dd51e5738243d2ae98ed7eb484238ebc  NotePad-LiteIDE-1.4.5-standalone\NotePadLiteIDE.exe
-994d507b1fd895b2a60bcaa69955c3c0962db467dc654feca6073869dd61210f  NotePad-LiteIDE-1.4.5-standalone\README.md
-45f38e8cf88d0525ef11830d9bdd8af1b989beb48507afea10c7afc5b48156e0  NotePad-LiteIDE-1.4.5-standalone\SBOM.md
-7e2552b6d2b564af459a6176911884d98c394a464fca2ddb07a6fcb2d8d70ab7  NotePad-LiteIDE-1.4.5-standalone.zip
+362f9e9e604657ac713b3ffcc227c592b24fc1bf7f191f8184f9b318021f3567  NotePad-LiteIDE-1.4.5-standalone\README.md
+be41d41680b073c81e4c528405f9772e8e8816427c138ec57549e1041c4e46a1  NotePad-LiteIDE-1.4.5-standalone\SBOM.md
+b18fd9e82775367ee8b008de1dad12d90ca0e39cfc643ab778f89126a7ccccce  NotePad-LiteIDE-1.4.5-standalone.zip
 d93b2e43f7d8b9cf1543fd7aa0ca48253a77869485d2a5bfe50e2676ca9b4dcd  NotePad-LiteIDE-1.4.5-portable\NotePadLiteIDE.exe
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  NotePad-LiteIDE-1.4.5-portable\portable.flag
-994d507b1fd895b2a60bcaa69955c3c0962db467dc654feca6073869dd61210f  NotePad-LiteIDE-1.4.5-portable\README.md
-45f38e8cf88d0525ef11830d9bdd8af1b989beb48507afea10c7afc5b48156e0  NotePad-LiteIDE-1.4.5-portable\SBOM.md
+362f9e9e604657ac713b3ffcc227c592b24fc1bf7f191f8184f9b318021f3567  NotePad-LiteIDE-1.4.5-portable\README.md
+be41d41680b073c81e4c528405f9772e8e8816427c138ec57549e1041c4e46a1  NotePad-LiteIDE-1.4.5-portable\SBOM.md
 b53d39346a13b06ddcc0d25abd7f4756ec80f62b81ef13413aee8b895505c53d  NotePad-LiteIDE-1.4.5-portable\lsp\servers.json
 810461f0b943ae3b0026de36e74dde54dbfc255cb0efb7526bb6eab21ed0e461  NotePad-LiteIDE-1.4.5-portable\syntaxes\batch.syntax.json
 00b766aa7425b81ed0ca48e45616722dccdc5024f8d18feff9851306b649991e  NotePad-LiteIDE-1.4.5-portable\syntaxes\cmake.syntax.json
@@ -34,4 +34,4 @@ f6dd4e72636c6e5ee4b4b572874e8f44d330f556481d09979a5b04dbde7198d5  NotePad-LiteID
 1060c1bb284e83a307a5221868810cf70af6f24da90d895624a773b2889bd6ef  NotePad-LiteIDE-1.4.5-portable\themes\notepad-light.json
 c86f66b09aa748ed08f7cda2f48ba65883cbdf18b3ad51a43fe19276eec2ddb7  NotePad-LiteIDE-1.4.5-portable\themes\soft-slate-dark.json
 92e45c3ae2883eb2ad62f08682606f8d7e97bba97a99a4f0954656de23dd5ce8  NotePad-LiteIDE-1.4.5-portable\themes\warm-paper-light.json
-fafc828e2c0802083fe550b573593acca809f8f9abf9744c5a1cb9580f3ac343  NotePad-LiteIDE-1.4.5-portable.zip
+9affed1310e88bc95e78a7087c5f12237ca31bc331f426f3acf77e20fde81c54  NotePad-LiteIDE-1.4.5-portable.zip

@@ -20,9 +20,9 @@
 | 体积减脂（`RULE-PERF-SIZE-01`/`SR-38`） | 内嵌 tree-sitter 查询与声明式语法 JSON 改为构建期 LZMS 压缩 + 运行时首次使用懒解压（payload 91,474 → 19,140 B，`.rdata -70,496 B`）；双 EXE **6,354.5 KB / 6,369.5 KB**，相对 v1.4.4 **净缩小 63.0 / 64.0 KB**，距 6,500 KB 余量 **145.5 / 130.5 KB**；VERSIONINFO **1.4.5.0**；`docs/PERF-SIZE-AUDIT.md` 前置预审已签署 |
 | 测试 | Debug/Release/ASan **14/14 目标 100% PASS**（94.5 s / 122.7 s / 134.0 s）；Release **759 用例 / 1,717,943 断言**；ASan 0 告警，Release `/W4` 零警告 |
 | 性能 | 冷启动 8 次 **中位 94.63 ms（8/8 < 150 ms**，min 87.77 / max 100.49）；空闲工作集 17.85–19.20 MB（< 30 MB）；`npide_bench` 安静宿主 5/5 PASS（自适应门限，见 §5.3） |
-| 双产物 | standalone `6,507,008 B`（sha256 `423ec7f5…`）/ portable `6,522,368 B`（sha256 `d93b2e43…`）；PE 加固 PASS；双包差异 True；VERSIONINFO 1.4.5.0；打包 `--smoke 3000 --portable` exit 0 |
+| 双产物 | standalone `6,507,008 B`（sha256 `362f9e9e…`）/ portable `6,522,368 B`（sha256 `362f9e9e…`）；PE 加固 PASS；双包差异 True；VERSIONINFO 1.4.5.0；打包 `--smoke 3000 --portable` exit 0 |
 | 活体接口打包实测 | `tools/live_agent_e2e.sh` 对**打包 v1.4.5 EXE** 全链路 **17 PASS / 0 FAIL**（未受信 -32000、工作区逃逸 -32001、新建文件+子目录、`-32010` 冲突、脏关闭、17 MiB 快速拒读、最小化后台、`--acp-attach` 默认/新建、退出清 manifest、网络 DLL 0；`docs/evidence/v145-live-agent-e2e.log`） |
-| 洁净发版（`RAC-111`） | `dist/` 与两份 `.zip` 内 `README.md` 与仓根 v1.4.5 **字节一致**（sha256 `f5c948dc…`）；仓根 0 `_logs_*.log`；`dist/**` 0 `userdata/`；`tools/` 0 `VS2026` 私人路径 |
+| 洁净发版（`RAC-111`） | `dist/` 与两份 `.zip` 内 `README.md` 与仓根 v1.4.5 **字节一致**（sha256 `362f9e9e…`）；仓根 0 `_logs_*.log`；`dist/**` 0 `userdata/`；`tools/` 0 `VS2026` 私人路径 |
 | Track B | 维持 **CANCELLED**（只读保留，本轮 0 改动/0 构建） |
 
 ## 0.1 v1.4.4 结论摘要（历史归档）
@@ -68,7 +68,7 @@
 | `RAC-108` | `LIVE-R14-01`, `SR-36` | **junction 逃逸阻断门禁**：新建 FSCTL 联接点辅助（无需管理员）在受信工作区内指向工作区外，对 `editor/open` / `editor/applyEdits` / `fs/write_text_file` / `editor/save` × 4 条路径（含 3 级新子目录、绝对路径）共 16 次请求全部 `-32001 path resolves outside the workspace root`，工作区外目录快照仅 `keep.txt`、零 evil 文件/目录；host 逐级建目录复核用例（幂等、junction 链拒绝、失败回滚）；`CanonicalExisting` 纯单测（多层尾段/中文路径/不存在盘符返空） | ✅ PASS |
 | `RAC-109` | `LIVE-R14-02`, `SR-36` | **UI 线程唯一执行与抗饱和门禁**：4 工作线程并发注入 5,200 任务（其中一半经 `LiveAgentHostWiring::postTask` 生产入口），主线程边注入边排空 → `submitted=5200 executed=5200 offThreadExecutions=0`、关键任务 0 丢失；可合并通道 1,000 次刷新合并为 1 次；ASan 下 `[queue]/[v145]` 用例 0 报告 | ✅ PASS |
 | `RAC-110` | `LIVE-R14-03`–`05`, `BR-112`, `BR-113` | **焦点/项目启桥/错码/提示门禁**：①quiet 关末标签 `focusEditor` 调用 **0**，GUI 默认路径 +1；②`scanProjectForFile` 识别根后重启桥计数 **1**（开关关闭时 0）；③`>16 MiB` 与 `4–16 MiB` × `editor/read`/`fs/read_text_file` 4 请求全部 `-32002` 且保留原 `id`、拷贝/读盘前拒绝；④冲突后自动开标签回滚（3 例 18 断言：成功自动开、冲突回滚、已修改用户标签保留）；⑤`hints.empty()`（bridge 零覆写）+ UI 侧 `（可 Ctrl+Z 单步撤销）` 断言仍在；打包 E2E 中 `expectedRevision conflict rejected (-32010)`、`workspace escape rejected (-32001)` 均实测 | ✅ PASS |
-| `RAC-111` | `CLEAN-R14-01`, `ALL` | **洁净发版门禁**：`dist/` 与两份 `.zip` 内 `README.md` 与仓根字节一致（sha256 `f5c948dc…`）；仓根 `_logs_*.log` = **0**（已清理，日志统一 `build/_logs/`）；`dist/**` 0 `userdata/`；`tools/` 0 `VS2026` 私人路径（`live_agent_e2e.sh` 改 vswhere 探测）；Debug/Release/ASan 三配置 ctest 14/14；打包 E2E **17 PASS / 0 FAIL**；VERSIONINFO 1.4.5.0 | ✅ PASS |
+| `RAC-111` | `CLEAN-R14-01`, `ALL` | **洁净发版门禁**：`dist/` 与两份 `.zip` 内 `README.md` 与仓根字节一致（sha256 `362f9e9e…`）；仓根 `_logs_*.log` = **0**（已清理，日志统一 `build/_logs/`）；`dist/**` 0 `userdata/`；`tools/` 0 `VS2026` 私人路径（`live_agent_e2e.sh` 改 vswhere 探测）；Debug/Release/ASan 三配置 ctest 14/14；打包 E2E **17 PASS / 0 FAIL**；VERSIONINFO 1.4.5.0 | ✅ PASS |
 
 ## 2 v1.4.4 十三次审查回归矩阵（`RAC-100`–`RAC-105`）
 
@@ -261,6 +261,10 @@ CPU 59% / MEM 45%，见 `docs/evidence/v145-resource-usage.log`），不再前�
 | `NotePad-LiteIDE-1.4.5-portable/` + `.zip` | `.exe`（**6,522,368 B / 6,369.5 KB**；sha256 `d93b2e43f7d8b9cf…`）+ `portable.flag` + `themes/` + `syntaxes/` + `lsp/servers.json` + README + SBOM | `v145_PACKAGING-SUMMARY.txt` / `PE-HARDENING-REPORT-portable.txt` |
 | `SHA256SUMS.txt` / `PACKAGING-SUMMARY.txt` | 双包哈希、双产物差异 True、PE audit PASS | `v145_SHA256SUMS.txt` / `v145_PACKAGING-SUMMARY.txt` |
 | `SIZE-AND-CLEANLINESS-REPORT.txt` | 双包 ≤6,500 KB（**余量 145.5 / 130.5 KB**）+ 解压目录零 `userdata/`、零运行时残留 | `v145_SIZE-AND-CLEANLINESS-REPORT.txt` |
+
+> README 结构（v1.4.5 文档收口）：仓根 `README.md` 为面向使用者的功能手册（当前版本功能 / 两个可执行程序版本说明 / 操作功能），完整工程纪实版（逐版本整改要点与门禁口径）归档于
+> [`docs/README-FULL.md`](README-FULL.md)，内容等价保留、相对链接已按 `docs/` 调整；打包脚本仍将
+> 仓根 `README.md` + `docs/SBOM.md` 复制进双产物，字节一致性由 `RAC-111` 校验。
 
 PE 审计：ASLR、DEP、CFG、High-Entropy VA、Security Cookie（`/GS`）、Guard CF 函数表全部 PASS；静态 CRT
 （`/MT`）无 VC++ 运行时依赖、非系统依赖为空；导入表 **15 个 DLL**（`Cabinet`/`d2d1`/`DWrite`/`dwmapi` 等），

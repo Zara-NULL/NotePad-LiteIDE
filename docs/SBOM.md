@@ -1,6 +1,6 @@
 # NotePad-LiteIDE — 第三方依赖 SBOM 清单
 
-文档编号：`SBOM-NPIDE-001` · 版本：`v1.4.5` · 生成时间：2026-11-27T11:23:06Z
+文档编号：`SBOM-NPIDE-001` · 版本：`v1.4.5` · 生成时间：2026-11-27T12:24:00Z
 
 > 全部依赖均以源码形式 vendor 于 `third_party/`，离线可复现构建（NFR-10）。
 > 版本以 Git tag/Release 锁定，SHA256 为源码压缩包哈希（SB-L05）。
