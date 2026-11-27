@@ -1,5 +1,6 @@
-# Build output
+# Build outputs & IDE caches
 /build/
+/build*/
 /out/
 /_cache/
 /.vs/
@@ -10,38 +11,33 @@
 *.obj
 *.log
 
-# Local session data (portable mode)
+# Local session & runtime data (portable/standalone smoke tests)
 /userdata/
 
-# local scratch / logs / deliverables
+# Local scratch, logs & packaging deliverables
 /_logs/
 /dist/
 benchmark.txt
 layout-debug.txt
 
-# test fixture residue (created by test runs in the repo root)
+# Test fixture residue when running tests from repo root
 /npide-build-preset-roundtrip/
 /npide-test-corekeybindings/
 /lua_project/
 /project/
 /rust_project/
 /_bench_tmp/
-# scratch directories created by unit tests when run from the repository root
 /npide_*/
 /npide-*/
 
-# build trees of the dual-product presets and lead scratch
-/build*/
-/userdata/
-
-# python bytecode from the visual-verification helpers
+# Python bytecode from visual-verification helpers
 __pycache__/
 
-# stray compiler scratch from ad-hoc verification builds
+# Stray compiler scratch from ad-hoc builds
 /*.obj
 /*.pdb
 /*.ilk
 
-# regression evidence logs under docs/evidence are deliverables (not scratch)
+# Regression evidence logs under docs/evidence are tracked deliverables
 !docs/evidence/*.log
 !docs/evidence/archive/*.log

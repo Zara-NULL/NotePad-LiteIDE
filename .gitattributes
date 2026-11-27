@@ -1,0 +1,38 @@
+* text=auto eol=lf
+
+# C/C++ & CMake
+*.c text eol=lf
+*.cc text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+CMakeLists.txt text eol=lf
+*.cmake text eol=lf
+
+# Documentation & Config
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+.editorconfig text eol=lf
+LICENSE text eol=lf
+
+# POSIX shell scripts must keep LF
+*.sh text eol=lf
+
+# Windows scripts & manifests
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.rc text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.ico binary
+*.bmp binary
+*.ttf binary
+*.bin binary
