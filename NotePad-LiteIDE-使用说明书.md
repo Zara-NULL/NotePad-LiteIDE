@@ -1,0 +1,218 @@
+# NotePad-LiteIDE（v1.4.5）详细功能使用说明书
+
+> 本文档整理自 [NotePad-LiteIDE](NotePad-LiteIDE/README.md) 工程文档，涵盖软件版本选择、命令行启动、核心编辑、语法与 LSP、工程构建、AI / ACP 面板以及外部 Agent 活体接口的完整使用说明。
+
+---
+
+## 一、版本选择与安装运行
+
+本程序为 Windows 10 1903+ / Windows 11 x64 原生绿色软件（C++20 / Win32 / Direct2D），静态 CRT 编译，无任何第三方运行库或网络依赖，解压即用。
+
+| 版本 | 特点与适用场景 | 配置与数据存放位置 |
+| :--- | :--- | :--- |
+| **独立版（standalone）** | 单文件集成所有内置主题/语法资源，适合单机固定使用、多人共用电脑按用户隔离配置。 | `%APPDATA%\NotePad-LiteIDE\`（配置/信任）<br>`%LOCALAPPDATA%\NotePad-LiteIDE\`（会话/草稿/缓存） |
+| **便携版（portable）** | 含 `portable.flag`，支持外置自定义 `themes/`、`syntaxes/`、`lsp/servers.json`，适合放 U 盘或跨机迁移。 | 程序同级目录 `userdata\`（删除该目录即可清空个人数据） |
+
+> **提示**：
+> - 任意版本加上 `--portable` 启动参数均可强制使用同级 `userdata\` 目录。
+> - 发布包未做数字签名，首次运行若遇 Windows SmartScreen 提示，选择“仍要运行”即可。
+
+---
+
+## 二、启动方式与命令行参数
+
+支持直接双击启动、拖放文件/文件夹入窗口，或通过命令行调用：
+
+```bat
+NotePadLiteIDE.exe [选项] [文件或目录 ...]
+```
+
+### 常用启动参数
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `文件路径` | 以极简记事本模式打开单个文件 |
+| `file.cpp:42:10` | 打开文件并直接定位到第 42 行第 10 列 |
+| `目录路径` | 作为工作区打开（激活文件树、输出面板、工程索引，进入轻量 IDE 模式） |
+| `-n`, `--new-window` | 强制新开独立窗口（默认单实例，重复启动会转发到已有窗口） |
+| `--safe-mode` | 安全模式：不自动探测工具链、不启动 LSP |
+| `--portable` | 强制使用 EXE 同级 `userdata/` 数据目录 |
+| `--profile <名称>` | 指定工具链预设名称 |
+| `--acp-server --acp-workspace <目录>` | 无头 ACP 服务模式：在 stdin/stdout 上提供 NDJSON 工作区能力 |
+| `--acp-attach --pid <进程号>` | 无头桥接进程：将 stdin/stdout 转发到运行中的 GUI 实例 |
+| `--smoke [毫秒]` / `--benchmark` | 冒烟自检 / 首帧耗时与工作集基准测试 |
+
+---
+
+## 三、核心编辑与文件管理
+
+### 1. 文件与工作区
+* **多标签与会话恢复**：支持多标签编辑、标签溢出下拉切换；正常退出自动保存标签与光标位置，未保存内容自动写入草稿目录防丢失。
+* **大文件与安全写盘**：采用 PieceTable 内核，100 MB 大文件可秒开（超大文件自动进入只读保护）；保存采用原子写盘（临时文件 + 替换），支持外部修改检测提示。
+* **编码与换行符**：自动探测 UTF-8、UTF-8 BOM、UTF-16 LE/BE、系统 ANSI；保持原编码与 LF/CRLF 无损往返，点击**底部状态栏**对应区域可直接切换。
+
+### 2. 编辑与查找跳转
+* **事务级撤销**：批量编辑或外部 Agent 修改支持一次 `Ctrl+Z` 整体撤销。
+* **输入与排版辅助**：自动闭合括号/引号、智能缩进、匹配括号高亮、彩虹括号、缩进参考线、编程连字、显示空白字符、中文输入法（IME）全链路支持。
+* **百万行级搜索**：`Ctrl+F`（查找）/ `Ctrl+H`（替换），支持大小写、全词、PCRE2 正则；`Ctrl+Shift+F` 在整个文件夹中查找。
+* **快速导航**：
+  * `Ctrl+P`：快速打开工作区文件
+  * `Ctrl+G`：转到指定行
+  * `Ctrl+Shift+O`：当前文件大纲
+  * `Ctrl+T`：工作区符号搜索
+  * `F12` / `Alt+F12` / `Shift+F12`：转到定义 / 预览定义 / 查找所有引用
+  * `Alt+←` / `Alt+→`：导航历史后退/前进
+  * `Ctrl+.`：快速修复（如缺分号、JSON 语法等一键修复）
+
+---
+
+## 四、语法高亮、LSP 与代码折叠
+
+* **本地语法引擎**：内置 **17 门 Tree-sitter 增量解析**（C、C++、Python、Go、Rust、JS/TS、C#、Lua、JSON、CMake、Markdown、PowerShell、Batch、Bash、YAML、TOML）及 **22 套声明式语法规则**。
+* **代码折叠与面包屑**：点击行号槽可折叠代码块；顶部面包屑显示路径与 AST 作用域，点击可快速跳转同级符号。
+* **LSP 语言服务**：自动探测本机已安装的 `clangd`、`pyright`/`pylsp`、`gopls`、`csharp-ls`、`tsserver`、`bash-language-server`（不捆绑二进制），提供语义补全、诊断、格式化与跳转；若未安装则自动静默降级为纯本地能力。
+
+---
+
+## 五、工程构建与工作区信任
+
+### 1. 工作区信任（安全门禁）
+* 首次打开目录会弹出未受信提示条，需点击提示条或通过 **`工具 → 信任当前工作区`** 授权（记录在 `trust.json`）。
+* **未受信工作区**下，工具链构建、LSP、工作区索引与外部 Agent 写入均被禁用。
+
+### 2. 工具链与构建
+* **自动嗅探**：自动探测本机 MSVC、Windows SDK、CMake、Ninja，可在 **`工具 → 工具链管理器`** 中查看、刷新或手动指定路径。
+* **构建预设与运行**：支持 Debug / Release 及自定义构建预设。
+  * `F7`：构建
+  * `F5`：构建并运行
+  * `Ctrl+Shift+F5`：停止运行（结束整个进程树）
+* **问题与输出面板**（`Ctrl+J` 开关）：编译输出逐行显示，点击构建诊断或语法报错可直接跳转到对应源码行。
+
+---
+
+## 六、AI 能力：内置 Agent 面板（ACP 客户端）
+
+* **打开方式**：按 `Ctrl+Shift+A`（或 `视图 → Agent 面板`）。
+* **配置与使用**：
+  1. 在 **`工具 → 设置 → AI / ACP`** 中配置兼容 ACP 的 Agent 程序（支持多 Profile、自动探测或手动指定路径/参数/环境变量）。
+  2. 在面板内选择 Profile → 连接 → 输入任务即可查看流式回复。
+  3. 涉及写文件或执行终端命令时，会按权限模式弹出确认卡供逐条允许或拒绝。
+  4. 隐藏面板不会结束会话，需通过“断开”或切换 Profile 结束。
+
+---
+
+## 七、外部 Agent 活体接口（EXT-AGENT-01）使用指南
+
+外部 Agent 活体接口允许外部 AI 编排器或脚本通过 **Windows 命名管道 + JSON-RPC (NDJSON)** 直接读写**正在运行**的 IDE 缓冲区。
+
+### 1. 前置条件与开启步骤（IDE 侧）
+1. 打开 `工具 → 设置 → AI / ACP`，开启 **「外部 Agent 前后台活体接口」**。
+2. 确认当前工作区已信任（`工具 → 信任当前工作区`）；未受信工作区不会启动接口。
+3. 将权限模式设为允许写入（`readOnly` 或未预授权的 `ask + confirmWrite` 模式下，写操作返回 `-32000`）。
+
+### 2. 服务发现（获取连接信息）
+开启后，IDE 会在数据目录生成发现清单（owner-only ACL 保护）：
+* **默认清单（最近实例）**：`<userdata>/run/live-agent.json`（便携版在 EXE 同级 `userdata\`；独立版在 `%LOCALAPPDATA%\NotePad-LiteIDE\`）
+* **多开按进程区分**：`<userdata>/run/live-agent-<pid>.json`
+
+清单示例：
+```json
+{
+  "protocolVersion": "1.0",
+  "pid": 12345,
+  "pipeName": "\\\\.\\pipe\\NotePadLiteIDE-Agent-v1-12345",
+  "token": "a1b2c3d4...",
+  "workspaceRoot": "D:\\work\\my_project",
+  "capabilities": ["..."],
+  "startedAt": "2026-11-28T12:00:00Z"
+}
+```
+
+### 3. 传输协议与安全约束
+* **传输通道**：Windows 命名管道（`pipeName`），仅限当前用户访问。
+* **报文格式**：NDJSON（每行一个 JSON-RPC 2.0 请求/响应，`\n` 结尾）。
+* **路径门禁**：所有读写均限制在 `workspaceRoot` 内，路径会经过规范化与符号链接/联接点解析，越界一律返回 `-32001`（磁盘零创建）。
+* **大小限制**：`editor/read` 帧上限 `4 MiB`、文件读取上限 `16 MiB`；`fs/write_text_file` 写入上限 `8 MiB`。
+
+### 4. 标准调用流程
+
+1. **令牌握手（必须为首个请求）**：
+   ```json
+   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"token":"<清单中的 token>"}}
+   ```
+2. **查询状态与标签**：
+   ```json
+   {"jsonrpc":"2.0","id":2,"method":"ide/status","params":{}}
+   ```
+3. **读取缓冲区内容（含未保存修改，记录 `revision`）**：
+   ```json
+   {"jsonrpc":"2.0","id":3,"method":"editor/read","params":{"path":"D:\\work\\my_project\\main.cpp","line":1,"limit":100}}
+   ```
+4. **执行多行批量编辑（UTF-16 列坐标，支持单步 `Ctrl+Z` 撤销）**：
+   ```json
+   {
+     "jsonrpc": "2.0",
+     "id": 4,
+     "method": "editor/applyEdits",
+     "params": {
+       "path": "D:\\work\\my_project\\main.cpp",
+       "expectedRevision": 5,
+       "edits": [
+         {
+           "startLine": 10,
+           "startColumn": 1,
+           "endLine": 10,
+           "endColumn": 5,
+           "newText": "int main()"
+         }
+       ]
+     }
+   }
+   ```
+5. **保存或关闭标签**：
+   ```json
+   {"jsonrpc":"2.0","id":5,"method":"editor/save","params":{"path":"D:\\work\\my_project\\main.cpp"}}
+   ```
+
+### 5. 方法速查表
+
+| 方法名 | 关键参数 | 说明 |
+| :--- | :--- | :--- |
+| `initialize` | `token` | 建立会话（必需，先于所有方法） |
+| `ide/status` | 无 | 获取窗口前后台状态、工作区根、打开标签及 `revision` |
+| `editor/open` | `path`, `focusTab?`, `activateWindow?` | 打开文件；受信工作区内不存在则绑定为新空文档 |
+| `editor/read` | `path`, `line?`, `limit?` | 读取运行中缓冲区内容与当前 `revision` |
+| `editor/applyEdits` | `path`, `expectedRevision`（或 `force:true`）, `edits[]` | 批量局部编辑，整批一次撤销，返回新 `revision` 与 `dirty` |
+| `editor/save` | `path`, `force?` | 原子写盘（自动创建受信工作区内缺失的父目录） |
+| `editor/close` | `path`, `force?` | 关闭标签页（脏缓冲区未 `force` 返回 `-32000`） |
+| `fs/read_text_file` | `path`, `line?`, `limit?` | 读取文本内容（受同样大小与路径门禁限制） |
+| `fs/write_text_file` | `path`, `content` | 整文覆盖写入（自动打开/新建文档并保存，上限 8 MiB） |
+
+### 6. 错误码排查
+
+| 错误码 | 含义 | 排查与处理方式 |
+| :--- | :--- | :--- |
+| `-32000` | 权限拒绝 | 检查工作区是否已信任、权限模式是否为 `readOnly`、或关闭脏缓冲区时未传 `force: true` |
+| `-32001` | 路径越界 | 目标路径超出 `workspaceRoot`，或经过了指向工作区外的符号链接/联接点 |
+| `-32002` | 内容超限 | 读取结果超过 `4 MiB` 帧上限或 `16 MiB` 文件上限，改用 `line` + `limit` 分段读取 |
+| `-32010` | 版本冲突 | `expectedRevision` 与当前不匹配，重新 `editor/read` 获取最新 `revision` 后重试 |
+| `-32602` | 参数错误 | 缺少必填字段或坐标格式非法 |
+| `-32603` | 内部错误 | IDE 内部异常，检查参数合法性 |
+
+---
+
+## 八、个性化设置与高频快捷键
+
+### 1. 设置界面（`工具 → 设置`，共 5 页）
+1. **外观与主题**：跟随系统/深色/浅色模式、5 套内置主题、字体、字号、编程连字。
+2. **编辑器排版**：自动换行、Tab 宽度、空格缩进、行号、空白字符、缩进参考线、彩虹括号、保存清理行尾空格。
+3. **智能感知与会话**：面包屑、文件树、LSP 开关、会话恢复、默认编码/换行符。
+4. **工具链与构建**：活动工具链选择与自定义构建预设管理。
+5. **AI / ACP**：Agent Profile、权限模式、外部活体接口开关、一键打开 `config.json`。
+
+### 2. 高频快捷键速查
+* **文件/窗口**：`Ctrl+N` 新建 | `Ctrl+O` 打开 | `Ctrl+S` 保存 | `Ctrl+W` 关闭标签 | `Ctrl+Tab` 切换标签
+* **编辑**：`Ctrl+D` 复制当前行 | `Ctrl+K` 切换注释 | `Alt+↑/↓` 上下移行 | `Ctrl+Z` / `Ctrl+Y` 撤销/重做
+* **视图**：`Ctrl+B` 文件树 | `Ctrl+J` 输出面板 | `Ctrl+Shift+A` Agent 面板 | `F11` 专注模式 | `Alt+Z` 自动换行 | `Ctrl++/-/0` 缩放
+
+> 所有快捷键均可在 **`帮助 → 键盘快捷方式`** 中查看并重新绑定。
