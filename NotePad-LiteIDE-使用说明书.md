@@ -214,7 +214,29 @@ NotePadLiteIDE.exe --acp-attach --pid 12345
 ```
 桥接进程会自动连接对应 `pid` 的命名管道，将 `stdin` 的每行 NDJSON 转发给运行中的 GUI 实例，并将响应从 `stdout` 输出。首条消息仍需发送 `initialize`（携带 `token`）完成握手。
 
-### 4. 方法速查表
+### 4. 非代码方式：在外部 Agent 对话中让 AI 自主探索并操作 IDE
+
+如果你不想自己写任何脚本，只需在外部 AI Agent（如 Antigravity、Claude Code、Codex 等具备终端/脚本执行能力的对话式 Agent）中用**自然语言**告诉它如何找到并连接运行中的 IDE 即可。
+
+#### 操作步骤
+1. **在 IDE 中完成一次性开启**：
+   * 打开 `工具 → 设置 → AI / ACP`，开启「外部 Agent 前后台活体接口」并允许写入。
+   * 打开你的项目文件夹，点击 **`工具 → 信任当前工作区`**。
+2. **在外部 Agent 对话框中发送指令**（可直接套用下方提示词模板）：
+
+> **提示词模板（直接复制修改任务即可）**：
+>
+> “我现在正在运行 NotePad-LiteIDE，并已开启外部 Agent 活体接口（EXT-AGENT-01）。
+> 请你通过以下方式自主连接并操作我的 IDE：
+> 1. 读取连接清单文件 `<你的清单路径>\run\live-agent.json`（便携版在程序目录 `userdata\run\live-agent.json`，独立版在 `%LOCALAPPDATA%\NotePad-LiteIDE\run\live-agent.json`），获取 `pipeName`、`token` 和 `pid`。
+> 2. 通过 Windows 命名管道（或运行 `NotePadLiteIDE.exe --acp-attach --pid <pid>`）以 NDJSON 格式发送 JSON-RPC 2.0 请求，先调用 `initialize` 传入 `token` 握手，再使用 `ide/status`、`editor/read`、`editor/applyEdits`、`editor/save` 等方法。
+> 3. **我的任务是**：查看我当前 IDE 里打开的文件，帮我分析并修改其中的问题（修改后先保留在缓冲区，方便我按 `Ctrl+Z` 检查）。”
+
+#### 适用场景示例
+* **让 AI 接管当前未保存的草稿**：*“连上我开着的 NotePad-LiteIDE，读取我现在正在编辑的标签页内容，帮我补全注释并直接改到编辑器里。”*
+* **让 AI 辅助排查报错**：*“通过 live-agent 接口看看我 IDE 里打开了哪些文件，帮我定位编译报错的地方并修复。”*
+
+### 5. 方法速查表
 
 | 方法名 | 关键参数 | 说明 |
 | :--- | :--- | :--- |
@@ -228,7 +250,7 @@ NotePadLiteIDE.exe --acp-attach --pid 12345
 | `fs/read_text_file` | `path`, `line?`, `limit?` | 读取文本内容（受同样大小与路径门禁限制） |
 | `fs/write_text_file` | `path`, `content` | 整文覆盖写入（自动打开/新建文档并保存，上限 8 MiB） |
 
-### 5. 注意事项与错误码排查
+### 6. 注意事项与错误码排查
 
 * **大文件分段读取**：`editor/read` 单帧上限 `4 MiB`、单文件上限 `16 MiB`，大文件请传 `line` + `limit` 分页读取。
 * **路径门禁**：所有读写均限制在 `workspaceRoot` 内，且会解析符号链接/联接点，越界一律返回 `-32001`（磁盘零创建）。
