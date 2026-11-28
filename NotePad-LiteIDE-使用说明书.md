@@ -103,78 +103,118 @@ NotePadLiteIDE.exe [选项] [文件或目录 ...]
 
 ## 七、外部 Agent 活体接口（EXT-AGENT-01）使用指南
 
-外部 Agent 活体接口允许外部 AI 编排器或脚本通过 **Windows 命名管道 + JSON-RPC (NDJSON)** 直接读写**正在运行**的 IDE 缓冲区。
+外部 Agent 活体接口允许外部 AI 编排器或脚本通过 **Windows 命名管道 + JSON-RPC (NDJSON)**，或通过 **`--acp-attach` 无头桥接（Stdio）** 直接读写**正在运行**的 IDE 缓冲区。
 
-### 1. 前置条件与开启步骤（IDE 侧）
-1. 打开 `工具 → 设置 → AI / ACP`，开启 **「外部 Agent 前后台活体接口」**。
-2. 确认当前工作区已信任（`工具 → 信任当前工作区`）；未受信工作区不会启动接口。
-3. 将权限模式设为允许写入（`readOnly` 或未预授权的 `ask + confirmWrite` 模式下，写操作返回 `-32000`）。
+### 1. 前置条件与配置（两种方式通用）
 
-### 2. 服务发现（获取连接信息）
-开启后，IDE 会在数据目录生成发现清单（owner-only ACL 保护）：
-* **默认清单（最近实例）**：`<userdata>/run/live-agent.json`（便携版在 EXE 同级 `userdata\`；独立版在 `%LOCALAPPDATA%\NotePad-LiteIDE\`）
-* **多开按进程区分**：`<userdata>/run/live-agent-<pid>.json`
-
-清单示例：
-```json
-{
-  "protocolVersion": "1.0",
-  "pid": 12345,
-  "pipeName": "\\\\.\\pipe\\NotePadLiteIDE-Agent-v1-12345",
-  "token": "a1b2c3d4...",
-  "workspaceRoot": "D:\\work\\my_project",
-  "capabilities": ["..."],
-  "startedAt": "2026-11-28T12:00:00Z"
-}
-```
-
-### 3. 传输协议与安全约束
-* **传输通道**：Windows 命名管道（`pipeName`），仅限当前用户访问。
-* **报文格式**：NDJSON（每行一个 JSON-RPC 2.0 请求/响应，`\n` 结尾）。
-* **路径门禁**：所有读写均限制在 `workspaceRoot` 内，路径会经过规范化与符号链接/联接点解析，越界一律返回 `-32001`（磁盘零创建）。
-* **大小限制**：`editor/read` 帧上限 `4 MiB`、文件读取上限 `16 MiB`；`fs/write_text_file` 写入上限 `8 MiB`。
-
-### 4. 标准调用流程
-
-1. **令牌握手（必须为首个请求）**：
-   ```json
-   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"token":"<清单中的 token>"}}
-   ```
-2. **查询状态与标签**：
-   ```json
-   {"jsonrpc":"2.0","id":2,"method":"ide/status","params":{}}
-   ```
-3. **读取缓冲区内容（含未保存修改，记录 `revision`）**：
-   ```json
-   {"jsonrpc":"2.0","id":3,"method":"editor/read","params":{"path":"D:\\work\\my_project\\main.cpp","line":1,"limit":100}}
-   ```
-4. **执行多行批量编辑（UTF-16 列坐标，支持单步 `Ctrl+Z` 撤销）**：
+1. **启用活体接口与写权限**：可通过 GUI（`工具 → 设置 → AI / ACP`）开启，或直接编辑 `config.json`（便携版位于 `<EXE目录>\userdata\config.json`，独立版位于 `%APPDATA%\NotePad-LiteIDE\config.json`）：
    ```json
    {
-     "jsonrpc": "2.0",
-     "id": 4,
-     "method": "editor/applyEdits",
-     "params": {
-       "path": "D:\\work\\my_project\\main.cpp",
-       "expectedRevision": 5,
-       "edits": [
-         {
-           "startLine": 10,
-           "startColumn": 1,
-           "endLine": 10,
-           "endColumn": 5,
-           "newText": "int main()"
-         }
-       ]
+     "acp": {
+       "externalAgentApi": true,
+       "autoDiscover": true,
+       "confirmWrite": false,
+       "allowTerminal": true,
+       "permissionMode": "auto"
      }
    }
    ```
-5. **保存或关闭标签**：
+   > **注意**：若 `permissionMode` 为 `"readOnly"`，或处于未预授权的 `"ask"` + `"confirmWrite": true` 状态，所有写操作都会返回 `-32000`。
+2. **信任目标工作区**：
+   * **GUI 操作**：打开项目目录后，点击顶部提示条或菜单 **`工具 → 信任当前工作区`**。
+   * **自动化预配置**：编辑 `userdata/trust.json`（路径使用小写 + 正斜杠）：
+     ```json
+     {
+       "version": 1,
+       "trustedRoots": ["d:/work/my_project"]
+     }
+     ```
+3. **获取连接清单（`live-agent.json`）**：启动 IDE 并打开受信工作区后，程序会在 `run/` 目录生成连接清单（owner-only ACL 保护）：
+   * **默认清单（最近实例）**：`<userdata>/run/live-agent.json`（便携版在 EXE 同级 `userdata\`；独立版在 `%LOCALAPPDATA%\NotePad-LiteIDE\`）
+   * **多开按进程区分**：`<userdata>/run/live-agent-<pid>.json`
+
+   清单示例：
    ```json
-   {"jsonrpc":"2.0","id":5,"method":"editor/save","params":{"path":"D:\\work\\my_project\\main.cpp"}}
+   {
+     "protocolVersion": "1.0",
+     "pid": 12345,
+     "pipeName": "\\\\.\\pipe\\NotePadLiteIDE-Agent-v1-12345",
+     "token": "e3b0c44298fc1c149afbf4c8996fb924...",
+     "workspaceRoot": "D:\\work\\my_project",
+     "capabilities": ["..."],
+     "startedAt": "2026-11-28T12:00:00Z"
+   }
    ```
 
-### 5. 方法速查表
+### 2. 接入方式一：直连 Windows 命名管道（Python 完整示例）
+
+```python
+import json
+import os
+
+# 1. 读取发现清单（此处以便携版为例）
+manifest_path = r"D:\Tools\NotePad-LiteIDE\userdata\run\live-agent.json"
+with open(manifest_path, "r", encoding="utf-8") as f:
+    manifest = json.load(f)
+
+pipe_name = manifest["pipeName"]
+token = manifest["token"]
+ws_root = manifest["workspaceRoot"]
+
+def rpc_call(pipe, req_id, method, params=None):
+    req = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
+    pipe.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+    pipe.flush()
+    return json.loads(pipe.readline().decode("utf-8"))
+
+# 2. 连接命名管道并执行会话
+with open(pipe_name, "r+b", buffering=0) as pipe:
+    # 第 1 步：必须先握手
+    print("initialize:", rpc_call(pipe, 1, "initialize", {"token": token}))
+
+    # 第 2 步：查看当前打开的标签页与窗口状态
+    status = rpc_call(pipe, 2, "ide/status")
+    print("ide/status:", status)
+
+    # 第 3 步：读取目标文件（含未保存的编辑器缓冲区）
+    target_file = os.path.join(ws_root, "main.cpp")
+    read_res = rpc_call(pipe, 3, "editor/read", {
+        "path": target_file,
+        "line": 1,
+        "limit": 50
+    })
+    rev = read_res["result"]["revision"]
+
+    # 第 4 步：执行局部编辑（带 expectedRevision 防冲突，可一次 Ctrl+Z 撤销）
+    edit_res = rpc_call(pipe, 4, "editor/applyEdits", {
+        "path": target_file,
+        "expectedRevision": rev,
+        "edits": [
+            {
+                "startLine": 1,
+                "startColumn": 1,
+                "endLine": 1,
+                "endColumn": 1,
+                "newText": "// Edited by External Agent\n"
+            }
+        ]
+    })
+    print("applyEdits:", edit_res)
+
+    # 第 5 步：原子保存到磁盘
+    save_res = rpc_call(pipe, 5, "editor/save", {"path": target_file})
+    print("save:", save_res)
+```
+
+### 3. 接入方式二：通过 `--acp-attach` 无头桥接（Stdio 模式）
+
+若外部 Agent 框架只支持子进程 `stdin/stdout` 通信，可直接启动桥接进程：
+```bat
+NotePadLiteIDE.exe --acp-attach --pid 12345
+```
+桥接进程会自动连接对应 `pid` 的命名管道，将 `stdin` 的每行 NDJSON 转发给运行中的 GUI 实例，并将响应从 `stdout` 输出。首条消息仍需发送 `initialize`（携带 `token`）完成握手。
+
+### 4. 方法速查表
 
 | 方法名 | 关键参数 | 说明 |
 | :--- | :--- | :--- |
@@ -182,13 +222,16 @@ NotePadLiteIDE.exe [选项] [文件或目录 ...]
 | `ide/status` | 无 | 获取窗口前后台状态、工作区根、打开标签及 `revision` |
 | `editor/open` | `path`, `focusTab?`, `activateWindow?` | 打开文件；受信工作区内不存在则绑定为新空文档 |
 | `editor/read` | `path`, `line?`, `limit?` | 读取运行中缓冲区内容与当前 `revision` |
-| `editor/applyEdits` | `path`, `expectedRevision`（或 `force:true`）, `edits[]` | 批量局部编辑，整批一次撤销，返回新 `revision` 与 `dirty` |
+| `editor/applyEdits` | `path`, `expectedRevision`（或 `force:true`）, `edits[]` | 批量局部编辑（UTF-16 列坐标），整批一次撤销，返回新 `revision` 与 `dirty` |
 | `editor/save` | `path`, `force?` | 原子写盘（自动创建受信工作区内缺失的父目录） |
 | `editor/close` | `path`, `force?` | 关闭标签页（脏缓冲区未 `force` 返回 `-32000`） |
 | `fs/read_text_file` | `path`, `line?`, `limit?` | 读取文本内容（受同样大小与路径门禁限制） |
 | `fs/write_text_file` | `path`, `content` | 整文覆盖写入（自动打开/新建文档并保存，上限 8 MiB） |
 
-### 6. 错误码排查
+### 5. 注意事项与错误码排查
+
+* **大文件分段读取**：`editor/read` 单帧上限 `4 MiB`、单文件上限 `16 MiB`，大文件请传 `line` + `limit` 分页读取。
+* **路径门禁**：所有读写均限制在 `workspaceRoot` 内，且会解析符号链接/联接点，越界一律返回 `-32001`（磁盘零创建）。
 
 | 错误码 | 含义 | 排查与处理方式 |
 | :--- | :--- | :--- |
